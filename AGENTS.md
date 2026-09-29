@@ -140,6 +140,7 @@ and `cargo build --release` directly; CI runs the gate on both systems.
 | parallel scan, arena, Protobuf cache DB, SWR | `crates/disktree-scanner/src/` (`walk.rs`, `tree.rs`, `db.rs`, `session.rs`) |
 | bounded-memory streaming walk | `crates/disktree-scanner/src/stream.rs` (wired into `disktree-core/src/remote_walk.rs`) |
 | terminal TUI and `--json` / `--ndjson` CLI | `crates/disktree-cli/src/` |
+| visual terminal treemap, keys, and review | `crates/disktree-cli/src/treemap/` |
 | SSH protocol, discovery and transport | `crates/disktree-core/src/remote.rs` |
 | joining, splitting or comparing a scanned path | `crates/disktree-core/src/path_style.rs` |
 | arena-to-treemap projection and `ScanHandle` | `crates/disktree-core/src/scan.rs` |

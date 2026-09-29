@@ -106,6 +106,9 @@ pub enum BackendArg {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
+    /// Explore a local directory as a visual treemap.
+    Treemap(crate::treemap::Args),
+
     /// Mark one or more paths dirty in the cache DB (e.g. after deleting files)
     /// so subsequent runs revalidate them immediately.
     Invalidate {
