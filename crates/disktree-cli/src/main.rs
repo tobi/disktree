@@ -5,6 +5,7 @@ mod cli;
 mod format;
 mod json_out;
 mod stdio;
+mod treemap;
 mod tui;
 
 use std::io::{self, IsTerminal as _, Write as _};
@@ -184,9 +185,10 @@ fn run_subcommand(
     mode: StorageMode,
     policy: disktree_scanner::CachePolicy,
 ) -> Result<()> {
-    let scanner = Scanner::new(mode, policy)?;
     match command {
+        Command::Treemap(options) => return treemap::run(options),
         Command::Invalidate { paths, json } => {
+            let scanner = Scanner::new(mode, policy)?;
             let report = scanner.invalidate(&HostKey::Local, paths)?;
             if *json {
                 #[derive(Serialize)]
@@ -212,41 +214,47 @@ fn run_subcommand(
                 );
             }
         }
-        Command::Cache { action } => match action {
-            CacheAction::Status { json } => {
-                let stats = scanner.cache_stats()?;
-                if *json {
-                    let mut stdout = io::stdout().lock();
-                    serde_json::to_writer_pretty(&mut stdout, &stats)?;
-                    writeln!(stdout)?;
-                } else {
-                    println!("mode:         {:?}", scanner.active_mode());
-                    if let Some(path) = &stats.db_path {
-                        println!("db_path:      {}", path.display());
+        Command::Cache { action } => {
+            let scanner = Scanner::new(mode, policy)?;
+            match action {
+                CacheAction::Status { json } => {
+                    let stats = scanner.cache_stats()?;
+                    if *json {
+                        let mut stdout = io::stdout().lock();
+                        serde_json::to_writer_pretty(&mut stdout, &stats)?;
+                        writeln!(stdout)?;
+                    } else {
+                        println!("mode:         {:?}", scanner.active_mode());
+                        if let Some(path) = &stats.db_path {
+                            println!("db_path:      {}", path.display());
+                        }
+                        println!(
+                            "db_size:      {}",
+                            human_bytes(stats.db_bytes)
+                        );
+                        println!("hosts:        {}", stats.hosts);
+                        println!("indexed_dirs: {}", stats.indexed_dirs);
+                        println!("chunks:       {}", stats.chunks);
                     }
-                    println!("db_size:      {}", human_bytes(stats.db_bytes));
-                    println!("hosts:        {}", stats.hosts);
-                    println!("indexed_dirs: {}", stats.indexed_dirs);
-                    println!("chunks:       {}", stats.chunks);
+                }
+                CacheAction::Clear { json } => {
+                    scanner.clear_cache()?;
+                    if *json {
+                        println!(r#"{{"cleared":true}}"#);
+                    } else {
+                        println!("Cache cleared.");
+                    }
+                }
+                CacheAction::Prune { older_than, json } => {
+                    let pruned = scanner.prune_cache(*older_than)?;
+                    if *json {
+                        println!(r#"{{"pruned_chunks":{pruned}}}"#);
+                    } else {
+                        println!("Pruned {pruned} expired chunk(s).");
+                    }
                 }
             }
-            CacheAction::Clear { json } => {
-                scanner.clear_cache()?;
-                if *json {
-                    println!(r#"{{"cleared":true}}"#);
-                } else {
-                    println!("Cache cleared.");
-                }
-            }
-            CacheAction::Prune { older_than, json } => {
-                let pruned = scanner.prune_cache(*older_than)?;
-                if *json {
-                    println!(r#"{{"pruned_chunks":{pruned}}}"#);
-                } else {
-                    println!("Pruned {pruned} expired chunk(s).");
-                }
-            }
-        },
+        }
     }
     Ok(())
 }
