@@ -302,6 +302,13 @@ mod ssh_hosts {
     }
 }
 
+/// The units a size can be typed in, in the Filter menu: each 1024 of
+/// the one before, as sizes are shown. Up to the terabyte: a disk image
+/// or a backup set is a file that big.
+pub const fn size_units() -> [&'static str; 4] {
+    ["KiB", "MiB", "GiB", "TiB"]
+}
+
 /// Which screen the app is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -547,6 +554,10 @@ pub mod find_machine {
     pub struct State {
         pub epoch: u64,
         pub phase: Phase,
+        /// The Filter menu's words (`kind:cache`, `>bytes`), searched
+        /// beside the query but never shown in the field: the field is
+        /// for what was typed.
+        pub chosen: String,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -581,6 +592,11 @@ pub mod find_machine {
             found: Option<Arc<Matches>>,
         },
         Clear,
+        /// The Filter menu's words changed: search again with them, and
+        /// show only what matches, as Enter does.
+        Choose(String),
+        /// Drop the typed query and keep the Filter menu's words.
+        ClearQuery,
     }
 
     #[derive(Debug)]
@@ -636,7 +652,11 @@ pub mod find_machine {
 
     /// Pure transition: no background tasks, no GPUI context, no clocks.
     pub fn step(state: State, event: Event) -> (State, Vec<Effect>) {
-        let State { epoch, phase } = state;
+        let State {
+            epoch,
+            phase,
+            chosen,
+        } = state;
         match (phase, event) {
             // Clear is valid from every phase and invalidates any in-flight search.
             (
@@ -648,6 +668,7 @@ pub mod find_machine {
             ) => (
                 State {
                     epoch: epoch + 1,
+                    chosen: String::new(),
                     phase: Phase::Closed,
                 },
                 vec![Effect::InvalidateLayout],
@@ -657,6 +678,7 @@ pub mod find_machine {
             (Phase::Closed, Event::Open) => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Editing {
                         query: String::new(),
                         matches: None,
@@ -668,6 +690,7 @@ pub mod find_machine {
             (Phase::Applied { query, matches }, Event::Open) => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Editing {
                         query,
                         matches: Some(matches),
@@ -684,7 +707,7 @@ pub mod find_machine {
                 Event::PushText(text),
             ) => {
                 query.push_str(&text);
-                begin_search(epoch, query, matches)
+                begin_search(epoch, query, matches, chosen)
             }
             (
                 Phase::Editing {
@@ -693,7 +716,7 @@ pub mod find_machine {
                 Event::Backspace,
             ) => {
                 query.pop();
-                begin_search(epoch, query, matches)
+                begin_search(epoch, query, matches, chosen)
             }
 
             // Submit commits ready matches, defers while searching, or closes empty.
@@ -707,6 +730,7 @@ pub mod find_machine {
             ) => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Applying { query, matches },
                 },
                 vec![],
@@ -718,7 +742,7 @@ pub mod find_machine {
                     searching: false,
                 },
                 Event::Submit,
-            ) => finish_apply(epoch, query, matches),
+            ) => finish_apply(epoch, query, matches, chosen),
             (
                 Phase::Editing {
                     matches: None,
@@ -729,6 +753,7 @@ pub mod find_machine {
             ) => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Closed,
                 },
                 vec![],
@@ -744,6 +769,7 @@ pub mod find_machine {
             ) if done_epoch == epoch => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Editing {
                         query,
                         matches: found,
@@ -758,7 +784,9 @@ pub mod find_machine {
                     epoch: done_epoch,
                     found: Some(matches),
                 },
-            ) if done_epoch == epoch => finish_apply(epoch, query, matches),
+            ) if done_epoch == epoch => {
+                finish_apply(epoch, query, matches, chosen)
+            }
             (
                 Phase::Applying { .. },
                 Event::SearchFinished {
@@ -768,10 +796,22 @@ pub mod find_machine {
             ) if done_epoch == epoch => (
                 State {
                     epoch,
+                    chosen,
                     phase: Phase::Closed,
                 },
                 vec![Effect::InvalidateLayout],
             ),
+
+            // The menu's words are searched with whatever was typed; from
+            // a closed field that is nothing, and the field stays shut.
+            (phase, Event::Choose(words)) => {
+                let (query, matches) = phase.into_parts();
+                refilter(epoch, query, matches, words)
+            }
+            (phase, Event::ClearQuery) => {
+                let (_, matches) = phase.into_parts();
+                refilter(epoch, String::new(), matches, chosen)
+            }
 
             // Explicitly ignored events: non-applicable inputs or stale epochs.
             (
@@ -790,20 +830,86 @@ pub mod find_machine {
                 | Phase::Applying { .. }
                 | Phase::Applied { .. }),
                 Event::SearchFinished { .. },
-            ) => (State { epoch, phase }, vec![]),
+            ) => (
+                State {
+                    epoch,
+                    phase,
+                    chosen,
+                },
+                vec![],
+            ),
         }
+    }
+
+    /// What is searched for: the typed query, then the menu's words.
+    pub fn needle(query: &str, chosen: &str) -> String {
+        [query.trim(), chosen.trim()]
+            .into_iter()
+            .filter(|words| !words.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    impl Phase {
+        fn into_parts(self) -> (String, Option<Arc<Matches>>) {
+            match self {
+                Self::Closed => (String::new(), None),
+                Self::Editing { query, matches, .. }
+                | Self::Applying { query, matches } => (query, matches),
+                Self::Applied { query, matches } => (query, Some(matches)),
+            }
+        }
+    }
+
+    /// Search again and apply, keeping the query: the menu changed what
+    /// it means. Nothing left to ask closes the filter.
+    fn refilter(
+        epoch: u64,
+        query: String,
+        matches: Option<Arc<Matches>>,
+        chosen: String,
+    ) -> (State, Vec<Effect>) {
+        let epoch = epoch + 1;
+        let needle = needle(&query, &chosen);
+        if needle.is_empty() {
+            return (
+                State {
+                    epoch,
+                    phase: Phase::Closed,
+                    chosen,
+                },
+                vec![Effect::InvalidateLayout],
+            );
+        }
+        (
+            State {
+                epoch,
+                phase: Phase::Applying { query, matches },
+                chosen,
+            },
+            vec![
+                Effect::StartSearch {
+                    epoch,
+                    query: needle,
+                },
+                Effect::InvalidateLayout,
+            ],
+        )
     }
 
     fn begin_search(
         epoch: u64,
         query: String,
         matches: Option<Arc<Matches>>,
+        chosen: String,
     ) -> (State, Vec<Effect>) {
         let next_epoch = epoch + 1;
-        if query.trim().is_empty() {
+        let needle = needle(&query, &chosen);
+        if needle.is_empty() {
             return (
                 State {
                     epoch: next_epoch,
+                    chosen,
                     phase: Phase::Editing {
                         query,
                         matches: None,
@@ -813,10 +919,10 @@ pub mod find_machine {
                 vec![Effect::InvalidateLayout],
             );
         }
-        let needle = query.clone();
         (
             State {
                 epoch: next_epoch,
+                chosen,
                 phase: Phase::Editing {
                     query,
                     matches,
@@ -834,17 +940,26 @@ pub mod find_machine {
         epoch: u64,
         query: String,
         matches: Arc<Matches>,
+        chosen: String,
     ) -> (State, Vec<Effect>) {
         if matches.count == 0 {
             let needle = matches.needle.clone();
+            // Only the menu's words missed: there is nothing typed to
+            // edit, so the field stays shut and everything stays shown.
+            let phase = if query.trim().is_empty() {
+                Phase::Closed
+            } else {
+                Phase::Editing {
+                    query,
+                    matches: Some(matches),
+                    searching: false,
+                }
+            };
             return (
                 State {
                     epoch,
-                    phase: Phase::Editing {
-                        query,
-                        matches: Some(matches),
-                        searching: false,
-                    },
+                    phase,
+                    chosen,
                 },
                 vec![Effect::WarnNoMatches(needle), Effect::InvalidateLayout],
             );
@@ -853,6 +968,7 @@ pub mod find_machine {
         (
             State {
                 epoch,
+                chosen,
                 phase: Phase::Applied { query, matches },
             },
             vec![
@@ -1279,6 +1395,27 @@ pub struct Disktree {
     pub scan_elapsed: Option<Duration>,
     /// Unix seconds when the tree landed: the "now" ages are measured from.
     pub scanned_at: i64,
+    /// The Filter button's menu is open.
+    pub filter_menu: bool,
+    /// The kinds of data the Filter menu has ticked: any of them is shown.
+    /// Kept apart from the name typed after `/`, which the field shows.
+    pub filter_kinds: Vec<disktree_core::classify::Category>,
+    /// The least and the most a file may hold, in bytes, from the menu.
+    pub filter_least: Option<u64>,
+    pub filter_most: Option<u64>,
+    /// Which unit each of the menu's two size fields is read in, the
+    /// least then the most: an index into [`size_units`]. Each has its
+    /// own, so "from 500 MiB to 4 GiB" is typed as it is said.
+    pub size_unit: [usize; 2],
+    /// The dropdowns those units are picked from, built each time the
+    /// menu opens so each starts on the unit then in force.
+    pub unit_selects: Option<[Entity<gpui_omarchy::ChoiceState>; 2]>,
+    /// What is wrong with a typed size and which field it is in, the
+    /// least (`0`) or the most (`1`): said beside that field, in words,
+    /// until it is put right.
+    pub size_error: Option<(usize, String)>,
+    /// The menu's least and most fields, built the first time it opens.
+    pub size_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
 }
 
 impl Disktree {
@@ -1452,6 +1589,15 @@ impl Disktree {
             scan_started: None,
             scan_elapsed: None,
             scanned_at: now_seconds(),
+            filter_menu: false,
+            filter_kinds: Vec::new(),
+            filter_least: None,
+            filter_most: None,
+            // Megabytes: the unit most "large files" are counted in.
+            size_unit: [1, 1],
+            unit_selects: None,
+            size_error: None,
+            size_inputs: None,
         };
         if local && start {
             tree.device = device_for(&tree.root_path);
@@ -4665,11 +4811,15 @@ impl Disktree {
     }
 
     /// Drive the pure [`find_machine`] and execute any emitted effects.
-    fn step_find(
+    pub fn step_find(
         &mut self,
         event: find_machine::Event,
         cx: &mut Context<'_, Self>,
     ) {
+        // Clear drops the menu's choice along with the name.
+        if matches!(event, find_machine::Event::Clear) {
+            self.forget_chosen();
+        }
         let state = std::mem::take(&mut self.find);
         let (next, effects) = find_machine::step(state, event);
         self.find = next;
@@ -4733,10 +4883,14 @@ impl Disktree {
                     .map(|(_, crumbs)| crumbs.clone());
             }
             find_machine::Effect::WarnNoMatches(needle) => {
-                self.notice = Some((
-                    format!("nothing here matches {needle}"),
-                    Status::Warning,
-                ));
+                // The menu's choices travel as words no one typed, so they
+                // are not read back; a name alone is.
+                let what = if self.filter_chosen() {
+                    "nothing here matches the filter".to_owned()
+                } else {
+                    format!("nothing here matches {needle}")
+                };
+                self.notice = Some((what, Status::Warning));
             }
             find_machine::Effect::ClearNotice => {
                 self.notice = None;
@@ -4757,6 +4911,330 @@ impl Disktree {
             if matches!(effect, find_machine::Effect::InvalidateLayout) {
                 self.filter_epoch += 1;
             }
+        }
+        self.forget_chosen();
+    }
+
+    // ── filtering by kind and size ──────────────────────────────────────
+
+    /// The kinds and sizes chosen in the Filter menu, as the words the
+    /// search reads beside the name typed after `/`. They are held apart
+    /// so the field shows only what was typed.
+    pub fn chosen_words(&self) -> String {
+        use disktree_core::filter::{
+            KIND_PREFIX, LEAST_PREFIX, MOST_PREFIX, kind_key,
+        };
+        let mut words: Vec<String> = Vec::new();
+        for kind in &self.filter_kinds {
+            words.push(format!("{KIND_PREFIX}{}", kind_key(*kind)));
+        }
+        if let Some(least) = self.filter_least {
+            words.push(format!("{LEAST_PREFIX}{least}"));
+        }
+        if let Some(most) = self.filter_most {
+            words.push(format!("{MOST_PREFIX}{most}"));
+        }
+        words.join(" ")
+    }
+
+    /// How many things the Filter menu asks for: each ticked kind, and
+    /// each size that is set.
+    pub fn filter_count(&self) -> usize {
+        self.filter_kinds.len()
+            + usize::from(self.filter_least.is_some())
+            + usize::from(self.filter_most.is_some())
+    }
+
+    /// The menu's choices read back as a sentence, so what is in force is
+    /// said in words and not only shown by ticks.
+    pub fn filter_sentence(&self) -> String {
+        use disktree_core::size::human_bytes;
+        // Nothing is hidden when nothing matched: see
+        // `find_machine::finish_apply`.
+        let none = !self.find.is_applied()
+            && !self.find.is_searching()
+            && self.find.matches().is_none_or(|found| found.count == 0);
+        if self.filter_chosen() && none {
+            return "Nothing here matches, so everything is shown".into();
+        }
+        let kinds = self
+            .filter_kinds
+            .iter()
+            .map(|kind| kind.label())
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let sizes = match (self.filter_least, self.filter_most) {
+            (Some(least), Some(most)) => {
+                format!("from {} to {}", human_bytes(least), human_bytes(most))
+            }
+            (Some(least), None) => format!("{} or more", human_bytes(least)),
+            (None, Some(most)) => format!("{} or less", human_bytes(most)),
+            (None, None) => String::new(),
+        };
+        match (kinds.is_empty(), sizes.is_empty()) {
+            (true, true) => "Showing everything".into(),
+            (false, true) => format!("Showing {kinds}"),
+            (true, false) => format!("Showing files of {sizes}"),
+            (false, false) => format!("Showing {kinds}, {sizes}"),
+        }
+    }
+
+    /// Whether the Filter menu asks for anything, whatever the name does.
+    pub const fn filter_chosen(&self) -> bool {
+        !self.filter_kinds.is_empty()
+            || self.filter_least.is_some()
+            || self.filter_most.is_some()
+    }
+
+    /// Open the Filter menu, its size fields showing the sizes in force,
+    /// or close it.
+    pub fn toggle_filter_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.filter_menu {
+            self.close_filter_menu(cx);
+            return;
+        }
+        let (least, most) = if let Some(inputs) = self.size_inputs.clone() {
+            inputs
+        } else {
+            // An empty field says what empty means, rather than nothing.
+            let field = |window: &mut Window, cx: &mut Context<'_, Self>| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("No limit"))
+            };
+            let least = field(window, cx);
+            let most = field(window, cx);
+            for input in [&least, &most] {
+                cx.subscribe_in(input, window, Self::on_size_event).detach();
+            }
+            self.size_inputs = Some((least.clone(), most.clone()));
+            (least, most)
+        };
+        let units = self.size_unit;
+        self.unit_selects = Some([0, 1].map(|side| {
+            let select = cx.new(|cx| {
+                gpui_omarchy::ChoiceState::new(
+                    size_units()
+                        .into_iter()
+                        .map(|unit| gpui_omarchy::ChoiceItem::new(unit, unit))
+                        .collect(),
+                    window,
+                    cx,
+                )
+                .label(if side == 0 {
+                    "Unit of the min size"
+                } else {
+                    "Unit of the max size"
+                })
+                .default_selected(units[side])
+            });
+            cx.observe(&select, move |this, select, cx| {
+                let picked = select.read(cx).selected().and_then(|item| {
+                    size_units()
+                        .into_iter()
+                        .position(|unit| unit == item.value.as_ref())
+                });
+                if let Some(unit) = picked
+                    && unit != this.size_unit[side]
+                {
+                    this.set_size_unit(side, unit, cx);
+                }
+            })
+            .detach();
+            select
+        }));
+        for (input, bytes, unit) in [
+            (&least, self.filter_least, units[0]),
+            (&most, self.filter_most, units[1]),
+        ] {
+            // What was typed stays as typed while it still means the
+            // size in force: written back from the bytes it would be
+            // rounded, and the next Apply would move the limit.
+            if size_typed(&input.read(cx).value(), unit) == Ok(bytes) {
+                continue;
+            }
+            let shown =
+                bytes.map_or_else(String::new, |bytes| size_shown(bytes, unit));
+            input.update(cx, |state, cx| state.set_value(shown, window, cx));
+        }
+        // The keyboard starts inside the menu, so Tab and Shift+Tab walk
+        // its controls; from the treemap they would not reach it.
+        least.update(cx, |state, cx| state.focus(window, cx));
+        self.size_error = None;
+        self.filter_menu = true;
+        self.crumb_menu = None;
+        cx.notify();
+    }
+
+    /// Put the Filter menu away and return the keyboard to the treemap.
+    pub fn close_filter_menu(&mut self, cx: &mut Context<'_, Self>) {
+        self.filter_menu = false;
+        self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
+    /// Tick or untick one kind of data. Any ticked kind is shown, so the
+    /// menu stays open for the next.
+    pub fn toggle_filter_kind(
+        &mut self,
+        kind: disktree_core::classify::Category,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(at) = self.filter_kinds.iter().position(|on| *on == kind) {
+            self.filter_kinds.remove(at);
+        } else {
+            self.filter_kinds.push(kind);
+        }
+        self.rerun_filter(cx);
+    }
+
+    /// Read one size field, the least (`0`) or the most (`1`), in another
+    /// unit: the number stays as it was typed and means something else,
+    /// as changing a unit does.
+    pub fn set_size_unit(
+        &mut self,
+        side: usize,
+        unit: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let side = side.min(1);
+        let unit = unit.min(size_units().len() - 1);
+        self.size_unit[side] = unit;
+        // The dropdown shows it too, when this did not come from there.
+        if let Some(selects) = &self.unit_selects {
+            let select = selects[side].clone();
+            let shown = select
+                .read(cx)
+                .selected()
+                .is_some_and(|item| item.value.as_ref() == size_units()[unit]);
+            if !shown {
+                select.update(cx, |state, cx| {
+                    state.set_selected(Some(unit), cx);
+                });
+            }
+        }
+        self.apply_sizes(cx);
+    }
+
+    /// Empty one size field, the least (`0`) or the most (`1`), and lift
+    /// that limit at once: the cross in a field is an action, not an
+    /// edit waiting for Apply.
+    pub fn clear_size(
+        &mut self,
+        side: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((least, most)) = self.size_inputs.clone() else {
+            return;
+        };
+        let input = if side == 0 { least } else { most };
+        input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        self.apply_sizes(cx);
+    }
+
+    /// Take the least and most sizes from the menu's fields. An empty
+    /// field is no limit on that side.
+    pub fn apply_sizes(&mut self, cx: &mut Context<'_, Self>) {
+        let Some((least, most)) = self.size_inputs.clone() else {
+            return;
+        };
+        let typed = |input: &Entity<InputState>, unit: usize| {
+            size_typed(&input.read(cx).value(), unit)
+        };
+        let units = self.size_unit;
+        // Each failure names its field and the way out of it, and is
+        // shown beside that field: see `views::filter_control`.
+        let not_a_number = |side: &str| {
+            format!("{side} is not a number. Type one such as 1.5.")
+        };
+        match (typed(&least, units[0]), typed(&most, units[1])) {
+            (Err(()), _) => {
+                self.size_error = Some((0, not_a_number("Min")));
+            }
+            (_, Err(())) => {
+                self.size_error = Some((1, not_a_number("Max")));
+            }
+            (Ok(Some(least)), Ok(Some(most))) if least > most => {
+                self.size_error = Some((
+                    1,
+                    format!(
+                        "Max is below Min. Raise Max above {}.",
+                        disktree_core::size::human_bytes(least)
+                    ),
+                ));
+            }
+            (Ok(least), Ok(most)) => {
+                self.filter_least = least;
+                self.filter_most = most;
+                self.size_error = None;
+                self.rerun_filter(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Untick every kind and lift both sizes; a name being searched for
+    /// stays, since it was not asked for here.
+    pub fn clear_chosen_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.forget_chosen();
+        if let Some((least, most)) = self.size_inputs.clone() {
+            least.update(cx, |state, cx| state.set_value("", window, cx));
+            most.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.size_error = None;
+        self.rerun_filter(cx);
+    }
+
+    /// Search again with the filter as it now stands, and show only what
+    /// matches, as Enter in the name field does.
+    fn rerun_filter(&mut self, cx: &mut Context<'_, Self>) {
+        let words = self.chosen_words();
+        self.step_find(find_machine::Event::Choose(words), cx);
+        cx.notify();
+    }
+
+    /// Untick every kind and lift both sizes, without searching again.
+    fn forget_chosen(&mut self) {
+        self.filter_kinds.clear();
+        self.filter_least = None;
+        self.filter_most = None;
+    }
+
+    /// Apply, from the button or Enter: the sizes are taken, and when one
+    /// is wrong the keyboard is put in its field, where the fix is typed.
+    pub fn press_apply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.apply_sizes(cx);
+        if let Some((side, _)) = &self.size_error
+            && let Some((least, most)) = self.size_inputs.clone()
+        {
+            let input = if *side == 0 { least } else { most };
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    fn on_size_event(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) && self.filter_menu {
+            self.press_apply(window, cx);
         }
     }
 
@@ -5001,6 +5479,19 @@ impl Disktree {
             return;
         }
 
+        // The Filter menu has fields to type sizes in, so keys are text
+        // there.
+        if self.filter_menu {
+            // An open dropdown takes Escape for itself first.
+            let picking = self.unit_selects.as_ref().is_some_and(|selects| {
+                selects.iter().any(|select| select.read(cx).is_open())
+            });
+            if key == "escape" && !picking {
+                self.close_filter_menu(cx);
+            }
+            return;
+        }
+
         // The volume picker owns its keys while open: arrows move, Enter
         // picks, Escape closes, and nothing behind it acts.
         if self.volumes_open {
@@ -5043,6 +5534,11 @@ impl Disktree {
         // tree, and Escape always means "give the keyboard back".
         if self.screen == Screen::Explore && self.find.is_editing() {
             match key {
+                // The name alone: what the Filter menu holds was not
+                // typed here, and its own Clear leaves the name in turn.
+                "escape" if self.filter_chosen() => {
+                    self.step_find(find_machine::Event::ClearQuery, cx);
+                }
                 "escape" => self.step_find(find_machine::Event::Clear, cx),
                 "enter" => self.step_find(find_machine::Event::Submit, cx),
                 "backspace" => {
@@ -5750,6 +6246,39 @@ pub fn restart_args(
     args
 }
 
+/// A size typed in the Filter menu, in bytes: `None` for an empty field,
+/// which asks nothing, and an error for anything that is not a size.
+fn size_typed(text: &str, unit: usize) -> Result<Option<u64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let number: f64 = text.parse().map_err(|_| ())?;
+    let bytes = number * UNIT_STEP.powi(unit_power(unit));
+    // `inf` and `nan` parse as numbers; neither is a size.
+    if !(bytes.is_finite() && (0.0..1e18).contains(&bytes)) {
+        return Err(());
+    }
+    Ok(Some(bytes as u64))
+}
+
+/// `bytes` as the number to show in a size field read in `unit`, without
+/// the zeros a whole number does not need.
+fn size_shown(bytes: u64, unit: usize) -> String {
+    let number = bytes as f64 / UNIT_STEP.powi(unit_power(unit));
+    let text = format!("{number:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// What one of [`size_units`] is of the one before: binary, as sizes are
+/// shown.
+const UNIT_STEP: f64 = 1024.0;
+
+/// How many steps above a byte a unit of [`size_units`] is.
+fn unit_power(unit: usize) -> i32 {
+    i32::try_from(unit.min(size_units().len() - 1)).unwrap_or(0) + 1
+}
+
 /// Now, in Unix seconds.
 pub fn now_seconds() -> i64 {
     std::time::SystemTime::now()
@@ -5967,6 +6496,7 @@ mod tests {
         let sample_matches = |needle: &str, count: usize| {
             Arc::new(disktree_core::filter::Matches {
                 needle: needle.to_owned(),
+                query: disktree_core::filter::Query::default(),
                 base: Vec::new(),
                 keep: FxHashMap::default(),
                 count,
@@ -6035,6 +6565,59 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::InvalidateLayout))
         );
+    }
+
+    #[test]
+    fn find_machine_searches_the_menu_words_beside_the_query() {
+        use find_machine::{Effect, Event, Phase, State, step};
+
+        // Chosen from a closed field: searched alone, and the field stays
+        // shut when it lands with nothing.
+        let (state, effects) =
+            step(State::default(), Event::Choose("kind:git".into()));
+        assert!(matches!(state.phase, Phase::Applying { .. }));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartSearch { query, .. }, Effect::InvalidateLayout]
+                if query == "kind:git"
+        ));
+        let miss = Arc::new(disktree_core::filter::Matches {
+            needle: "kind:git".into(),
+            ..Default::default()
+        });
+        let epoch = state.epoch;
+        let (state, _) = step(
+            state,
+            Event::SearchFinished {
+                epoch,
+                found: Some(miss),
+            },
+        );
+        assert!(!state.is_visible());
+        assert_eq!(state.chosen, "kind:git");
+
+        // Typing searches the name with the menu's words; the field shows
+        // the name alone.
+        let (state, _) = step(state, Event::Open);
+        let (state, effects) = step(state, Event::PushText("b".into()));
+        assert_eq!(state.query(), "b");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartSearch { query, .. }] if query == "b kind:git"
+        ));
+
+        // Dropping the name keeps the menu's words; Clear drops both.
+        let (state, effects) = step(state, Event::ClearQuery);
+        assert_eq!(state.query(), "");
+        assert!(matches!(
+            effects.first(),
+            Some(Effect::StartSearch { query, .. }) if query == "kind:git"
+        ));
+        let (state, _) = step(state, Event::Clear);
+        assert!(state.chosen.is_empty());
+        let (state, effects) = step(state, Event::Choose(String::new()));
+        assert!(matches!(state.phase, Phase::Closed));
+        assert!(matches!(effects.as_slice(), [Effect::InvalidateLayout]));
     }
 
     #[test]
