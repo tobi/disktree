@@ -1232,6 +1232,10 @@ pub struct Disktree {
     pub focus: FocusHandle,
     /// A trail crumb's sibling menu, when open.
     pub crumb_menu: Option<CrumbMenu>,
+    /// The path field in the top bar, built the first time it is opened.
+    pub path_input: Option<Entity<InputState>>,
+    /// The trail is a text field just now: see [`Self::open_path_bar`].
+    pub path_open: bool,
 
     pub color_mode: ColorMode,
     /// The largest things worth clearing, recomputed when a scan lands.
@@ -1426,6 +1430,8 @@ impl Disktree {
             show_selection: true,
             focus: cx.focus_handle(),
             crumb_menu: None,
+            path_input: None,
+            path_open: false,
             color_mode: ColorMode::Kind,
             insights: Vec::new(),
             git: FxHashMap::default(),
@@ -4760,6 +4766,172 @@ impl Disktree {
         }
     }
 
+    // ── the path field ──────────────────────────────────────────────────
+
+    /// Click the empty part of the trail, or `ctrl l`: the trail becomes a
+    /// text field holding the path on screen, selected. Copy it from there,
+    /// or type or paste another over it and press Enter to go there, as a
+    /// file manager's address bar does.
+    pub fn open_path_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.can_start_over() {
+            return;
+        }
+        let input = if let Some(input) = self.path_input.clone() {
+            input
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            cx.subscribe_in(&input, window, Self::on_path_event)
+                .detach();
+            self.path_input = Some(input.clone());
+            input
+        };
+        let shown = self.current_path().display().to_string();
+        input.update(cx, |state, cx| {
+            state.set_value(shown, window, cx);
+            state.select_all(window, cx);
+            state.focus(window, cx);
+        });
+        self.path_open = true;
+        self.crumb_menu = None;
+        cx.notify();
+    }
+
+    /// Put the trail back and return the keyboard to the treemap.
+    pub fn close_path_bar(&mut self, cx: &mut Context<'_, Self>) {
+        self.path_open = false;
+        self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
+    fn on_path_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } if self.path_open => {
+                let typed = input.read(cx).value().to_string();
+                // A path that cannot be used leaves the field open, with
+                // the reason beside it, so it can be corrected in place.
+                if self.go_to_path(&typed, cx) {
+                    self.close_path_bar(cx);
+                    self.apply_focus(window, cx);
+                }
+            }
+            // The keyboard went elsewhere, to a click on the mosaic say:
+            // the field has nothing left to do.
+            InputEvent::Blur if self.path_open => {
+                self.path_open = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Go to a path that was typed or pasted. Inside the scanned tree that
+    /// is a step within it; above the root it widens the scan, reusing what
+    /// is measured; anywhere else it is scanned from scratch. A file names
+    /// the directory it is in. Returns whether there was somewhere to go.
+    pub fn go_to_path(
+        &mut self,
+        typed: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        // "Copy as path" in File Explorer wraps the path in quotes.
+        let typed = typed.trim().trim_matches('"').trim();
+        let directory = match self.typed_directory(typed) {
+            Ok(directory) => directory,
+            Err(why) => {
+                self.notice = Some((why, Status::Warning));
+                cx.notify();
+                return false;
+            }
+        };
+        self.notice = None;
+        let within = self.crumbs_for_path(&directory).map(|mut crumbs| {
+            // Only a remote file gets this far: there is no disk here to
+            // ask, so the tree says it is a file.
+            if self.node_at(&crumbs).is_some_and(|node| !node.is_dir()) {
+                crumbs.pop();
+            }
+            crumbs
+        });
+        if let Some(crumbs) = within {
+            self.go_to(crumbs, cx);
+        } else if self.path_style().is_below(&self.root_path, &directory) {
+            self.widen_to(directory, cx);
+        } else {
+            // Elsewhere, or inside the root but not in the tree: hidden
+            // while hidden entries are skipped, or made since the scan.
+            self.set_root(directory, cx);
+        }
+        true
+    }
+
+    /// The directory a typed path names, or why it names none.
+    fn typed_directory(&self, typed: &str) -> Result<PathBuf, String> {
+        let not_full = || format!("{typed} is not a full path: start from /");
+        if self.remote.is_some() {
+            // Another machine's path is never looked up here, where the
+            // same path may be something else; the tree, or the scan over
+            // SSH, says whether it is there.
+            let path = PathBuf::from(typed);
+            return if self.path_style().is_absolute(&path) {
+                Ok(path)
+            } else {
+                Err(not_full())
+            };
+        }
+        let path = typed_path(typed).ok_or_else(not_full)?;
+        // Canonical, like a root from the command line, so the tree's own
+        // paths and this one can be compared.
+        let real = dunce::canonicalize(&path)
+            .map_err(|_| format!("{} cannot be read", path.display()))?;
+        if real.is_dir() {
+            return Ok(real);
+        }
+        Ok(real
+            .parent()
+            .map_or_else(|| real.clone(), Path::to_path_buf))
+    }
+
+    /// The key that needs the window: `ctrl l` for the path field. Only
+    /// where the treemap has the keyboard, so it does not fire under a
+    /// dialog, a menu or the filter.
+    pub fn on_window_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let quiet = self.can_start_over()
+            && !self.path_open
+            && !self.find.is_editing()
+            && !self.show_help
+            && self.crumb_menu.is_none();
+        if !quiet {
+            return false;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let chord = modifiers.control || modifiers.platform;
+        // The address bar's key in browsers and file managers.
+        if event.keystroke.key == "l"
+            && chord
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            self.open_path_bar(window, cx);
+            return true;
+        }
+        false
+    }
+
     // ── input ───────────────────────────────────────────────────────────
 
     /// Handle a key press.
@@ -4998,6 +5170,15 @@ impl Disktree {
         // The alert dialog owns Enter and Escape while it is open; a key that
         // bubbles up to here must not also act on the screen behind it.
         if self.confirm_open {
+            return;
+        }
+
+        // So does the path field: what is typed there is text, not
+        // commands. Escape arrives here once the field has no use for it.
+        if self.path_open {
+            if key == "escape" {
+                self.close_path_bar(cx);
+            }
             return;
         }
 
@@ -5748,6 +5929,24 @@ pub fn restart_args(
     args.push(depth.to_string().into());
     args.push(root.as_os_str().to_owned());
     args
+}
+
+/// What was typed in the path field, as a path to look for: `~` is the home
+/// directory, and a bare drive letter is that drive's root. `None` for a
+/// relative path, which has no directory here to be relative to.
+fn typed_path(typed: &str) -> Option<PathBuf> {
+    // `D:` alone means "the current directory on D" to Windows, which a
+    // window does not have; the drive is what was meant.
+    let drive = cfg!(windows)
+        && typed.len() == 2
+        && typed.ends_with(':')
+        && typed.starts_with(|letter: char| letter.is_ascii_alphabetic());
+    let path = if drive {
+        PathBuf::from(format!("{typed}\\"))
+    } else {
+        expand_tilde(typed)
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// Now, in Unix seconds.
