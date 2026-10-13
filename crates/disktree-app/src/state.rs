@@ -43,6 +43,7 @@ use gpui_kit::{
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::appearance::ThemeChoice;
 use crate::git::GitState;
 
 use crate::marks::{Marks, is_hidden};
@@ -1152,6 +1153,8 @@ pub struct Disktree {
     remote_platform: String,
     pub remote_identity: Option<disktree_core::identity::HostIdentity>,
     pub home: Option<PathBuf>,
+    /// Whose palette is drawn; for this run only.
+    pub theme_choice: ThemeChoice,
     pub options: ScanOptions,
     scanner: Scanner,
     pub arena: Option<Arc<TreeArena>>,
@@ -1364,6 +1367,7 @@ impl Disktree {
             remote_platform: String::new(),
             remote_identity: None,
             home,
+            theme_choice: ThemeChoice::default(),
             options,
             scanner,
             arena: None,
@@ -4761,6 +4765,45 @@ impl Disktree {
     }
 
     // ── input ───────────────────────────────────────────────────────────
+
+    /// `T`, the one key that needs the window: the theme follows its
+    /// appearance. Only where the treemap has the keyboard, so it does not
+    /// fire under a dialog, a menu or the filter.
+    pub fn on_window_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let quiet = self.can_start_over()
+            && !self.find.is_editing()
+            && !self.show_help
+            && self.crumb_menu.is_none();
+        let modifiers = &event.keystroke.modifiers;
+        let chord = modifiers.control || modifiers.platform;
+        let shifted = modifiers.shift && !chord && !modifiers.alt;
+        if !(quiet && shifted && event.keystroke.key == "t") {
+            return false;
+        }
+        self.cycle_theme(window, cx);
+        true
+    }
+
+    /// `T`: the system's theme, then light, then dark, and round again.
+    pub fn cycle_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.theme_choice = self.theme_choice.next();
+        crate::appearance::choose(
+            self.theme_choice,
+            window.appearance(),
+            self.home.as_deref(),
+            cx,
+        );
+        self.notice = Some((
+            format!("{} theme", self.theme_choice.name()),
+            Status::Neutral,
+        ));
+        cx.notify();
+    }
 
     /// Handle a key press.
     pub fn on_key_down(
