@@ -1661,6 +1661,7 @@ fn view_settings(
     let depth_control = with_tooltip(
         div()
             .id("depth")
+            .debug_selector(|| "depth".into())
             .flex()
             .flex_row()
             .items_center()
@@ -1688,6 +1689,38 @@ fn view_settings(
         .child(mode)
         .child(hidden)
         .child(depth_control)
+        .child(repository_button(&theme, cx))
+}
+
+/// A glyph on the bar that does one thing when clicked.
+fn bar_icon(
+    id: &'static str,
+    name: gpui_omarchy::IconName,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .p(space::XS)
+        .text_color(theme.secondary)
+        .hover(|style| style.bg(theme.hover_fill()).text_color(theme.bright))
+        .child(gpui_omarchy::icon(name).size(icon::MD))
+}
+
+/// The way to the source, the releases and the issue tracker.
+fn repository_button(
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> Stateful<Div> {
+    with_tooltip(
+        bar_icon("repository", gpui_omarchy::IconName::Github, theme).on_click(
+            cx.listener(|this, _, window, cx| {
+                Disktree::open_repository(cx);
+                window.focus(&this.focus, cx);
+            }),
+        ),
+        "disktree on GitHub",
+    )
 }
 
 // ── trail and legend ────────────────────────────────────────────────────
