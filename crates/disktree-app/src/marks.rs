@@ -4,13 +4,15 @@
 //! re-scanned after a removal, and a mark must survive that (or be reported as
 //! gone) rather than silently pointing at a different node.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
 
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::Target;
 use disktree_core::tree::{Metric, Node};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Marked paths, in the order they were marked.
 ///
@@ -20,10 +22,22 @@ use rustc_hash::FxHashSet;
 #[derive(Debug, Default)]
 pub struct Marks {
     items: Vec<Target>,
-    index: FxHashSet<OsString>,
+    index: BTreeSet<OsString>,
     /// Bumped whenever the marks, or the tree they were last read from,
     /// change: what a cache derived from them is keyed by.
     generation: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Refresh,
+    Crumbs,
+}
+
+#[derive(Default)]
+struct Wanted<'a> {
+    found: Option<(usize, Node<'a>)>,
+    marks: Vec<usize>,
 }
 
 impl Marks {
@@ -79,8 +93,135 @@ impl Marks {
         self.index.clear();
     }
 
-    /// Re-read sizes from a freshly scanned tree and drop marks whose path no
-    /// longer exists, so the tally never claims space that is already gone.
+    pub fn ancestor<'a>(
+        &self,
+        path: &'a Path,
+        style: PathStyle,
+    ) -> Option<&'a Path> {
+        style.ancestors(path).skip(1).find(|parent| {
+            #[cfg(test)]
+            WORK.set(WORK.get() + 1);
+            self.contains(parent)
+        })
+    }
+
+    /// Paths built by `PathStyle` use the same separator after each parent.
+    /// Include it in the prefix so "a-" cannot hide "a/b" in lexical order.
+    /// Exclude the prefix itself, which can be the marked root.
+    pub fn absorb(&mut self, path: &Path, style: PathStyle) -> usize {
+        let prefix = style.join(path, "").into_os_string();
+        #[cfg(test)]
+        WORK.set(WORK.get() + 1);
+        if !self
+            .index
+            .range((Excluded(prefix), Unbounded))
+            .next()
+            .is_some_and(|next| style.is_below(Path::new(next), path))
+        {
+            return 0;
+        }
+        let before = self.items.len();
+        self.items.retain(|item| {
+            #[cfg(test)]
+            WORK.set(WORK.get() + 1);
+            if style.is_below(&item.path, path) {
+                self.index.remove(item.path.as_os_str());
+                false
+            } else {
+                true
+            }
+        });
+        self.generation += 1;
+        before - self.items.len()
+    }
+
+    pub fn crumbs(
+        &self,
+        root_path: &Path,
+        root: Node<'_>,
+        style: PathStyle,
+    ) -> FxHashSet<Vec<usize>> {
+        self.resolve(root_path, root, style, Lookup::Crumbs)
+            .into_iter()
+            .flatten()
+            .map(|(_, crumbs)| crumbs)
+            .collect()
+    }
+
+    /// Group requests by the next name before walking a directory. Each
+    /// visible entry is visited at most once, and scratch space depends on
+    /// the requested paths even when a directory has millions of children.
+    fn resolve<'a>(
+        &self,
+        root_path: &Path,
+        root: Node<'a>,
+        style: PathStyle,
+        lookup: Lookup,
+    ) -> Vec<Option<(Node<'a>, Vec<usize>)>> {
+        let mut result = vec![None; self.len()];
+        let mut paths = Vec::new();
+        let mut requests = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if let Some(names) = style.relative(root_path, &item.path) {
+                requests.push(paths.len());
+                paths.push((i, names.into_iter(), Vec::new()));
+            }
+        }
+        let mut pending = vec![(root, requests)];
+        while let Some((parent, requests)) = pending.pop() {
+            let mut wanted = FxHashMap::default();
+            for request in requests {
+                let (i, names, crumbs) = &mut paths[request];
+                if let Some(name) = names.next() {
+                    let group =
+                        wanted.entry(name).or_insert_with(Wanted::default);
+                    group.marks.push(request);
+                } else {
+                    result[*i] = Some((parent, std::mem::take(crumbs)));
+                }
+            }
+            if wanted.is_empty() {
+                continue;
+            }
+            let mut remaining = wanted.len();
+            for (index, child) in parent.child_entries().enumerate() {
+                #[cfg(test)]
+                WORK.set(WORK.get() + 1);
+                let Some(group) = wanted.get_mut(child.name()) else {
+                    continue;
+                };
+                // Lossy names may collide. Explore takes the first visible
+                // entry, while child_named searches directories first.
+                if group.found.is_none()
+                    || (matches!(lookup, Lookup::Refresh)
+                        && child.is_dir()
+                        && group.found.is_some_and(|(_, n)| !n.is_dir()))
+                {
+                    group.found = Some((index, child.node()));
+                    if matches!(lookup, Lookup::Crumbs) {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for group in wanted.into_values() {
+                let Some((index, child)) = group.found else {
+                    continue;
+                };
+                if matches!(lookup, Lookup::Crumbs) {
+                    for &request in &group.marks {
+                        paths[request].2.push(index);
+                    }
+                }
+                pending.push((child, group.marks));
+            }
+        }
+        result
+    }
+
+    /// Missing paths stay in Review but contribute no bytes.
     pub fn refresh(
         &mut self,
         root_path: &Path,
@@ -88,23 +229,25 @@ impl Marks {
         _metric: Metric,
         style: PathStyle,
     ) {
-        let mut resolved = Vec::with_capacity(self.items.len());
-        for item in &self.items {
-            match find(root_path, root, &item.path, style) {
-                Some(node) => resolved.push(Target {
-                    bytes: node.bytes(),
-                    is_dir: node.is_dir(),
-                    hidden: is_hidden(&item.path, style),
-                    path: item.path.clone(),
-                }),
-                None => resolved.push(Target {
-                    bytes: 0,
-                    ..item.clone()
-                }),
+        if let [item] = self.items.as_mut_slice() {
+            update(item, find(root_path, root, &item.path, style), style);
+        } else if !self.is_empty() {
+            let nodes = self.resolve(root_path, root, style, Lookup::Refresh);
+            for (item, resolved) in self.items.iter_mut().zip(nodes) {
+                update(item, resolved.map(|(node, _)| node), style);
             }
         }
-        self.items = resolved;
         self.generation += 1;
+    }
+}
+
+fn update(item: &mut Target, node: Option<Node<'_>>, style: PathStyle) {
+    if let Some(node) = node {
+        item.bytes = node.bytes();
+        item.is_dir = node.is_dir();
+        item.hidden = is_hidden(&item.path, style);
+    } else {
+        item.bytes = 0;
     }
 }
 
@@ -179,6 +322,103 @@ mod tests {
             bytes,
             is_dir: false,
             hidden: false,
+        }
+    }
+
+    #[test]
+    fn a_mark_ending_in_a_separator_covers_its_children() {
+        let mut marks = Marks::default();
+        marks.toggle(target("/child", 1));
+        marks.toggle(target("/", 1));
+        assert_eq!(marks.absorb(Path::new("/"), PathStyle::Posix), 1);
+        assert_eq!(marks.len(), 1);
+    }
+
+    #[test]
+    fn posix_mark_sequences_match_a_flat_queue() {
+        // All four-step histories include re-adds after absorption, a
+        // separator from another platform and a near-prefix neighbour.
+        let paths = ["/a", "/a/b", "/a/b/c", "/a-", r"/a\b", "/z"];
+        let style = PathStyle::Posix;
+        for mut code in 0..paths.len().pow(4) {
+            let mut marks = Marks::default();
+            let mut model: Vec<&str> = Vec::new();
+            for _ in 0..4 {
+                let name = paths[code % paths.len()];
+                code /= paths.len();
+                let path = Path::new(name);
+                let covered =
+                    model.iter().any(|p| name.starts_with(&format!("{p}/")));
+                assert_eq!(marks.ancestor(path, style).is_some(), covered);
+                if !covered {
+                    if model.contains(&name) {
+                        model.retain(|p| *p != name);
+                        assert!(!marks.toggle(target(name, 1)));
+                    } else {
+                        let before = model.len();
+                        model.retain(|p| !p.starts_with(&format!("{name}/")));
+                        assert!(marks.toggle(target(name, 1)));
+                        assert_eq!(
+                            marks.absorb(path, style),
+                            before - model.len()
+                        );
+                        model.push(name);
+                    }
+                }
+                assert!(
+                    marks
+                        .items()
+                        .iter()
+                        .map(|item| item.path.to_str().expect("fixture"))
+                        .eq(model.iter().copied())
+                );
+                for candidate in paths {
+                    assert_eq!(
+                        marks.contains(Path::new(candidate)),
+                        model.contains(&candidate)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_marks_follow_names_across_reordered_and_missing_entries() {
+        let style = PathStyle::Posix;
+        let base = Path::new("/srv");
+        let mut marks = Marks::default();
+        for name in ["/srv/a/b", r"/srv/a\b", "/srv/absent"] {
+            marks.toggle(target(name, 99));
+        }
+        for bytes in [1, 0, 20] {
+            let mut draft = Draft::directory("srv");
+            let mut dir = Draft::directory("a");
+            if bytes != 0 {
+                dir.children.push(file("b", bytes));
+            }
+            draft.children.extend([dir, file(r"a\b", 10)]);
+            let tree = Tree::from_draft(&draft, Metric::Bytes);
+            let root = tree.root();
+            marks.refresh(base, root, Metric::Bytes, style);
+            assert!(
+                marks
+                    .items()
+                    .iter()
+                    .map(|item| item.bytes)
+                    .eq([bytes, 10, 0])
+            );
+            let crumbs = marks.crumbs(base, root, style);
+            let mut sizes: Vec<_> = crumbs
+                .iter()
+                .map(|c| root.resolve(c).expect("visible").bytes())
+                .collect();
+            sizes.sort_unstable();
+            let mut expected = vec![10];
+            if bytes != 0 {
+                expected.push(bytes);
+            }
+            expected.sort_unstable();
+            assert_eq!(sizes, expected);
         }
     }
 
@@ -318,4 +558,9 @@ mod tests {
         marks.remove(Path::new("/srv/b/c"));
         assert!(marks.contains(Path::new(r"/srv/b\c")));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

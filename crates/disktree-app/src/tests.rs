@@ -3035,3 +3035,49 @@ fn a_click_on_a_key_hint_does_what_the_key_does(cx: &mut TestAppContext) {
     click(cx, "key-back");
     assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
 }
+
+#[gpui_kit::test]
+fn marking_work_budget(cx: &mut TestAppContext) {
+    use crate::marks::WORK;
+    cx.update(init_theme);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let dir = temp.path().join("group");
+    std::fs::create_dir(&dir).expect("directory");
+
+    for width in [64usize, 128, 256] {
+        for i in 0..width {
+            std::fs::write(dir.join(i.to_string()), b"x").expect("file");
+        }
+        let (view, cx) = view_over(temp.path(), cx);
+        update(&view, cx, |app, cx| {
+            for count in [64, 128, 256] {
+                if count > width {
+                    continue;
+                }
+                app.clear_marks(cx);
+                WORK.set(0);
+                for i in 0..count {
+                    app.toggle_mark(&[0, width - 1 - i], cx);
+                }
+                let add = WORK.replace(0);
+                assert_eq!(app.marks.len(), count);
+                app.prepare();
+                let cold = WORK.replace(0);
+                app.prepare();
+                let warm = WORK.replace(0);
+                app.toggle_mark(&[0], cx);
+                let absorb = WORK.replace(0);
+                assert_eq!(app.marks.len(), 1);
+                assert_eq!(app.marks.items()[0].path, dir);
+                eprintln!(
+                    "width={width} marks={count} add={add} cold={cold} warm={warm} absorb={absorb}"
+                );
+                // One probe per ancestor and one descendant query per mark.
+                assert!(add <= count * (dir.ancestors().count() + 1));
+                assert_eq!(cold, width + 1);
+                assert!(absorb <= count + dir.ancestors().count() + 1);
+                assert_eq!(warm, 0);
+            }
+        });
+    }
+}

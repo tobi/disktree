@@ -3957,23 +3957,14 @@ impl Disktree {
         let path = target.path.clone();
         let style = self.path_style();
         if self.marks.toggle(target) {
-            let inside: Vec<PathBuf> = self
-                .marks
-                .items()
-                .iter()
-                .filter(|item| style.is_below(&item.path, &path))
-                .map(|item| item.path.clone())
-                .collect();
-            for inner in &inside {
-                self.marks.remove(inner);
-            }
-            if !inside.is_empty() {
+            let inside = self.marks.absorb(&path, style);
+            if inside != 0 {
                 self.notice = Some((
                     format!(
                         "{} now covers {} mark{} inside it",
                         self.display_path(&path),
-                        inside.len(),
-                        if inside.len() == 1 { "" } else { "s" }
+                        inside,
+                        if inside == 1 { "" } else { "s" }
                     ),
                     Status::Neutral,
                 ));
@@ -3985,11 +3976,8 @@ impl Disktree {
     /// The marked directory `path` is inside, if any; never `path` itself.
     pub fn marked_ancestor(&self, path: &Path) -> Option<PathBuf> {
         self.marks
-            .items()
-            .iter()
-            .filter(|item| self.path_style().is_below(path, &item.path))
-            .map(|item| item.path.clone())
-            .min_by_key(|ancestor| ancestor.as_os_str().len())
+            .ancestor(path, self.path_style())
+            .map(Path::to_path_buf)
     }
 
     pub fn target_at(&self, crumbs: &[usize]) -> Option<Target> {
@@ -4375,13 +4363,18 @@ impl Disktree {
         {
             return Rc::clone(&marked.crumbs);
         }
-        let crumbs: Rc<FxHashSet<Vec<usize>>> = Rc::new(
-            self.marks
-                .items()
-                .iter()
-                .filter_map(|item| self.crumbs_for_path(&item.path))
-                .collect(),
-        );
+        let crumbs =
+            Rc::new(match (self.tree.as_deref(), self.marks.items()) {
+                (None, _) | (_, []) => FxHashSet::default(),
+                (_, [item]) => {
+                    self.crumbs_for_path(&item.path).into_iter().collect()
+                }
+                (Some(tree), _) => self.marks.crumbs(
+                    &self.root_path,
+                    tree.root(),
+                    self.path_style(),
+                ),
+            });
         self.marked = Some(MarkedCrumbs {
             generation,
             tree,
