@@ -1905,7 +1905,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // APFS keeps names as UTF-8 and refuses one that is not (EILSEQ),
+    // so a name that only reads lossily cannot exist on macOS.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_name_cannot_remove_literal_replacement_sibling() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -1960,7 +1962,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // APFS keeps names as UTF-8 and refuses one that is not (EILSEQ),
+    // so a name that only reads lossily cannot exist on macOS.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_directory_cannot_remove_literal_replacement_child() {
         use std::os::unix::ffi::OsStringExt as _;
