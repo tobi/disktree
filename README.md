@@ -444,8 +444,10 @@ directory path and choose **Scan directory**. Enter acts on the focused
 host/path field or the highlighted mount. Escape cancels discovery and
 returns to the current scan, or the idle welcome screen at startup.
 
-During exploration, press `v`, click **Source…** beside the disk name,
-or click the disktree logo to reopen the same chooser. The source being
+During exploration, press `v`, click the disk's name or **Source…**
+beside it, or click the disktree logo to reopen the same chooser. When
+the scan is of a whole volume, its crumb in the trail (`C:\` or `/`)
+opens it too. The source being
 browsed is shown explicitly, and connecting never retargets an existing
 scan. Changing machines on acceptance clears the old machine's marks,
 identity and navigation history; an absolute path is not an identity
