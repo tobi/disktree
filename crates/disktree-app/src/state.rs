@@ -46,6 +46,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::git::GitState;
 
 use crate::marks::{Marks, is_hidden};
+use crate::settings::Settings;
 use crate::treemap_view::{Mosaic, TileDeco};
 
 /// What a tile's colour says.
@@ -214,7 +215,7 @@ fn remote_cache_host(host: &str) -> disktree_scanner::HostKey {
 
 /// Persistent list of successfully connected SSH hosts (MRU order, one host
 /// per line in `$XDG_CONFIG_HOME/disktree/ssh-hosts`).
-mod ssh_hosts {
+pub mod ssh_hosts {
     use std::path::{Path, PathBuf};
 
     const MAX_HOSTS: usize = 20;
@@ -1279,6 +1280,9 @@ pub struct Disktree {
     pub scan_elapsed: Option<Duration>,
     /// Unix seconds when the tree landed: the "now" ages are measured from.
     pub scanned_at: i64,
+    /// Where the view choices are saved. `None` keeps them for this run
+    /// only: no settings directory, or a test that must not write to one.
+    pub settings_path: Option<PathBuf>,
 }
 
 impl Disktree {
@@ -1452,7 +1456,15 @@ impl Disktree {
             scan_started: None,
             scan_elapsed: None,
             scanned_at: now_seconds(),
+            settings_path: None,
         };
+        // The panel's width changes continuously under a drag, so it is
+        // written down once, on the way out, with everything else.
+        cx.on_app_quit(|this, _| {
+            this.save_settings();
+            std::future::ready(())
+        })
+        .detach();
         if local && start {
             tree.device = device_for(&tree.root_path);
             tree.full_disk_access = tree
@@ -2885,6 +2897,7 @@ impl Disktree {
     /// `include_hidden` without rescanning disk.
     pub fn toggle_hidden(&mut self, cx: &mut Context<'_, Self>) {
         self.options.include_hidden = !self.options.include_hidden;
+        self.save_settings();
         if self.remote.is_none()
             && let Some(arena) = self.arena.clone()
         {
@@ -2898,6 +2911,7 @@ impl Disktree {
     /// local `TreeArena`.
     pub fn toggle_apparent_size(&mut self, cx: &mut Context<'_, Self>) {
         self.options.apparent_size = !self.options.apparent_size;
+        self.save_settings();
         if self.remote.is_none()
             && let Some(arena) = self.arena.clone()
         {
@@ -4405,6 +4419,7 @@ impl Disktree {
             .clamp(1, 6) as u32;
         self.layout_options.max_depth = depth;
         self.cache = None;
+        self.save_settings();
         cx.notify();
     }
 
@@ -4456,7 +4471,45 @@ impl Disktree {
         if self.options.metric != metric {
             self.toggle_metric(cx);
         }
+        self.save_settings();
         cx.notify();
+    }
+
+    /// The view choices as they stand, for the settings file.
+    pub const fn settings(&self) -> Settings {
+        Settings {
+            depth: self.layout_options.max_depth,
+            include_hidden: self.options.include_hidden,
+            apparent_size: self.options.apparent_size,
+            mode: self.mode_index(),
+            panel_rems: self.panel_rems,
+            show_selection: self.show_selection,
+        }
+    }
+
+    /// Take the saved choices the command line has no flag for. The depth
+    /// and the scan options arrive through the arguments instead, where a
+    /// flag can overrule them.
+    pub fn apply_settings(&mut self, saved: &Settings) {
+        // Age keeps areas by size, so it only holds while nothing, saved
+        // or flagged, asked for areas by files.
+        if saved.mode == 2 && self.options.metric == Metric::Bytes {
+            self.color_mode = ColorMode::Age;
+        }
+        self.panel_rems = saved.panel_rems;
+        self.show_selection = saved.show_selection;
+    }
+
+    /// Write the view choices down. A failure goes to standard error and
+    /// no further: the choice still holds for this run, and a notice on
+    /// every click would be worse than the loss.
+    pub fn save_settings(&self) {
+        let Some(path) = self.settings_path.as_deref() else {
+            return;
+        };
+        if let Err(error) = crate::settings::save(path, &self.settings()) {
+            eprintln!("Cannot save settings: {error}");
+        }
     }
 
     /// The Size | Files | Age choice currently on.
@@ -5201,6 +5254,7 @@ impl Disktree {
             "d" if !control => self.toggle_apparent_size(cx),
             "p" if !control => {
                 self.show_selection = !self.show_selection;
+                self.save_settings();
                 cx.notify();
             }
             "o" if !control => self.reveal_target(cx),

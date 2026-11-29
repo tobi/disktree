@@ -399,6 +399,11 @@ rescan, ⌘[ and ⌘] for back and forward, and ⌘Q, ⌘H and ⌘W (closing the
 window quits); other ⌘ chords are left to the system. On Linux and Windows
 the same work with ctrl, with F5 to rescan too.
 
+The depth, Size / Files / Age, hidden files, apparent size, and the side
+panel's width and whether it is shown are remembered between launches, in
+`disktree/settings` beside the saved SSH hosts; an option on the command
+line still overrules what was saved.
+
 The key list closes with `esc`, its Close button, or a click outside it.
 
 On the review screen: `m` trash, `p` permanent, `!` unmark all, `enter`

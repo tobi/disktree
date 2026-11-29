@@ -2649,3 +2649,34 @@ fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
         assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Fresh);
     });
 }
+
+#[gpui_kit::test]
+fn view_choices_are_written_down_as_they_change(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let config = tempfile::TempDir::new().expect("tempdir");
+    let path = config.path().join("disktree").join("settings");
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, _| app.settings_path = Some(path.clone()));
+    draw(cx);
+    assert!(!path.exists(), "nothing changed yet");
+
+    press(cx, "]");
+    press(cx, "t");
+    press(cx, "p");
+    let saved = crate::settings::load(&path).expect("saved");
+    assert_eq!(saved.depth, 4);
+    assert_eq!(saved.mode, 1);
+    assert!(!saved.show_selection);
+
+    // And a window opened with them starts as this one was left.
+    let again = update(&view, cx, |app, _| {
+        app.show_selection = true;
+        app.panel_rems = crate::state::PANEL_MIN_REMS;
+        app.apply_settings(&saved);
+        app.settings()
+    });
+    assert!(!again.show_selection);
+    assert!((again.panel_rems - saved.panel_rems).abs() < f32::EPSILON);
+    assert_eq!(again.mode, 1);
+}
