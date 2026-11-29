@@ -162,6 +162,40 @@ fn remote_indexing_draws_live_activity_and_the_sampled_directory(
     assert!(cx.debug_bounds("scan-reading").is_none());
 }
 
+/// A scan that failed or was stopped leaves no walk and no tree, so "Worth
+/// a look" must not go on waiting for one that is not coming.
+#[gpui_kit::test]
+fn a_scan_that_ended_without_a_tree_is_not_waited_for(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, _| {
+        app.tree = None;
+        app.insights.clear();
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                temp.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Initial,
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-waiting").is_some());
+
+    update(&view, cx, |app, _| {
+        app.active_scan = None;
+        app.scan_error = Some("fixture scan failed".into());
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("scan-error").is_some(), "it says so");
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(
+        cx.debug_bounds("insights-unscanned").is_some(),
+        "no scan is left to wait for"
+    );
+}
+
 #[gpui_kit::test]
 fn loading_values_and_paths_do_not_move_the_sidebar(cx: &mut TestAppContext) {
     cx.update(init_theme);
