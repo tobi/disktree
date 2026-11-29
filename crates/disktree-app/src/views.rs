@@ -2258,15 +2258,20 @@ fn worth_section(
             }),
     );
     if app.insights.is_empty() {
+        let (selector, line) = if app.tree().is_some() {
+            ("insights-none", "Nothing obviously disposable")
+        } else if app.is_indexing() {
+            ("insights-waiting", "Waiting for the scan")
+        } else {
+            // Cancelled, or failed: there is none to wait for.
+            ("insights-unscanned", "Nothing was scanned")
+        };
         return section.child(
             div()
+                .debug_selector(|| selector.into())
                 .text_size(text::CAPTION)
                 .text_color(theme.secondary)
-                .child(if app.tree().is_some() {
-                    "Nothing obviously disposable"
-                } else {
-                    "Waiting for the scan"
-                }),
+                .child(line),
         );
     }
     let selected = app.action_target();
