@@ -2649,3 +2649,34 @@ fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
         assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Fresh);
     });
 }
+
+#[gpui_kit::test]
+fn the_volume_picker_lists_volumes_by_name(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let volume = |point: &str| Volume {
+        point: PathBuf::from(point),
+        device: None,
+        space: None,
+    };
+    update(&view, cx, |app, cx| {
+        app.volumes_open = true;
+        app.finish_volume_listing(
+            Ok((
+                vec![volume("E:\\"), volume("c:\\"), volume("D:\\")],
+                Some(PathBuf::from("Z:\\home")),
+            )),
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    // The home directory stays on top; the drives follow by letter.
+    assert_eq!(order, ["Z:\\home", "c:\\", "D:\\", "E:\\"]);
+}
