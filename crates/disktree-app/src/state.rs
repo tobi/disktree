@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use disktree_core::access::file_table_readable;
 use disktree_core::filter::{Keep, filter};
-use disktree_core::insights::{Candidate, worth_a_look};
+use disktree_core::insights::{Candidate, INSIGHT_LIMIT, worth_a_look};
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{
     Plan, RemovalEvent, RemovalHandle, RemovalMode, Target, TrashBackend,
@@ -108,9 +108,6 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
         (viewport / rem - PANEL_MIN_REMS).clamp(PANEL_MIN_REMS, PANEL_MAX_REMS);
     width.clamp(PANEL_MIN_REMS, max)
 }
-
-/// How many "worth a look" findings the panel lists.
-const INSIGHT_LIMIT: usize = 6;
 
 /// Duration of the tile freshness colour fade when a square becomes fresh.
 const FRESHNESS_FADE_MS: f32 = 200.0;
