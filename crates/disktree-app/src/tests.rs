@@ -2649,3 +2649,29 @@ fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
         assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Fresh);
     });
 }
+
+#[gpui_kit::test]
+fn the_bar_ends_with_the_way_to_the_repository(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (_view, cx) = view_over(temp.path(), cx);
+    let width = px(900.);
+    cx.simulate_resize(gpui_kit::size(width, px(600.)));
+    draw(cx);
+
+    // Drawn, and only drawn: clicking it would open a browser on whatever
+    // runs the tests, so where it goes is checked as text instead.
+    let button = cx.debug_bounds("repository").expect("the button is drawn");
+    let depth = cx.debug_bounds("depth").expect("the last control");
+    assert!(
+        button.left() >= depth.right(),
+        "{button:?} before {depth:?}"
+    );
+    assert!(button.right() <= width, "{button:?} is cut off");
+    assert!(button.size.width > px(0.) && button.size.height > px(0.));
+    assert!(
+        crate::state::REPOSITORY.starts_with("https://github.com/"),
+        "{} is not a page on GitHub",
+        crate::state::REPOSITORY
+    );
+}
