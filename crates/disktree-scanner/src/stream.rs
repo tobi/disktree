@@ -430,6 +430,10 @@ mod tests {
 
         assert_eq!(enters, 2);
         assert_eq!(leaves, 2);
-        assert_eq!(total_apparent, 8192 + 5);
+        // `inode_of` has no file identity off Unix: `std` hides the Windows
+        // file index, and opening every file to read it would cost the
+        // streaming walk its speed, so a hardlink there counts twice.
+        let links = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(total_apparent, links * 8192 + 5);
     }
 }

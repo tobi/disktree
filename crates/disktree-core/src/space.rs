@@ -1134,6 +1134,10 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         );
     }
 
+    // Mount tables only exist on Linux and hold POSIX paths; on Windows
+    // `/@home` has no drive, so it is not absolute and the subvolume is
+    // rightly refused.
+    #[cfg(unix)]
     #[test]
     fn local_btrfs_scan_keeps_distinct_subvolumes_but_not_aliases_or_network() {
         let mounts = parse_mounts(

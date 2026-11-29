@@ -257,7 +257,7 @@ pub struct MountView {
 }
 
 impl MountView {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn parse(line: &str) -> Option<Self> {
         let (left, right) = line.split_once(" - ")?;
         let mut left = left.split_whitespace().skip(3);
@@ -337,6 +337,10 @@ fn unescape_octal(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    // Mount tables only exist on Linux and hold POSIX paths; on Windows
+    // `/@home` has no drive, so it is not absolute and the subvolume is
+    // rightly refused.
+    #[cfg(unix)]
     #[test]
     fn btrfs_home_is_included_without_entering_network_or_aliases() {
         let mounts = "\

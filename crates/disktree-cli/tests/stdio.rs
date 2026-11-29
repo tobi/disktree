@@ -279,6 +279,10 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
             .arg("--stdio-v1")
             .env("XDG_CACHE_HOME", cache_home.path())
+            // macOS keeps its cache in `$HOME/Library/Caches` and ignores
+            // XDG, so HOME points here too; otherwise the helper writes to
+            // the runner's real cache and the DB below is never created.
+            .env("HOME", cache_home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -309,8 +313,13 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
     // 1. Cold scan populates the remote host's cache DB.
     let first = run(false);
     assert_eq!(first.tree.bytes, 100);
+    let db_path = if cfg!(target_os = "macos") {
+        "Library/Caches/disktree/scan-cache.redb"
+    } else {
+        "disktree/scan-cache.redb"
+    };
     assert!(
-        cache_home.path().join("disktree/scan-cache.redb").exists(),
+        cache_home.path().join(db_path).exists(),
         "remote helper should persist its redb cache DB"
     );
 
