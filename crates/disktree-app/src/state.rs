@@ -4,6 +4,8 @@
 //! decisions — what is selected, what a mark means, what a key does, when to
 //! re-scan — live here so they can be reasoned about in one place.
 
+use crate::i18n::t;
+
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -212,6 +214,21 @@ fn remote_cache_host(host: &str) -> disktree_scanner::HostKey {
     })
 }
 
+/// Resolve an app preference inside the platform's per-user config folder.
+pub fn config_file(name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir()
+        .map(|home| home.join("Library/Application Support"));
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")));
+    base.map(|dir| dir.join("disktree").join(name))
+}
+
 /// Persistent list of successfully connected SSH hosts (MRU order, one host
 /// per line in `$XDG_CONFIG_HOME/disktree/ssh-hosts`).
 mod ssh_hosts {
@@ -220,27 +237,7 @@ mod ssh_hosts {
     const MAX_HOSTS: usize = 20;
 
     pub fn default_path() -> Option<PathBuf> {
-        #[cfg(target_os = "macos")]
-        {
-            std::env::home_dir().map(|home| {
-                home.join("Library/Application Support/disktree/ssh-hosts")
-            })
-        }
-        #[cfg(windows)]
-        {
-            std::env::var_os("APPDATA")
-                .map(|dir| PathBuf::from(dir).join("disktree/ssh-hosts"))
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            if let Some(dir) =
-                std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty())
-            {
-                return Some(PathBuf::from(dir).join("disktree/ssh-hosts"));
-            }
-            std::env::home_dir()
-                .map(|home| home.join(".config/disktree/ssh-hosts"))
-        }
+        super::config_file("ssh-hosts")
     }
 
     pub fn load_from(path: &Path) -> Vec<String> {
@@ -1156,6 +1153,12 @@ pub struct Disktree {
     scanner: Scanner,
     pub arena: Option<Arc<TreeArena>>,
     pub freshness: Option<Freshness>,
+    /// The language chooser overlays any screen without changing scan state.
+    pub language_open: bool,
+    /// Stable tab stops for both language choices and Cancel.
+    pub language_focus: [FocusHandle; crate::i18n::Language::ALL.len() + 1],
+    /// Separate from scan roots and SSH host history.
+    pub language_settings_path: Option<PathBuf>,
     pub tree: Option<Arc<Node>>,
     pub active_scan: Option<ActiveScan>,
     pub updating_paths: FxHashSet<PathBuf>,
@@ -1368,6 +1371,9 @@ impl Disktree {
             scanner,
             arena: None,
             freshness: None,
+            language_open: false,
+            language_focus: std::array::from_fn(|_| cx.focus_handle()),
+            language_settings_path: crate::i18n::settings_path(),
             tree: None,
             active_scan: None,
             updating_paths: FxHashSet::default(),
@@ -1847,7 +1853,7 @@ impl Disktree {
             let value = self.volumes_source.clone().unwrap_or_default();
             let host = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("SSH alias or user@host")
+                    .placeholder(t!(cx, "SSH alias or user@host"))
                     .default_value(value)
             });
             cx.subscribe(&host, |this, _, event, cx| {
@@ -1871,6 +1877,15 @@ impl Disktree {
             })
             .detach();
             self.picker_path = Some(path);
+        }
+        let placeholder = t!(cx, "SSH alias or user@host");
+        if let Some(host) = &self.picker_host
+            && host.read(cx).presentation().placeholder().as_ref()
+                != placeholder
+        {
+            host.update(cx, |host, cx| {
+                host.set_placeholder(placeholder, window, cx);
+            });
         }
     }
 
@@ -2218,6 +2233,72 @@ impl Disktree {
         cx.notify();
     }
 
+    /// Open a language chooser without changing the scan, marks or source.
+    pub fn open_language(&mut self, cx: &mut Context<'_, Self>) {
+        if self.confirm_open {
+            return;
+        }
+        self.language_open = true;
+        self.crumb_menu = None;
+        self.focus_request = Some(FocusTarget::Dialog);
+        cx.notify();
+    }
+
+    /// Return focus to the source chooser when it is still open underneath.
+    pub fn close_language(&mut self, cx: &mut Context<'_, Self>) {
+        self.language_open = false;
+        self.focus_request = Some(if self.volumes_open {
+            FocusTarget::Dialog
+        } else {
+            FocusTarget::Root
+        });
+        cx.notify();
+    }
+
+    /// Keep Tab and Shift-Tab inside the chooser.
+    pub fn move_language_focus(
+        &self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let count = self.language_focus.len();
+        let current = self
+            .language_focus
+            .iter()
+            .position(|focus| focus.is_focused(window));
+        let next = current
+            .map_or(if backwards { count - 1 } else { 0 }, |current| {
+                (current + if backwards { count - 1 } else { 1 }) % count
+            });
+        window.focus(&self.language_focus[next], cx);
+        cx.notify();
+    }
+
+    /// Apply immediately and save independently of the current scan.
+    pub fn set_language(
+        &mut self,
+        language: crate::i18n::Language,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.set_global(language);
+        crate::app_menu::update_language(cx);
+        self.notice = Some(match self.language_settings_path.as_deref() {
+            Some(path) => match crate::i18n::save(path, language) {
+                Ok(()) => (t!(cx, "Language saved").into(), Status::Success),
+                Err(error) => (
+                    t!(cx, "Language changed, but could not be saved: {0}", error),
+                    Status::Warning,
+                ),
+            },
+            None => (
+                t!(cx, "Language changed for this session; no settings directory is available").into(),
+                Status::Warning,
+            ),
+        });
+        self.close_language(cx);
+    }
+
     /// Refresh the whole scanned root in the background. Keeping its old tree
     /// visible also preserves hardlink accounting across the current view and
     /// the rest of the root; a subtree-only scan could charge a link twice.
@@ -2458,16 +2539,19 @@ impl Disktree {
         .detach();
     }
 
+    /// Adopt the scan identity, clearing marks that belonged to another host.
     pub(crate) fn update_remote_identity(
         &mut self,
         identity: Option<disktree_core::identity::HostIdentity>,
+        cx: &gpui_kit::App,
     ) {
         // A stable SSH alias can be repointed to a different machine.
         // Old marks must not acquire that machine's freshly captured guard.
         if self.remote_identity != identity && !self.marks.is_empty() {
             self.marks.clear();
             self.notice = Some((
-                "Remote identity changed; previous marks were cleared.".into(),
+                t!(cx, "Remote identity changed; previous marks were cleared.")
+                    .into(),
                 Status::Warning,
             ));
         }
@@ -2514,7 +2598,10 @@ impl Disktree {
                     self.disk_root.clone_from(&stale.header.disk_root);
                     self.space = stale.header.space;
                     self.remote_platform.clone_from(&stale.header.platform);
-                    self.update_remote_identity(stale.header.identity.clone());
+                    self.update_remote_identity(
+                        stale.header.identity.clone(),
+                        cx,
+                    );
                     let ver = stale
                         .header
                         .helper_version
@@ -2581,7 +2668,10 @@ impl Disktree {
                         self.disk_root = snapshot.header.disk_root;
                         self.space = snapshot.header.space;
                         self.remote_platform = snapshot.header.platform;
-                        self.update_remote_identity(snapshot.header.identity);
+                        self.update_remote_identity(
+                            snapshot.header.identity,
+                            cx,
+                        );
                         let ver = snapshot
                             .header
                             .helper_version
@@ -3780,8 +3870,11 @@ impl Disktree {
         };
         if crumbs.is_empty() {
             self.notice = Some((
-                "the scanned root cannot be removed; open a directory first"
-                    .into(),
+                t!(
+                    cx,
+                    "the scanned root cannot be removed; open a directory first"
+                )
+                .into(),
                 Status::Warning,
             ));
             cx.notify();
@@ -3809,8 +3902,9 @@ impl Disktree {
             && let Some(ancestor) = self.marked_ancestor(&target.path)
         {
             self.notice = Some((
-                format!(
-                    "{} goes with the marked {}; unmark that to keep it",
+                t!(
+                    cx,
+                    "{0} goes with the marked {1}; unmark that to keep it",
                     self.display_path(&target.path),
                     self.display_path(&ancestor)
                 ),
@@ -3835,11 +3929,19 @@ impl Disktree {
             }
             if !inside.is_empty() {
                 self.notice = Some((
-                    format!(
-                        "{} now covers {} mark{} inside it",
+                    t!(
+                        cx,
+                        "{0} now covers {1} mark{2} inside it",
                         self.display_path(&path),
                         inside.len(),
-                        if inside.len() == 1 { "" } else { "s" }
+                        if crate::i18n::language(cx)
+                            == crate::i18n::Language::English
+                            && inside.len() != 1
+                        {
+                            "s"
+                        } else {
+                            ""
+                        }
                     ),
                     Status::Neutral,
                 ));
@@ -4028,7 +4130,7 @@ impl Disktree {
     /// Runs once per render, before the paint callbacks: painting then only has
     /// to draw, and the marked/hidden/selected state of every tile is decided
     /// here, where the tree and the marks are both at hand.
-    pub fn prepare(&mut self) -> Mosaic {
+    pub fn prepare(&mut self, cx: &gpui_kit::App) -> Mosaic {
         let metric = self.options.metric;
         let view = self.view;
         let hovered = self.hovered.clone();
@@ -4201,7 +4303,7 @@ impl Disktree {
             .into_iter()
             .map(|slot| Label {
                 text: slot.node.map_or_else(
-                    || format!("+{} more", slot.others),
+                    || t!(cx, "+{0} more", slot.others),
                     |node| node.name.to_string(),
                 ),
                 rect: slot.rect,
@@ -4549,7 +4651,8 @@ impl Disktree {
         }
         let plan = self.plan();
         if plan.is_empty() {
-            self.notice = Some(("nothing is marked".into(), Status::Warning));
+            self.notice =
+                Some((t!(cx, "nothing is marked").into(), Status::Warning));
             cx.notify();
             return;
         }
@@ -4557,7 +4660,7 @@ impl Disktree {
         // would stop a permanent delete halfway.
         if self.restarting {
             self.notice = Some((
-                "not while restarting as administrator".into(),
+                t!(cx, "not while restarting as administrator").into(),
                 Status::Warning,
             ));
             cx.notify();
@@ -4791,7 +4894,7 @@ impl Disktree {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Scan".into()),
+            prompt: Some(t!(cx, "Scan").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
@@ -4832,7 +4935,8 @@ impl Disktree {
     fn save_export(&mut self, script: bool, cx: &mut Context<'_, Self>) {
         let plan = self.plan();
         if plan.is_empty() {
-            self.notice = Some(("nothing to save".into(), Status::Warning));
+            self.notice =
+                Some((t!(cx, "nothing to save").into(), Status::Warning));
             cx.notify();
             return;
         }
@@ -4854,21 +4958,33 @@ impl Disktree {
             let Ok(Ok(Some(path))) = chosen.await else {
                 return;
             };
-            let notice = match std::fs::write(&path, list) {
-                Ok(()) => (
-                    format!(
-                        "saved {count} {} to {}",
-                        if count == 1 { "path" } else { "paths" },
-                        path.display()
-                    ),
-                    Status::Success,
-                ),
-                Err(error) => (
-                    format!("could not save {}: {error}", path.display()),
-                    Status::Error,
-                ),
-            };
+            let outcome = std::fs::write(&path, list);
             let _ = this.update(cx, |this, cx| {
+                let notice = match outcome {
+                    Ok(()) => (
+                        t!(
+                            cx,
+                            "saved {0} {1} to {2}",
+                            count,
+                            if count == 1 {
+                                t!(cx, "path")
+                            } else {
+                                t!(cx, "paths")
+                            },
+                            path.display()
+                        ),
+                        Status::Success,
+                    ),
+                    Err(error) => (
+                        t!(
+                            cx,
+                            "could not save {0}: {1}",
+                            path.display(),
+                            error
+                        ),
+                        Status::Error,
+                    ),
+                };
                 this.notice = Some(notice);
                 cx.notify();
             });
@@ -4893,12 +5009,13 @@ impl Disktree {
     pub fn copy_delete_script(&mut self, cx: &mut Context<'_, Self>) {
         let plan = self.plan();
         if plan.is_empty() {
-            self.notice = Some(("nothing to copy".into(), Status::Warning));
+            self.notice =
+                Some((t!(cx, "nothing to copy").into(), Status::Warning));
         } else {
             let script = self.delete_script(&plan.targets);
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(script));
             self.notice = Some((
-                "copied delete script; previews by default, checks host before deletion".into(),
+                t!(cx, "copied delete script; previews by default, checks host before deletion").into(),
                 Status::Success,
             ));
         }
@@ -4910,7 +5027,8 @@ impl Disktree {
     pub fn copy_agent_prompt(&mut self, cx: &mut Context<'_, Self>) {
         let plan = self.plan();
         if plan.is_empty() {
-            self.notice = Some(("nothing to copy".into(), Status::Warning));
+            self.notice =
+                Some((t!(cx, "nothing to copy").into(), Status::Warning));
             cx.notify();
             return;
         }
@@ -4951,9 +5069,15 @@ impl Disktree {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(prompt));
         let count = plan.targets.len();
         self.notice = Some((
-            format!(
-                "copied a prompt for your agent: {count} {}, {}",
-                if count == 1 { "path" } else { "paths" },
+            t!(
+                cx,
+                "copied a prompt for your agent: {0} {1}, {2}",
+                count,
+                if count == 1 {
+                    t!(cx, "path")
+                } else {
+                    t!(cx, "paths")
+                },
                 disktree_core::size::human_bytes(plan.bytes())
             ),
             Status::Success,
@@ -4974,7 +5098,7 @@ impl Disktree {
         // GPUI's reveal cannot report failure, so check what it can't.
         if std::fs::symlink_metadata(&path).is_err() {
             self.notice = Some((
-                format!("{} is no longer on disk", self.display_path(&path)),
+                t!(cx, "{0} is no longer on disk", self.display_path(&path)),
                 Status::Warning,
             ));
             cx.notify();
@@ -4998,6 +5122,18 @@ impl Disktree {
         // The alert dialog owns Enter and Escape while it is open; a key that
         // bubbles up to here must not also act on the screen behind it.
         if self.confirm_open {
+            return;
+        }
+
+        if key == "f2" && !control && !alt {
+            self.open_language(cx);
+            return;
+        }
+        // The dialog owns its buttons and shortcuts, including over a picker.
+        if self.language_open {
+            if key == "escape" {
+                self.close_language(cx);
+            }
             return;
         }
 
@@ -5081,7 +5217,7 @@ impl Disktree {
                 {
                     run.cancel();
                     self.notice = Some((
-                        "stopping after the current item".into(),
+                        t!(cx, "stopping after the current item").into(),
                         Status::Warning,
                     ));
                     cx.notify();
@@ -5161,7 +5297,7 @@ impl Disktree {
             "c" if !control => {
                 if self.marks.is_empty() {
                     self.notice = Some((
-                        "mark something first: space marks the selected tile"
+                        t!(cx, "mark something first: space marks the selected tile")
                             .into(),
                         Status::Warning,
                     ));
@@ -5414,7 +5550,10 @@ impl Disktree {
     /// Plain-language explanation of active scan work for the unified sidebar
     /// status card (`(heading, why)`).
     #[must_use]
-    pub fn scan_activity_summary(&self) -> Option<(String, String)> {
+    pub fn scan_activity_summary(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(String, String)> {
         let active = self.active_scan.as_ref()?;
         let has_tree = self.tree.is_some();
         match active {
@@ -5423,30 +5562,31 @@ impl Disktree {
                 let stage = self.remote_progress.stage;
                 let (heading, why) = match intent {
                     ScanIntent::Refresh { forced: true, .. } => (
-                        format!("Rescanning {host}"),
-                        "Rescanning on request — keep browsing".into(),
+                        t!(cx, "Rescanning {0}", host),
+                        t!(cx, "Rescanning on request — keep browsing").into(),
                     ),
                     ScanIntent::Refresh { forced: false, .. } => (
-                        format!("Refreshing {host}"),
-                        "Updating stale cache — keep browsing".into(),
+                        t!(cx, "Refreshing {0}", host),
+                        t!(cx, "Updating stale cache — keep browsing").into(),
                     ),
                     ScanIntent::Widening { .. } => (
-                        format!("Expanding {host}"),
-                        "Reading parent folder — keep browsing".into(),
+                        t!(cx, "Expanding {0}", host),
+                        t!(cx, "Reading parent folder — keep browsing").into(),
                     ),
                     ScanIntent::Initial if has_tree => (
-                        format!("Updating {host}"),
-                        "Filling remaining folders — keep browsing".into(),
+                        t!(cx, "Updating {0}", host),
+                        t!(cx, "Filling remaining folders — keep browsing")
+                            .into(),
                     ),
                     ScanIntent::Initial => (
-                        format!("Scanning {host}"),
+                        t!(cx, "Scanning {0}", host),
                         if stage
                             == disktree_core::remote_progress::Stage::Indexing
                         {
-                            "Building initial index — preview is provisional"
+                            t!(cx, "Building initial index — preview is provisional")
                                 .into()
                         } else {
-                            stage.label().to_owned()
+                            t!(cx, stage.label()).to_owned()
                         },
                     ),
                 };
@@ -5454,24 +5594,25 @@ impl Disktree {
             }
             ActiveScan::Local { intent, .. } => Some(match intent {
                 ScanIntent::Refresh { forced: true, .. } => (
-                    "Rescanning".into(),
-                    "Rescanning on request — keep browsing".into(),
+                    t!(cx, "Rescanning").into(),
+                    t!(cx, "Rescanning on request — keep browsing").into(),
                 ),
                 ScanIntent::Refresh { forced: false, .. } => (
-                    "Refreshing cache".into(),
-                    "Updating folders >15m old — keep browsing".into(),
+                    t!(cx, "Refreshing cache").into(),
+                    t!(cx, "Updating folders >15m old — keep browsing").into(),
                 ),
                 ScanIntent::Widening { .. } => (
-                    "Expanding scan".into(),
-                    "Reading parent folder — keep browsing".into(),
+                    t!(cx, "Expanding scan").into(),
+                    t!(cx, "Reading parent folder — keep browsing").into(),
                 ),
                 ScanIntent::Initial if has_tree => (
-                    "Updating".into(),
-                    "Filling remaining folders — keep browsing".into(),
+                    t!(cx, "Updating").into(),
+                    t!(cx, "Filling remaining folders — keep browsing").into(),
                 ),
                 ScanIntent::Initial => (
-                    "Scanning".into(),
-                    "Building initial index — preview is provisional".into(),
+                    t!(cx, "Scanning").into(),
+                    t!(cx, "Building initial index — preview is provisional")
+                        .into(),
                 ),
             }),
         }
@@ -5707,7 +5848,7 @@ impl Disktree {
                 Err(error) => {
                     this.restarting = false;
                     this.notice = Some((
-                        format!("still not an administrator: {error}"),
+                        t!(cx, "still not an administrator: {0}", error),
                         Status::Warning,
                     ));
                     cx.notify();
@@ -5820,12 +5961,12 @@ impl Render for Disktree {
         // The titlebar names the directory on screen, however it got there:
         // a key, a click, a rescan or a folder chosen from the menu.
         let title = if self.awaiting_root {
-            "disktree · Choose a source".into()
+            t!(cx, "disktree · Choose a source").into()
         } else {
             format!(
                 "disktree{} · {}",
                 self.remote.as_ref().map_or_else(String::new, |host| {
-                    format!(" · {host} · read-only")
+                    t!(cx, " · {0} · read-only", host)
                 }),
                 self.display_path(&self.current_path())
             )
