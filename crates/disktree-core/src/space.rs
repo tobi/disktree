@@ -1134,6 +1134,10 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         );
     }
 
+    // Mount tables only exist on Linux and hold POSIX paths; on Windows
+    // `/@home` has no drive, so it is not absolute and the subvolume is
+    // rightly refused.
+    #[cfg(unix)]
     #[test]
     fn local_btrfs_scan_keeps_distinct_subvolumes_but_not_aliases_or_network() {
         let mounts = parse_mounts(
@@ -1256,10 +1260,13 @@ devpts /dev/pts devpts rw 0 0
 gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
 none /mnt/ramdisk ramfs rw 0 0
 ";
-        let points: Vec<PathBuf> = volumes_in(&parse_mounts(table))
+        let mut points: Vec<PathBuf> = volumes_in(&parse_mounts(table))
             .iter()
             .map(|volume| volume.point.clone())
             .collect();
+        // Candidates come fullest first, measured on the machine running
+        // the test: which of these two that is depends on its disks.
+        points.sort();
         assert_eq!(
             points,
             [PathBuf::from("/"), PathBuf::from("/home")],

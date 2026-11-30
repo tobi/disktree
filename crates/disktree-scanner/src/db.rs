@@ -704,10 +704,11 @@ impl CacheDb {
     ) -> Result<SubtreeCatalog, FallbackReason> {
         let host_key = host.as_db_key();
         let normalized_root = normalize_path(root_path);
-        let prefix = if normalized_root == "/" {
-            "/".to_owned()
+        // A root already ends in its separator ("/", `\\?\C:\`).
+        let prefix = if normalized_root.ends_with(std::path::is_separator) {
+            normalized_root
         } else {
-            format!("{normalized_root}/")
+            format!("{normalized_root}{}", std::path::MAIN_SEPARATOR)
         };
 
         let txn = self
@@ -1671,17 +1672,16 @@ fn normalize_path_lexical(path: &Path) -> String {
     }
 }
 
+// The key helpers below go through `Path` rather than splitting on '/':
+// Windows keys are canonical `\\?\C:\...` paths, and a '/' split found no
+// parent there, so invalidation and the fresh-subtree catalog silently
+// missed every ancestor.
 #[cfg(feature = "cache-db")]
 fn parent_normalized_path(path: &str) -> Option<String> {
-    if path == "/" || path.is_empty() {
-        return None;
-    }
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) => Some("/".to_owned()),
-        Some(idx) => Some(trimmed[..idx].to_owned()),
-        None => None,
-    }
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .filter(|parent| !parent.is_empty())
 }
 
 #[cfg(feature = "cache-db")]
@@ -1698,10 +1698,11 @@ fn ancestor_paths(path: &str) -> Vec<String> {
 
 #[cfg(feature = "cache-db")]
 fn leaf_name(path: &str) -> &str {
-    if path == "/" {
-        return "/";
-    }
-    path.rsplit('/').next().unwrap_or(path)
+    // A root has no file name; it is its own leaf ("/" or `\\?\C:\`).
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 /// Classify a `std::io::Error` into a [`FallbackReason`].
@@ -1857,8 +1858,21 @@ mod tests {
         let db = CacheDb::open(dir.path().join("cache.redb"), 0, false)
             .expect("open db");
 
-        // Build a synthetic arena for `/fake/home/src`.
-        let mut src = TreeArena::new(PathBuf::from("/fake/home/src"), "src");
+        // Build a synthetic arena for `<tmp>/fake/home/src`. It is rooted in
+        // a canonical directory, as every real scan root is: on Windows a
+        // driveless `/fake` is stored as typed but gains its drive when
+        // `invalidate` resolves the nearest existing ancestor, so the two
+        // keys would never meet. Components are joined one at a time
+        // because a verbatim `\\?\` path does not treat '/' as a separator.
+        let home = dir
+            .path()
+            .canonicalize()
+            .expect("canonical tempdir")
+            .join("fake")
+            .join("home");
+        let src_path = home.join("src");
+        let app_path = src_path.join("app");
+        let mut src = TreeArena::new(src_path.clone(), "src");
         let app = src.add_child(
             src.root(),
             "app",
@@ -1886,13 +1900,7 @@ mod tests {
 
         // 1. Direct fresh hit at `/fake/home/src`.
         let hit = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 1_100, &policy)
             .expect("load")
             .expect("hit");
         assert!(matches!(hit.freshness, Freshness::Fresh { .. }));
@@ -1901,13 +1909,7 @@ mod tests {
 
         // 2. Narrowing hit into `/fake/home/src/app` packed inside the chunk!
         let narrow = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src/app"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &app_path, &opts, 1_100, &policy)
             .expect("narrow")
             .expect("narrow hit");
         assert!(matches!(narrow.freshness, Freshness::Fresh { .. }));
@@ -1915,13 +1917,7 @@ mod tests {
 
         // 3. Partial hit at ancestor `/fake/home` (grafts cached `src` child).
         let partial = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &home, &opts, 1_100, &policy)
             .expect("partial")
             .expect("partial hit");
         assert!(matches!(partial.freshness, Freshness::Partial { .. }));
@@ -1932,30 +1928,18 @@ mod tests {
 
         // 4. Stale detection past 15-minute TTL (1000 + 1000 > 900s).
         let stale = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                2_000,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 2_000, &policy)
             .expect("stale")
             .expect("stale hit");
         assert!(matches!(stale.freshness, Freshness::Stale { .. }));
 
         // 5. Targeted invalidation clears `/fake/home/src`.
         let report = db
-            .invalidate(&HostKey::Local, &[PathBuf::from("/fake/home/src")])
+            .invalidate(&HostKey::Local, std::slice::from_ref(&src_path))
             .expect("invalidate");
         assert!(report.invalidated_dirs >= 1);
         let after = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 1_100, &policy)
             .expect("after");
         assert!(after.is_none());
     }
