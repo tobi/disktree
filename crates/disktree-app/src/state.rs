@@ -2430,7 +2430,9 @@ impl Disktree {
                     intent: ScanIntent::Initial,
                 });
                 // Drain any instant cache hit so warm launches paint on frame 1.
-                if self.poll_scan_once(epoch, cx) {
+                // Tests poll by hand: their fixtures are small enough for the
+                // walk to land here, before a test can see it running.
+                if cfg!(test) || self.poll_scan_once(epoch, cx) {
                     Self::poll_scan(epoch, cx);
                 }
             }
