@@ -5,12 +5,13 @@
 //! and stream without making a second serialized copy of the whole tree.
 
 use std::io::{self, BufRead, BufReader, Read as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde::{Deserialize, Serialize};
 
+use crate::path_style::PathStyle;
 use crate::remote_progress::{INTERVAL, Progress, Shared, Stage, stage};
 use crate::scan::ScanOptions;
 #[cfg(not(unix))]
@@ -23,17 +24,102 @@ const VERSION: u32 = 1;
 const MAX_LINE: u64 = 1 << 20;
 const MAX_DIAGNOSTICS: usize = 16 << 10;
 
-// Non-interactive shells often omit ~/.local/bin. Do not require users to
-// edit the server's startup files after the documented user-local install.
-const REMOTE_COMMAND: &str = r#"if command -v disktree-scan >/dev/null 2>&1; then
+/// Whether `path` names a directory from the remote host's root. Hosts are
+/// Unix, so this is POSIX on every client; see `path_style`.
+#[must_use]
+pub fn is_remote_absolute(path: &Path) -> bool {
+    PathStyle::Posix.is_absolute(path)
+}
+
+/// The remote command, the scanners and the delete script are POSIX shell
+/// and Linux tools, and remote paths are joined as POSIX paths. A Windows
+/// host's `C:\` paths would be joined wrongly, so refuse it by name.
+fn check_platform(platform: &str) -> io::Result<()> {
+    if platform == "windows" {
+        return Err(io::Error::other(
+            "SSH hosts must run Unix; Windows hosts are not supported",
+        ));
+    }
+    Ok(())
+}
+
+// Non-interactive shells often omit ~/.local/bin. Try disktree-cli first,
+// falling back to legacy disktree-scan if already present on an older server.
+const REMOTE_COMMAND: &str = r#"if command -v disktree-cli >/dev/null 2>&1; then
+exec disktree-cli --stdio-v1
+elif [ -x "$HOME/.local/bin/disktree-cli" ]; then
+exec "$HOME/.local/bin/disktree-cli" --stdio-v1
+elif command -v disktree-scan >/dev/null 2>&1; then
 exec disktree-scan --stdio-v1
 elif [ -x "$HOME/.local/bin/disktree-scan" ]; then
 exec "$HOME/.local/bin/disktree-scan" --stdio-v1
 else
-echo 'disktree-scan is not installed on this server.' >&2
-echo 'On the server, run make install-scan from the disktree checkout.' >&2
+printf 'disktree-cli is not installed on this server (%s %s).\n' "$(uname -s)" "$(uname -m)" >&2
 exit 127
 fi"#;
+
+/// Base URL where predictable raw `disktree-cli-<os>-<arch>` binaries live.
+pub const RELEASE_DOWNLOAD_BASE: &str =
+    "https://github.com/tobi/disktree/releases/latest/download";
+
+/// When `reason` indicates `disktree-cli` is missing on an SSH server, return
+/// the exact one-line command to install it into `~/.local/bin/disktree-cli`
+/// for that server's OS and architecture.
+#[must_use]
+pub fn install_cli_command(reason: &str) -> Option<String> {
+    if !reason.contains("not installed") && !reason.contains("not found") {
+        return None;
+    }
+    let asset = detected_release_asset(reason);
+    let url = match asset {
+        Some(name) => format!("{RELEASE_DOWNLOAD_BASE}/{name}"),
+        None => format!(
+            "{RELEASE_DOWNLOAD_BASE}/disktree-cli-$(uname -s | tr A-Z a-z | sed 's/darwin/macos/')-$(uname -m | sed 's/arm64/aarch64/')"
+        ),
+    };
+    Some(format!(
+        "mkdir -p ~/.local/bin && curl -fsSL {url} -o ~/.local/bin/disktree-cli && chmod +x ~/.local/bin/disktree-cli"
+    ))
+}
+
+fn detected_release_asset(reason: &str) -> Option<&'static str> {
+    let start = reason.find('(')?;
+    let end = reason[start + 1..].find(')')? + start + 1;
+    let mut parts = reason[start + 1..end].split_whitespace();
+    let os = parts.next()?;
+    let arch = parts.next()?;
+    match (os, arch) {
+        ("Linux", "x86_64" | "amd64") => Some("disktree-cli-linux-x86_64"),
+        ("Linux", "aarch64" | "arm64") => Some("disktree-cli-linux-aarch64"),
+        ("Darwin", "arm64" | "aarch64") => Some("disktree-cli-macos-aarch64"),
+        ("Darwin", "x86_64") => Some("disktree-cli-macos-x86_64"),
+        _ => None,
+    }
+}
+
+/// Install `disktree-cli` into `~/.local/bin/disktree-cli` on `host` over SSH
+/// using the exact command produced by [`install_cli_command`].
+pub fn install_remote_cli(host: &str, command: &str) -> io::Result<()> {
+    validate_host(host)?;
+    let output = Command::new("ssh")
+        .args(["-T", "--", host, command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = read_diagnostics(output.stderr.as_slice());
+    let detail = if stderr.is_empty() {
+        format!("ssh exited with {}", output.status)
+    } else {
+        stderr
+    };
+    Err(io::Error::other(format!(
+        "Could not install disktree-cli on {host}: {detail}"
+    )))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -66,6 +152,30 @@ pub struct SessionRequest {
     pub client_dedup: bool,
     #[serde(default)]
     pub live_tree: bool,
+    /// Opt-in: allow the remote host to stream a stale cached snapshot first
+    /// (terminated by `"stale"`) before revalidating and streaming `"done"`.
+    #[serde(default)]
+    pub stream_stale: bool,
+    /// Ask the remote host to bypass its own 15m cache TTL and revalidate.
+    #[serde(default)]
+    pub force_refresh: bool,
+    /// Opt-in: keep stdin open for full-duplex [`ConnectedCommand`] messages
+    /// (`prioritize`, `focus`, `cancel`) while streaming snapshots on stdout.
+    #[serde(default)]
+    pub full_duplex: bool,
+}
+
+/// Client-to-server control message sent over `stdin` during a full-duplex
+/// `--connected` session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ConnectedCommand {
+    /// Preempt background walking on the remote host to refresh `path` first.
+    Prioritize { path: PathBuf },
+    /// Focus a depth-bounded view rooted at `path` (clamped to depth <= 4).
+    Focus { path: PathBuf, depth: usize },
+    /// Cancel the active remote scan cleanly.
+    Cancel,
 }
 
 /// The target's root candidates, without walking or probing any of them.
@@ -80,19 +190,23 @@ pub struct Roots {
 
 pub fn read_roots(input: &mut impl BufRead) -> io::Result<Roots> {
     let roots: Roots = receive(input)?;
+    check_platform(&roots.platform)?;
     if roots.version != VERSION
         || roots
             .volumes
             .iter()
-            .any(|volume| !volume.point.is_absolute())
-        || roots.home.as_ref().is_some_and(|home| !home.is_absolute())
+            .any(|volume| !is_remote_absolute(&volume.point))
+        || roots
+            .home
+            .as_ref()
+            .is_some_and(|home| !is_remote_absolute(home))
     {
         return Err(io::Error::other("incompatible remote root discovery"));
     }
     Ok(roots)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
     version: u32,
     pub root: PathBuf,
@@ -102,11 +216,24 @@ pub struct Header {
     pub platform: String,
     #[serde(default)]
     pub identity: Option<crate::identity::HostIdentity>,
+    /// Semantic version of the remote `disktree-cli` helper (e.g. `"1.0.0"`),
+    /// reported so the client can surface version mismatches cleanly.
+    #[serde(default)]
+    pub helper_version: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Snapshot {
     pub header: Header,
+    pub tree: Node,
+}
+
+/// Depth-bounded subtree expansion streamed back over a full-duplex
+/// `--connected` session (either proactive depth-5 prefetch or an on-demand
+/// `Focus` expansion when the user drills into a directory).
+#[derive(Debug)]
+pub struct SubtreePatch {
+    pub path: PathBuf,
     pub tree: Node,
 }
 
@@ -129,6 +256,12 @@ struct Control {
     enter: Option<String>,
     entry: Option<Record>,
     link: Option<(u64, u64)>,
+    files: Option<u64>,
+    dirs: Option<u64>,
+    bytes: Option<u64>,
+    errors: Option<u64>,
+    preview: Option<Vec<crate::scan_preview::Entry>>,
+    subtree: Option<PathBuf>,
 }
 
 fn json_error(error: serde_json::Error) -> io::Error {
@@ -217,6 +350,470 @@ pub fn serve_session(
     }
 }
 
+/// Write the scan header line for `root` (shared by both the streaming and
+/// cache-backed `--stdio-v1` server).
+pub fn write_header(
+    root: &Path,
+    home: Option<PathBuf>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    send(
+        out,
+        &Header {
+            version: VERSION,
+            disk_root: volume_root_for(root),
+            space: space_info(root).ok(),
+            root: root.to_path_buf(),
+            home,
+            platform: std::env::consts::OS.into(),
+            identity: crate::identity::HostIdentity::current(),
+            helper_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        },
+    )?;
+    out.flush()
+}
+
+/// Emit a live progress heartbeat (with optional bounded top-level treemap
+/// preview buckets) during a remote parallel scan.
+pub fn write_progress(
+    dir: Option<&Path>,
+    files: u64,
+    dirs: u64,
+    bytes: u64,
+    errors: u64,
+    preview: Option<&[crate::scan_preview::Entry]>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Heartbeat<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        directory: Option<&'a Path>,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+        errors: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<&'a [crate::scan_preview::Entry]>,
+    }
+    send(
+        out,
+        &Heartbeat {
+            directory: dir,
+            files,
+            dirs,
+            bytes,
+            errors,
+            preview,
+        },
+    )?;
+    out.flush()
+}
+
+/// Emit a stream terminator marker (`"stale"`, `"partial"`, `"done"`, or
+/// `"subtree_done"`).
+pub fn write_marker(marker: &str, out: &mut impl Write) -> io::Result<()> {
+    send(out, &marker)?;
+    out.flush()
+}
+
+/// Emit the header control line for a focused/prefetched subtree patch.
+pub fn write_subtree_header(
+    path: &Path,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct SubtreeHeader<'a> {
+        subtree: &'a Path,
+    }
+    send(out, &SubtreeHeader { subtree: path })
+}
+
+/// Node threshold above which `--connected` uses depth-pruned wire streaming.
+///
+/// Avoids shipping 25M+ JSON lines (>1 GiB) over SSH to render a depth-4
+/// treemap.
+pub const FULL_WIRE_NODE_LIMIT: usize = 4_000;
+
+/// Serialize a `disktree_scanner::TreeArena` over the wire.
+///
+/// Streams every node when `arena.len() <= FULL_WIRE_NODE_LIMIT`, or an exact
+/// depth-pruned tree (top `max_children` per directory down to `max_depth`,
+/// rolling deeper/tail entries into a summary leaf with exact byte and file
+/// totals).
+pub fn write_arena_pruned(
+    arena: &disktree_scanner::TreeArena,
+    options: &ScanOptions,
+    client_dedup: bool,
+    max_depth: usize,
+    max_children: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if arena.len() <= FULL_WIRE_NODE_LIMIT {
+        return write_arena(arena, options, client_dedup, out);
+    }
+    write_arena_summary(
+        arena,
+        arena.root(),
+        options,
+        max_depth,
+        max_children,
+        out,
+    )
+}
+
+/// Serialize a depth-bounded subtree rooted at `start_node` inside `arena`
+/// (used for on-demand `Focus` expansions and proactive depth-5 prefetches).
+pub fn write_arena_subtree_pruned(
+    arena: &disktree_scanner::TreeArena,
+    start_node: disktree_scanner::NodeId,
+    options: &ScanOptions,
+    max_depth: usize,
+    max_children: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    write_arena_summary(
+        arena,
+        start_node,
+        options,
+        max_depth,
+        max_children,
+        out,
+    )
+}
+
+fn write_arena_summary(
+    arena: &disktree_scanner::TreeArena,
+    start_node: disktree_scanner::NodeId,
+    options: &ScanOptions,
+    max_depth: usize,
+    max_children: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    use disktree_scanner::{NodeFlags, NodeId, NodeKind as ScannerKind};
+
+    struct Frame {
+        id: NodeId,
+        depth: usize,
+        emitted_children: usize,
+        tail_bytes: u64,
+        tail_files: u64,
+        tail_modified: i64,
+        children: Vec<NodeId>,
+        next_idx: usize,
+    }
+
+    let node_bytes = |id: NodeId| -> u64 {
+        let n = arena.node(id);
+        if options.apparent_size {
+            if n.is_dir() {
+                n.apparent_bytes
+            } else {
+                n.effective_apparent_bytes()
+            }
+        } else if n.is_dir() {
+            n.allocated_bytes
+        } else {
+            n.effective_allocated_bytes()
+        }
+    };
+
+    let make_frame = |id: NodeId, depth: usize| -> Frame {
+        let mut kids: Vec<NodeId> = Vec::new();
+        for cid in arena.children(id) {
+            let child = arena.node(cid);
+            if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
+                continue;
+            }
+            let name = arena.name(cid);
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\0'])
+            {
+                continue;
+            }
+            kids.push(cid);
+        }
+        kids.sort_unstable_by_key(|&b| std::cmp::Reverse(node_bytes(b)));
+        let mut tail_bytes = 0u64;
+        let mut tail_files = 0u64;
+        let mut tail_modified = 0i64;
+        if kids.len() > max_children {
+            for &cid in &kids[max_children..] {
+                let cn = arena.node(cid);
+                tail_bytes = tail_bytes.saturating_add(node_bytes(cid));
+                tail_files = tail_files.saturating_add(cn.files);
+                if cn.modified > tail_modified {
+                    tail_modified = cn.modified;
+                }
+            }
+            kids.truncate(max_children);
+        }
+        Frame {
+            id,
+            depth,
+            emitted_children: 0,
+            tail_bytes,
+            tail_files,
+            tail_modified,
+            children: kids,
+            next_idx: 0,
+        }
+    };
+
+    let mut frames = vec![make_frame(start_node, 0)];
+    while let Some(top) = frames.last_mut() {
+        if top.next_idx < top.children.len() {
+            let child_id = top.children[top.next_idx];
+            top.next_idx += 1;
+            let child = arena.node(child_id);
+            let child_depth = top.depth + 1;
+            let name = arena.name(child_id);
+
+            if child.kind() == ScannerKind::Directory {
+                if options.max_depth.is_some_and(|limit| child_depth > limit) {
+                    continue;
+                }
+                top.emitted_children += 1;
+                if child_depth >= max_depth {
+                    // Emit this directory with one rolled-up summary leaf so
+                    // its total size and file count stay 100% exact without
+                    // streaming millions of deep leaf records over SSH.
+                    let bytes = node_bytes(child_id);
+                    let files = child.files;
+                    let dir_children = if bytes > 0 || files > 0 {
+                        let summary = Record(
+                            "(deeper files)".to_owned(),
+                            1,
+                            bytes,
+                            files,
+                            child.modified,
+                            false,
+                            0,
+                        );
+                        send(out, &summary)?;
+                        1
+                    } else {
+                        0
+                    };
+                    let dir_record = Record(
+                        name.to_owned(),
+                        0,
+                        0,
+                        0,
+                        child.modified,
+                        child.read_error(),
+                        dir_children,
+                    );
+                    send(out, &dir_record)?;
+                } else {
+                    frames.push(make_frame(child_id, child_depth));
+                }
+                continue;
+            }
+
+            top.emitted_children += 1;
+            let kind_code = match child.kind() {
+                ScannerKind::Directory => 0,
+                ScannerKind::File => 1,
+                ScannerKind::Symlink => 2,
+                ScannerKind::Other => 3,
+            };
+            let bytes = node_bytes(child_id);
+            let files = u64::from(kind_code == 1);
+            let record = Record(
+                name.to_owned(),
+                kind_code,
+                bytes,
+                files,
+                child.modified,
+                child.read_error(),
+                0,
+            );
+            send(out, &record)?;
+            continue;
+        }
+
+        let done = frames.pop().expect("checked non-empty");
+        let mut count = done.emitted_children;
+        if done.tail_bytes > 0 || done.tail_files > 0 {
+            let tail_record = Record(
+                "(smaller entries)".to_owned(),
+                1,
+                done.tail_bytes,
+                done.tail_files,
+                done.tail_modified,
+                false,
+                0,
+            );
+            send(out, &tail_record)?;
+            count += 1;
+        }
+        let an = arena.node(done.id);
+        let wire_name = if done.depth == 0 {
+            "root".to_owned()
+        } else {
+            arena.name(done.id).to_owned()
+        };
+        let record =
+            Record(wire_name, 0, 0, 0, an.modified, an.read_error(), count);
+        send(out, &record)?;
+    }
+
+    Ok(())
+}
+
+/// Serialize a `disktree_scanner::TreeArena` in the postorder `Record` wire
+/// format expected by `read_snapshot` / `RemoteScan`.
+pub fn write_arena(
+    arena: &disktree_scanner::TreeArena,
+    options: &ScanOptions,
+    client_dedup: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    use disktree_scanner::{NodeFlags, NodeId, NodeKind as ScannerKind};
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    #[derive(Serialize)]
+    struct LinkRecord<'a> {
+        entry: &'a Record,
+        link: (u64, u64),
+    }
+
+    // Iterative postorder traversal so arbitrarily deep trees never blow the
+    // helper thread stack.
+    struct Frame {
+        id: NodeId,
+        depth: usize,
+        emitted_children: usize,
+        next_child: Option<NodeId>,
+    }
+
+    let mut hardlinks: FxHashMap<NodeId, (u64, u64)> = FxHashMap::default();
+    if !arena.hardlinks().is_empty() {
+        hardlinks.reserve(arena.hardlinks().len());
+        for entry in arena.hardlinks() {
+            hardlinks.insert(entry.node, (entry.dev, entry.ino));
+        }
+    }
+    let mut seen_links: FxHashSet<(u64, u64)> = FxHashSet::default();
+
+    let root_id = arena.root();
+    let mut frames = vec![Frame {
+        id: root_id,
+        depth: 0,
+        emitted_children: 0,
+        next_child: arena.node(root_id).first_child,
+    }];
+
+    while let Some(top) = frames.last_mut() {
+        let Some(child_id) = top.next_child else {
+            let done = frames.pop().expect("checked non-empty");
+            let an = arena.node(done.id);
+            let wire_name = if done.depth == 0 {
+                "root".to_owned()
+            } else {
+                arena.name(done.id).to_owned()
+            };
+            let record = Record(
+                wire_name,
+                0,
+                0,
+                0,
+                an.modified,
+                an.read_error(),
+                done.emitted_children,
+            );
+            send(out, &record)?;
+            continue;
+        };
+
+        let child = arena.node(child_id);
+        top.next_child = child.next_sibling;
+
+        if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
+            continue;
+        }
+        let name = arena.name(child_id);
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\0'])
+        {
+            continue;
+        }
+
+        let child_depth = top.depth + 1;
+        if child.kind() == ScannerKind::Directory {
+            if options.max_depth.is_some_and(|limit| child_depth > limit) {
+                continue;
+            }
+            top.emitted_children += 1;
+            frames.push(Frame {
+                id: child_id,
+                depth: child_depth,
+                emitted_children: 0,
+                next_child: child.first_child,
+            });
+            continue;
+        }
+
+        top.emitted_children += 1;
+        let kind_code = match child.kind() {
+            ScannerKind::Directory => 0,
+            ScannerKind::File => 1,
+            ScannerKind::Symlink => 2,
+            ScannerKind::Other => 3,
+        };
+        let mut bytes = if options.apparent_size {
+            child.apparent_bytes
+        } else {
+            child.allocated_bytes
+        };
+        let link = hardlinks.get(&child_id).copied();
+        if let Some(id) = link
+            && options.dedup_hardlinks
+            && kind_code == 1
+        {
+            if client_dedup {
+                let record = Record(
+                    name.to_owned(),
+                    kind_code,
+                    bytes,
+                    1,
+                    child.modified,
+                    child.read_error(),
+                    0,
+                );
+                send(
+                    out,
+                    &LinkRecord {
+                        entry: &record,
+                        link: id,
+                    },
+                )?;
+                continue;
+            }
+            if bytes > 0 && !seen_links.insert(id) {
+                bytes = 0;
+            }
+        }
+        let files = u64::from(kind_code == 1);
+        let record = Record(
+            name.to_owned(),
+            kind_code,
+            bytes,
+            files,
+            child.modified,
+            child.read_error(),
+            0,
+        );
+        send(out, &record)?;
+    }
+
+    Ok(())
+}
+
 /// Scan a decoded request. The standalone helper supervises its lifetime.
 pub fn serve_request(request: Request, out: &mut impl Write) -> io::Result<()> {
     serve_request_with_progress(request, out, false, false, false)
@@ -254,6 +851,7 @@ fn serve_request_with_progress(
             home,
             platform: std::env::consts::OS.into(),
             identity: crate::identity::HostIdentity::current(),
+            helper_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         },
     )?;
     out.flush()?;
@@ -312,7 +910,14 @@ fn read_snapshot_with_progress(
     shared: &Shared,
 ) -> io::Result<Snapshot> {
     let header: Header = receive(input)?;
-    if header.version != VERSION || !header.root.is_absolute() {
+    check_platform(&header.platform)?;
+    if header.version != VERSION
+        || !is_remote_absolute(&header.root)
+        || [&header.home, &header.disk_root]
+            .into_iter()
+            .flatten()
+            .any(|path| !is_remote_absolute(path))
+    {
         return Err(io::Error::other("incompatible remote helper protocol"));
     }
     let mut progress = Progress {
@@ -325,7 +930,7 @@ fn read_snapshot_with_progress(
     let mut published = Instant::now();
     let mut stack = Vec::<Node>::new();
     let mut line = String::new();
-    let seen = crate::tree::Seen::new();
+    let mut seen = crate::tree::Seen::new();
     let mut preview = crate::scan_preview::Builder::default();
     let mut ancestors = Vec::<String>::new();
     let mut preview_published = Instant::now();
@@ -344,16 +949,43 @@ fn read_snapshot_with_progress(
                     && (name.is_empty()
                         || name == "."
                         || name == ".."
-                        || name.contains(['/', '\0'])
-                        || (cfg!(windows) && name.contains(['\\', ':'])))
+                        || name.contains(['/', '\0']))
                 {
                     return Err(io::Error::other("invalid preview directory"));
                 }
                 ancestors.push(name);
                 continue;
             }
-            if let Some(directory) = control.directory {
-                progress.directory = Some(directory);
+            if control.directory.is_some()
+                || control.files.is_some()
+                || control.dirs.is_some()
+                || control.bytes.is_some()
+                || control.preview.is_some()
+            {
+                if let Some(directory) = control.directory {
+                    progress.directory = Some(directory);
+                }
+                if let Some(files) = control.files {
+                    progress.files = files;
+                }
+                if let Some(dirs) = control.dirs {
+                    progress.dirs = dirs;
+                }
+                if let Some(bytes) = control.bytes {
+                    progress.bytes = bytes;
+                }
+                if let Some(errors) = control.errors {
+                    progress.errors = errors;
+                }
+                if let Some(entries) = control.preview
+                    && !entries.is_empty()
+                {
+                    progress.preview =
+                        Some(Arc::new(crate::scan_preview::Preview {
+                            entries,
+                            directory: progress.directory.clone(),
+                        }));
+                }
                 progress.updated = Some(Instant::now());
                 *shared.lock().expect("remote progress lock") =
                     progress.clone();
@@ -373,21 +1005,46 @@ fn read_snapshot_with_progress(
                 entry.2 = 0;
             }
             entry
-        } else if serde_json::from_str::<String>(text).map_err(json_error)?
-            == "done"
-        {
-            break;
         } else {
+            let marker: String =
+                serde_json::from_str(text).map_err(json_error)?;
+            if marker == "done" {
+                break;
+            }
+            if marker == "stale" || marker == "partial" {
+                if stack.len() != 1 {
+                    return Err(io::Error::other(
+                        "incomplete remote stale tree",
+                    ));
+                }
+                let mut stale_tree = stack.pop().expect("one root checked");
+                aggregate(&mut stale_tree, crate::tree::Metric::Bytes);
+                crate::classify::classify(&mut stale_tree);
+                progress.stale_snapshot = Some(Arc::new(Snapshot {
+                    header: header.clone(),
+                    tree: stale_tree,
+                }));
+                progress.stale_seq += 1;
+                progress.updated = Some(Instant::now());
+                *shared.lock().expect("remote progress lock") =
+                    progress.clone();
+                seen = crate::tree::Seen::new();
+                preview = crate::scan_preview::Builder::default();
+                ancestors.clear();
+                published = Instant::now();
+                continue;
+            }
             return Err(io::Error::other("invalid remote stream marker"));
         };
         let Record(name, kind, bytes, files, modified, read_error, count) =
             record;
         // Names must remain single components when joined to marked paths.
+        // Remote paths are joined as POSIX paths on every client, so `\` and
+        // `:` are ordinary characters in a name, as they are on the host.
         if name.is_empty()
             || name == "."
             || name == ".."
             || name.contains(['/', '\0'])
-            || (cfg!(windows) && name.contains(['\\', ':']))
         {
             return Err(io::Error::other(format!(
                 "remote name cannot be represented safely: {name:?}"
@@ -470,6 +1127,101 @@ fn read_snapshot_with_progress(
     Ok(Snapshot { header, tree })
 }
 
+/// Read one postorder [`SubtreePatch`] (`{"subtree": path}` + records +
+/// `"subtree_done"`) from a full-duplex `--connected` stream. Returns `Ok(None)`
+/// on clean EOF.
+pub fn read_subtree_patch(
+    input: &mut impl BufRead,
+    metric: crate::tree::Metric,
+) -> io::Result<Option<SubtreePatch>> {
+    let mut line = String::new();
+    let target_path = loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.starts_with('{') {
+            let control: Control =
+                serde_json::from_str(text).map_err(json_error)?;
+            if let Some(path) = control.subtree {
+                break path;
+            }
+        }
+    };
+
+    let mut stack = Vec::<Node>::new();
+    let seen = crate::tree::Seen::new();
+    loop {
+        receive_line(input, &mut line)?;
+        let text = line.trim_start();
+        let record: Record = if text.starts_with('[') {
+            serde_json::from_str(text).map_err(json_error)?
+        } else if text.starts_with('{') {
+            let control: Control =
+                serde_json::from_str(text).map_err(json_error)?;
+            let mut entry = control.entry.ok_or_else(|| {
+                io::Error::other("invalid remote subtree control record")
+            })?;
+            let identity = control.link.ok_or_else(|| {
+                io::Error::other("missing remote hardlink identity")
+            })?;
+            if entry.2 > 0 && !seen.insert(identity) {
+                entry.2 = 0;
+            }
+            entry
+        } else {
+            let marker: String =
+                serde_json::from_str(text).map_err(json_error)?;
+            if marker == "subtree_done" {
+                break;
+            }
+            return Err(io::Error::other("invalid remote subtree marker"));
+        };
+        let Record(name, kind, bytes, files, modified, read_error, count) =
+            record;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\0'])
+            || count > stack.len()
+        {
+            return Err(io::Error::other("invalid remote subtree record"));
+        }
+        let kind = match kind {
+            0 => NodeKind::Directory,
+            1 => NodeKind::File,
+            2 => NodeKind::Symlink,
+            3 => NodeKind::Other,
+            _ => return Err(io::Error::other("invalid remote node kind")),
+        };
+        let children = if count == stack.len() {
+            std::mem::take(&mut stack)
+        } else {
+            stack.split_off(stack.len() - count)
+        };
+        let mut node = Node::entry(name, kind, bytes);
+        node.files = files;
+        node.modified = modified;
+        node.read_error = read_error;
+        node.children = children;
+        stack.push(node);
+    }
+    if stack.len() != 1 {
+        return Err(io::Error::other("incomplete remote subtree patch"));
+    }
+    let mut tree = stack.pop().expect("one root checked above");
+    aggregate(&mut tree, metric);
+    crate::classify::classify(&mut tree);
+    Ok(Some(SubtreePatch {
+        path: target_path,
+        tree,
+    }))
+}
+
 pub fn validate_host(host: &str) -> io::Result<()> {
     if host.is_empty()
         || host.starts_with('-')
@@ -482,9 +1234,17 @@ pub fn validate_host(host: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn read_diagnostics(mut input: impl io::Read) -> String {
+fn read_diagnostics(input: impl io::Read) -> String {
+    read_diagnostics_watching(input, None)
+}
+
+fn read_diagnostics_watching(
+    mut input: impl io::Read,
+    progress: Option<&Shared>,
+) -> String {
     let mut tail = Vec::new();
     let mut chunk = [0_u8; 4096];
+    let mut auth_seen = false;
     while let Ok(length) = input.read(&mut chunk) {
         if length == 0 {
             break;
@@ -492,6 +1252,16 @@ fn read_diagnostics(mut input: impl io::Read) -> String {
         tail.extend_from_slice(&chunk[..length]);
         if tail.len() > MAX_DIAGNOSTICS {
             tail.drain(..tail.len() - MAX_DIAGNOSTICS);
+        }
+        if !auth_seen
+            && let Some(shared) = progress
+            && let Some(url) =
+                crate::remote_progress::extract_tailscale_auth_url(
+                    &String::from_utf8_lossy(&tail),
+                )
+        {
+            crate::remote_progress::auth_required(shared, url);
+            auth_seen = true;
         }
     }
     // Diagnostics are remote-controlled too; keep text, not terminal escapes.
@@ -519,11 +1289,8 @@ fn ssh_error(host: &str, details: &str, fallback: &io::Error) -> io::Error {
         )
     } else if reason.contains("Host key verification failed") {
         format!("Run ssh {host} in a terminal and verify its host key first.")
-    } else if reason.contains("not installed") || reason.contains("not found") {
-        format!(
-            "Install disktree-scan ON {host}, not on this computer. \
-             Run make install-scan from the checkout on the server."
-        )
+    } else if let Some(cmd) = install_cli_command(&reason) {
+        format!("Install disktree-cli on {host}:\n{cmd}")
     } else {
         "No incomplete scan is shown. Retry, or choose another root.".into()
     };
@@ -536,9 +1303,69 @@ fn ssh_error(host: &str, details: &str, fallback: &io::Error) -> io::Error {
 /// keep the request pipe open until the entire snapshot has arrived.
 #[derive(Debug)]
 pub struct RemoteJob<T> {
-    child: Arc<Mutex<Child>>,
+    child: Option<Arc<Mutex<Child>>>,
+    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     result: mpsc::Receiver<io::Result<T>>,
+    patches: mpsc::Receiver<SubtreePatch>,
     progress: Shared,
+}
+
+/// Persistent full-duplex SSH handle retained after an initial remote scan
+/// finishes so drilling deeper or focusing folders fetches depth-4 expansions
+/// over the already-open pipe in milliseconds.
+#[derive(Debug)]
+pub struct RemoteSession {
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    patches: mpsc::Receiver<SubtreePatch>,
+}
+
+impl RemoteSession {
+    /// Send a full-duplex [`ConnectedCommand`] over the open `stdin` pipe.
+    pub fn send_command(&self, cmd: &ConnectedCommand) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .is_some_and(|stdin| {
+                send(stdin, cmd).is_ok() && stdin.flush().is_ok()
+            })
+    }
+
+    /// Ask the remote helper to immediately stream `depth` levels (<= 4) below
+    /// `path` from its live in-memory `TreeArena` / cache DB.
+    pub fn focus(&self, path: &Path, depth: usize) -> bool {
+        self.send_command(&ConnectedCommand::Focus {
+            path: path.to_path_buf(),
+            depth,
+        })
+    }
+
+    /// Preempt background walking on the remote host to refresh `path` first.
+    pub fn prioritize(&self, path: &Path) -> bool {
+        self.send_command(&ConnectedCommand::Prioritize {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Drain the next ready [`SubtreePatch`], if any.
+    pub fn poll_patch(&self) -> Option<SubtreePatch> {
+        self.patches.try_recv().ok()
+    }
+}
+
+impl Drop for RemoteSession {
+    fn drop(&mut self) {
+        // Closing stdin first lets `--connected` observe EOF and exit 0 cleanly.
+        let _ = self
+            .stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
 }
 
 pub type RemoteScan = RemoteJob<Snapshot>;
@@ -573,17 +1400,26 @@ fn ssh_command(
 
 impl RemoteScan {
     pub fn spawn(host: &str, request: &Request) -> io::Result<Self> {
-        let (command, archive) = ssh_command(host)?;
-        Self::spawn_with_archive(command, host, request, archive)
+        Self::spawn_with_refresh(host, request, false)
     }
 
-    #[cfg(test)]
+    pub fn spawn_with_refresh(
+        host: &str,
+        request: &Request,
+        force_refresh: bool,
+    ) -> io::Result<Self> {
+        let (command, archive) = ssh_command(host)?;
+        Self::spawn_with_archive(command, host, request, archive, force_refresh)
+    }
+
+    // Only the Unix tests run a fake ssh, so Windows has no caller.
+    #[cfg(all(test, unix))]
     fn spawn_command(
         command: Command,
         host: &str,
         request: &Request,
     ) -> io::Result<Self> {
-        Self::spawn_with_archive(command, host, request, None)
+        Self::spawn_with_archive(command, host, request, None, false)
     }
 
     fn spawn_with_archive(
@@ -591,6 +1427,7 @@ impl RemoteScan {
         host: &str,
         request: &Request,
         archive: Option<crate::payload::Archive>,
+        force_refresh: bool,
     ) -> io::Result<Self> {
         let metric = request.options.metric;
         Self::start(
@@ -598,6 +1435,9 @@ impl RemoteScan {
             host,
             Operation::Scan(request.clone()),
             archive,
+            force_refresh,
+            true,
+            Some(metric),
             move |input, progress| {
                 let mut snapshot =
                     read_snapshot_with_progress(input, progress)?;
@@ -620,17 +1460,27 @@ impl RemoteRoots {
                 discover_version: VERSION,
             },
             archive,
+            false,
+            false,
+            None,
             |input, _| read_roots(input),
         )
     }
 }
 
 impl<T: Send + 'static> RemoteJob<T> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal remote job spawn helper"
+    )]
     fn start(
         mut command: Command,
         host: &str,
         operation: Operation,
         archive: Option<crate::payload::Archive>,
+        force_refresh: bool,
+        full_duplex: bool,
+        patch_metric: Option<crate::tree::Metric>,
         decode: impl FnOnce(
             &mut BufReader<std::process::ChildStdout>,
             &Shared,
@@ -644,15 +1494,23 @@ impl<T: Send + 'static> RemoteJob<T> {
             .stderr(Stdio::piped())
             .spawn()?;
         let stderr = child.stderr.take().expect("piped stderr");
-        // Drain concurrently so noisy login scripts cannot block discovery.
-        let diagnostics = std::thread::spawn(move || read_diagnostics(stderr));
+        let progress = Shared::default();
+        let stderr_progress = progress.clone();
+        // Drain concurrently so noisy login scripts cannot block discovery,
+        // and surface Tailscale SSH approval links immediately while waiting.
+        let diagnostics = std::thread::spawn(move || {
+            read_diagnostics_watching(stderr, Some(&stderr_progress))
+        });
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let child = Arc::new(Mutex::new(child));
+        let stdin_shared: Arc<Mutex<Option<std::process::ChildStdin>>> =
+            Arc::new(Mutex::new(None));
+        let stdin_worker = Arc::clone(&stdin_shared);
         let worker = child.clone();
         let host = host.to_owned();
         let (tx, result) = mpsc::channel();
-        let progress = Shared::default();
+        let (patch_tx, patches) = mpsc::channel();
         let live = progress.clone();
         std::thread::spawn(move || {
             let mut input = BufReader::new(stdout);
@@ -674,44 +1532,140 @@ impl<T: Send + 'static> RemoteJob<T> {
                         live_progress: true,
                         client_dedup: true,
                         live_tree: true,
+                        stream_stale: true,
+                        force_refresh,
+                        full_duplex,
                     },
                 )?;
+                stdin.flush()?;
+                *stdin_worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(stdin);
                 decode(&mut input, &live)
             })();
-            drop(stdin);
-            if response.is_err() {
-                let _ = worker.lock().expect("SSH process lock").kill();
+            if let Ok(value) = response {
+                if full_duplex && let Some(metric) = patch_metric {
+                    // Deliver the completed depth-4 snapshot immediately, then
+                    // keep reading proactive depth-5 / on-demand `Focus`
+                    // subtree patches until the client closes stdin.
+                    let _ = tx.send(Ok(value));
+                    while let Ok(Some(patch)) =
+                        read_subtree_patch(&mut input, metric)
+                    {
+                        if patch_tx.send(patch).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stdin_worker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let _ = diagnostics.join();
+                    return;
+                }
+                let _ = stdin_worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let status = loop {
+                    let status =
+                        worker.lock().expect("SSH process lock").try_wait();
+                    match status {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => {}
+                        Err(error) => break Err(error),
+                    }
+                    std::thread::park_timeout(
+                        std::time::Duration::from_millis(10),
+                    );
+                };
+                let details = diagnostics.join().unwrap_or_default();
+                let outcome = match status {
+                    Ok(status) if status.success() => Ok(value),
+                    Err(error) => Err(ssh_error(&host, &details, &error)),
+                    Ok(status) => Err(ssh_error(
+                        &host,
+                        &details,
+                        &io::Error::other(format!("SSH exited with {status}")),
+                    )),
+                };
+                let _ = tx.send(outcome);
+                return;
             }
-            // Never hold the process lock across wait(): cancellation must
-            // be able to acquire it even after a response was read.
-            let status = loop {
+            let error = response.err().expect("checked error branch");
+            // Drop stdin cleanly so the remote helper observes EOF and exits.
+            let _ = stdin_worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let _ = worker.lock().expect("SSH process lock").kill();
+            let _ = loop {
                 let status =
                     worker.lock().expect("SSH process lock").try_wait();
                 match status {
                     Ok(Some(status)) => break Ok(status),
                     Ok(None) => {}
-                    Err(error) => break Err(error),
+                    Err(err) => break Err(err),
                 }
                 std::thread::park_timeout(std::time::Duration::from_millis(10));
             };
             let details = diagnostics.join().unwrap_or_default();
-            let outcome = match (response, status) {
-                (Ok(response), Ok(status)) if status.success() => Ok(response),
-                (Err(error), _) | (_, Err(error)) => {
-                    Err(ssh_error(&host, &details, &error))
-                }
-                (_, Ok(status)) => Err(ssh_error(
-                    &host,
-                    &details,
-                    &io::Error::other(format!("SSH exited with {status}")),
-                )),
-            };
-            let _ = tx.send(outcome);
+            let _ = tx.send(Err(ssh_error(&host, &details, &error)));
         });
         Ok(Self {
-            child,
+            child: Some(child),
+            stdin: stdin_shared,
             result,
+            patches,
             progress,
+        })
+    }
+
+    /// Send a full-duplex [`ConnectedCommand`] to the running remote helper
+    /// over its open `stdin` pipe. Returns `false` if the pipe is closed.
+    pub fn send_command(&self, cmd: &ConnectedCommand) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .is_some_and(|stdin| {
+                send(stdin, cmd).is_ok() && stdin.flush().is_ok()
+            })
+    }
+
+    /// Preempt background walking on the remote host to refresh `path` first.
+    pub fn prioritize(&self, path: &Path) {
+        let _ = self.send_command(&ConnectedCommand::Prioritize {
+            path: path.to_path_buf(),
+        });
+    }
+
+    /// Request a depth-bounded subtree expansion rooted at `path`.
+    pub fn focus(&self, path: &Path, depth: usize) {
+        let _ = self.send_command(&ConnectedCommand::Focus {
+            path: path.to_path_buf(),
+            depth,
+        });
+    }
+
+    /// Drain the next ready [`SubtreePatch`], if any.
+    pub fn poll_patch(&self) -> Option<SubtreePatch> {
+        self.patches.try_recv().ok()
+    }
+
+    /// Hand off the live full-duplex SSH pipe into a persistent
+    /// [`RemoteSession`] so the desktop can keep requesting deep subtrees
+    /// without opening a new SSH connection.
+    pub fn into_session(mut self) -> Option<RemoteSession> {
+        let child = self.child.take()?;
+        let stdin = Arc::clone(&self.stdin);
+        let (_, empty_rx) = mpsc::channel();
+        let patches = std::mem::replace(&mut self.patches, empty_rx);
+        Some(RemoteSession {
+            child,
+            stdin,
+            patches,
         })
     }
 
@@ -726,8 +1680,15 @@ impl<T: Send + 'static> RemoteJob<T> {
 
 impl<T> Drop for RemoteJob<T> {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+        if let Some(child) = self.child.take() {
+            let _ = self
+                .stdin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+            }
         }
     }
 }
@@ -744,6 +1705,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn wait<T: Send + 'static>(scan: &RemoteJob<T>) -> io::Result<T> {
         wait_for(scan, std::time::Duration::from_secs(10))
     }
@@ -782,19 +1744,68 @@ mod tests {
         assert!(error.contains("Permission denied"), "{error}");
         assert!(error.contains("verify your credentials"), "{error}");
         assert!(!error.contains("truncated"), "{error}");
-        assert!(!error.contains("Install disktree-scan"), "{error}");
+        assert!(!error.contains("install disktree-cli"), "{error}");
     }
 
     #[cfg(unix)]
     #[test]
     fn missing_helper_diagnostics_name_the_server() {
         let error = failing_process(
-            "read -r request; echo 'disktree-scan: command not found' \
-             >&2; exit 127",
+            "read -r request; echo 'disktree-cli is not installed on this \
+             server (Linux x86_64).' >&2; exit 127",
         )
         .to_string();
-        assert!(error.contains("command not found"), "{error}");
-        assert!(error.contains("ON dev, not on this computer"), "{error}");
+        assert!(error.contains("not installed"), "{error}");
+        assert!(error.contains("Install disktree-cli on dev"), "{error}");
+        assert!(
+            error
+                .contains("releases/latest/download/disktree-cli-linux-x86_64"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn install_cli_command_picks_the_servers_os_and_arch() {
+        for (reason, asset) in [
+            (
+                "disktree-cli is not installed on this server (Linux x86_64).",
+                "disktree-cli-linux-x86_64",
+            ),
+            (
+                "disktree-cli is not installed on this server (Linux aarch64).",
+                "disktree-cli-linux-aarch64",
+            ),
+            (
+                "disktree-cli is not installed on this server (Darwin arm64).",
+                "disktree-cli-macos-aarch64",
+            ),
+            (
+                "disktree-cli is not installed on this server (Darwin x86_64).",
+                "disktree-cli-macos-x86_64",
+            ),
+        ] {
+            let cmd = install_cli_command(reason).expect("install command");
+            assert!(cmd.contains(asset), "{cmd}");
+            assert!(cmd.contains("~/.local/bin/disktree-cli"), "{cmd}");
+        }
+        assert!(install_cli_command("Permission denied").is_none());
+    }
+
+    #[test]
+    fn tailscale_ssh_auth_url_is_extracted_and_restricted_to_tailscale() {
+        let stderr = "# Tailscale SSH requires an additional check.\n\
+                      # To authenticate, visit: https://login.tailscale.com/a/l10f3362d3b2b77\n";
+        assert_eq!(
+            crate::remote_progress::extract_tailscale_auth_url(stderr)
+                .as_deref(),
+            Some("https://login.tailscale.com/a/l10f3362d3b2b77")
+        );
+        assert_eq!(
+            crate::remote_progress::extract_tailscale_auth_url(
+                "visit https://evil.example/a/123"
+            ),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -808,6 +1819,8 @@ mod tests {
         }
     }
 
+    // The helper runs on this machine, which must be a Unix host.
+    #[cfg(unix)]
     #[test]
     fn discovery_is_not_a_legacy_scan_request() {
         let session = SessionRequest {
@@ -818,6 +1831,9 @@ mod tests {
             live_progress: true,
             client_dedup: true,
             live_tree: true,
+            stream_stale: false,
+            force_refresh: false,
+            full_duplex: false,
         };
         let bytes = serde_json::to_vec(&session).unwrap();
         assert!(serde_json::from_slice::<Request>(&bytes).is_err());
@@ -831,6 +1847,8 @@ mod tests {
         assert!(roots.identity.is_some());
     }
 
+    // The helper runs on this machine, which must be a Unix host.
+    #[cfg(unix)]
     #[test]
     fn discovery_never_resolves_a_scan_path_and_rejects_unknown_versions() {
         let mut output = Vec::new();
@@ -882,7 +1900,7 @@ mod tests {
         let bin = home.path().join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let helper = std::env::var("DISKTREE_TEST_HELPER").unwrap();
-        std::os::unix::fs::symlink(helper, bin.join("disktree-scan")).unwrap();
+        std::os::unix::fs::symlink(helper, bin.join("disktree-cli")).unwrap();
         // Force the documented ~/.local/bin fallback, not the ambient PATH.
         let remote = format!(
             "HOME={} PATH=/nonexistent; export HOME PATH;\n{REMOTE_COMMAND}",
@@ -976,7 +1994,7 @@ mod tests {
         let cached = cache
             .join("disktree/ssh")
             .join(&entry.sha256)
-            .join("disktree-scan");
+            .join("disktree-cli");
         let request = Request {
             root: Some(data.path().into()),
             options: ScanOptions {
@@ -993,6 +2011,7 @@ mod tests {
                 "fixture",
                 &request,
                 Some(archive.clone()),
+                false,
             )
             .unwrap();
             let snapshot = wait(&handle).unwrap();
@@ -1008,7 +2027,7 @@ mod tests {
                 std::fs::rename(damaged, &cached).unwrap();
             }
         }
-        assert!(!home.path().join(".local/bin/disktree-scan").exists());
+        assert!(!home.path().join(".local/bin/disktree-cli").exists());
     }
 
     #[cfg(unix)]
@@ -1039,6 +2058,9 @@ mod tests {
                 discover_version: VERSION,
             },
             Some(archive),
+            false,
+            false,
+            None,
             |input, _| read_roots(input),
         )
         .unwrap();
@@ -1084,6 +2106,62 @@ mod tests {
             snapshot.tree.dirs,
             snapshot.header.space,
         );
+    }
+
+    fn unix_stream(platform: &str) -> Vec<u8> {
+        let mut data = Vec::new();
+        let header = Header {
+            version: VERSION,
+            root: PathBuf::from("/srv"),
+            home: Some(PathBuf::from("/home/someone")),
+            disk_root: Some(PathBuf::from("/")),
+            space: None,
+            platform: platform.into(),
+            identity: None,
+            helper_version: None,
+        };
+        send(&mut data, &header).unwrap();
+        for name in [r"a\b", "c:d"] {
+            send(&mut data, &Record(name.into(), 1, 5, 1, 0, false, 0))
+                .unwrap();
+        }
+        send(&mut data, &Record("root".into(), 0, 0, 0, 0, false, 2)).unwrap();
+        send(&mut data, &"done").unwrap();
+        data
+    }
+
+    /// Every client reads a Unix host's names as the host wrote them: `\`
+    /// and `:` are ordinary characters there, and the joined path uses `/`.
+    #[test]
+    fn unix_names_with_backslashes_and_colons_reach_every_client() {
+        let snapshot = read_snapshot(&mut unix_stream("linux").as_slice())
+            .expect("a Unix host's names are accepted");
+        assert_eq!(snapshot.tree.files, 2);
+        let style = PathStyle::Posix;
+        for name in [r"a\b", "c:d"] {
+            assert!(snapshot.tree.child_named(name).is_some());
+            let path = style.join(&snapshot.header.root, name);
+            assert_eq!(path.to_str().unwrap(), format!("/srv/{name}"));
+        }
+    }
+
+    /// Remote paths are joined as POSIX paths, so a Windows host is refused
+    /// by name rather than half-read with the wrong separator.
+    #[test]
+    fn windows_hosts_and_non_posix_roots_are_refused() {
+        let error = read_snapshot(&mut unix_stream("windows").as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Windows hosts"), "{error}");
+        for value in [
+            serde_json::json!({"version":1,"home":null,"platform":"windows","identity":null,"volumes":[]}),
+            serde_json::json!({"version":1,"home":"C:\\Users\\x","platform":"linux","identity":null,"volumes":[]}),
+            serde_json::json!({"version":1,"home":null,"platform":"linux","identity":null,"volumes":[{"point":"C:\\","device":null,"space":null}]}),
+        ] {
+            let mut data = serde_json::to_vec(&value).unwrap();
+            data.push(b'\n');
+            assert!(read_roots(&mut data.as_slice()).is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -1174,6 +2252,9 @@ mod tests {
         assert_eq!(shared.lock().unwrap().stage, Stage::Finalizing);
     }
 
+    // The live preview this checks comes from the Unix helper's streaming
+    // walk; on other systems `serve` sends a finished tree with no preview.
+    #[cfg(unix)]
     #[test]
     fn desktop_dedup_counts_links_once_without_requiring_external_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -1200,6 +2281,9 @@ mod tests {
                 client_dedup: true,
                 live_tree: true,
                 watch_disconnect: false,
+                stream_stale: false,
+                force_refresh: false,
+                full_duplex: false,
             };
             let mut data = Vec::new();
             serve_session(session, &mut data).unwrap();
@@ -1224,6 +2308,8 @@ mod tests {
         }
     }
 
+    // The helper runs on this machine, which must be a Unix host.
+    #[cfg(unix)]
     #[test]
     fn desktop_dedup_accepts_more_than_the_old_pending_link_limit() {
         let mut data = Vec::new();
@@ -1237,6 +2323,7 @@ mod tests {
                 space: None,
                 platform: std::env::consts::OS.into(),
                 identity: None,
+                helper_version: None,
             },
         )
         .unwrap();
@@ -1271,6 +2358,8 @@ mod tests {
         assert_eq!(snapshot.tree.bytes, count);
     }
 
+    // The helper runs on this machine, which must be a Unix host.
+    #[cfg(unix)]
     #[test]
     fn protocol_roundtrip_and_truncation() {
         let dir = tempfile::tempdir().unwrap();

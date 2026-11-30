@@ -13,13 +13,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use disktree_core::access::file_table_readable;
-use disktree_core::filter::{Keep, Matches, filter};
+use disktree_core::filter::{Keep, filter};
 use disktree_core::insights::{Candidate, worth_a_look};
+use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{
     Plan, RemovalEvent, RemovalHandle, RemovalMode, Target, TrashBackend,
     detect_trash_backend, plan,
 };
-use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
+use disktree_core::scan::{
+    Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate, arena_to_node,
+    node_to_arena,
+};
 use disktree_core::space::{
     SpaceInfo, device_for, space_info, volume_root_for,
 };
@@ -27,18 +31,23 @@ use disktree_core::tree::{Metric, Node, path_of};
 use disktree_core::treemap::{
     LayoutOptions, Rect, Tile, TileKind, hit, layout_filtered,
 };
+use disktree_scanner::{
+    CachePolicy, DEFAULT_CACHE_TTL, Freshness, Scanner, StorageMode,
+    SubtreeStatus, TreeArena,
+};
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, NavigationDirection, Pixels, Point, Render,
-    ScrollDelta, ScrollWheelEvent, Size, Window, px, size,
+    AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    NavigationDirection, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
+    Size, Window, px, size,
 };
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::git::GitState;
 
-use crate::marks::{Marks, display_path, is_hidden};
+use crate::marks::{Marks, is_hidden};
 use crate::treemap_view::{Mosaic, TileDeco};
 
 /// What a tile's colour says.
@@ -104,6 +113,191 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
 
 /// How many "worth a look" findings the panel lists.
 const INSIGHT_LIMIT: usize = 6;
+
+/// Duration of the tile freshness colour fade when a square becomes fresh.
+const FRESHNESS_FADE_MS: f32 = 200.0;
+/// Duration of smooth per-tile rectangle gliding when sizes update during a
+/// live scan or background refresh.
+const TILE_RECT_GLIDE_MS: f32 = 200.0;
+/// Minimum interval between incremental subtree re-layouts during a background
+/// scan so the treemap stays calm instead of thrashing on every checkpoint.
+const LIVE_REPROJECT_BUFFER: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, Debug)]
+struct TileRectAnim {
+    from: Rect,
+    target: Rect,
+    started: Instant,
+}
+
+impl TileRectAnim {
+    fn settled(rect: Rect, now: Instant) -> Self {
+        let elapsed = Duration::from_millis(250);
+        Self {
+            from: rect,
+            target: rect,
+            started: now.checked_sub(elapsed).unwrap_or(now),
+        }
+    }
+
+    fn rects_close(a: Rect, b: Rect) -> bool {
+        (a.x - b.x).abs() < 0.5
+            && (a.y - b.y).abs() < 0.5
+            && (a.w - b.w).abs() < 0.5
+            && (a.h - b.h).abs() < 0.5
+    }
+
+    fn value(&self, now: Instant) -> Rect {
+        if Self::rects_close(self.from, self.target) {
+            return self.target;
+        }
+        let elapsed_ms =
+            now.saturating_duration_since(self.started).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / TILE_RECT_GLIDE_MS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        Rect::new(
+            (self.target.x - self.from.x).mul_add(eased, self.from.x),
+            (self.target.y - self.from.y).mul_add(eased, self.from.y),
+            (self.target.w - self.from.w).mul_add(eased, self.from.w),
+            (self.target.h - self.from.h).mul_add(eased, self.from.h),
+        )
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        !Self::rects_close(self.from, self.target)
+            && now.saturating_duration_since(self.started).as_secs_f32()
+                * 1000.0
+                < TILE_RECT_GLIDE_MS
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileFade {
+    from: f32,
+    target: f32,
+    started: Instant,
+}
+
+impl TileFade {
+    fn settled(value: f32, now: Instant) -> Self {
+        let elapsed = Duration::from_millis(250);
+        Self {
+            from: value,
+            target: value,
+            started: now.checked_sub(elapsed).unwrap_or(now),
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        if (self.from - self.target).abs() < f32::EPSILON {
+            return self.target;
+        }
+        let elapsed_ms =
+            now.saturating_duration_since(self.started).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / FRESHNESS_FADE_MS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (self.target - self.from).mul_add(eased, self.from)
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        (self.from - self.target).abs() >= f32::EPSILON
+            && now.saturating_duration_since(self.started).as_secs_f32()
+                * 1000.0
+                < FRESHNESS_FADE_MS
+    }
+}
+
+fn remote_cache_host(host: &str) -> disktree_scanner::HostKey {
+    disktree_scanner::HostKey::Remote(disktree_scanner::HostIdentity {
+        hostname: host.to_owned(),
+        machine_id: None,
+    })
+}
+
+/// Resolve an app preference inside the platform's per-user config folder.
+pub fn config_file(name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir()
+        .map(|home| home.join("Library/Application Support"));
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")));
+    base.map(|dir| dir.join("disktree").join(name))
+}
+
+/// Persistent list of successfully connected SSH hosts (MRU order, one host
+/// per line in `$XDG_CONFIG_HOME/disktree/ssh-hosts`).
+mod ssh_hosts {
+    use std::path::{Path, PathBuf};
+
+    const MAX_HOSTS: usize = 20;
+
+    pub fn default_path() -> Option<PathBuf> {
+        super::config_file("ssh-hosts")
+    }
+
+    pub fn load_from(path: &Path) -> Vec<String> {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut hosts = Vec::new();
+        for line in content.lines() {
+            let host = line.trim();
+            if !host.is_empty()
+                && disktree_core::remote::validate_host(host).is_ok()
+                && !hosts.iter().any(|existing| existing == host)
+            {
+                hosts.push(host.to_owned());
+                if hosts.len() >= MAX_HOSTS {
+                    break;
+                }
+            }
+        }
+        hosts
+    }
+
+    pub fn save_to(path: &Path, hosts: &[String]) {
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let mut body = hosts.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+
+    pub fn record(hosts: &mut Vec<String>, host: &str) -> bool {
+        let host = host.trim();
+        if host.is_empty()
+            || disktree_core::remote::validate_host(host).is_err()
+        {
+            return false;
+        }
+        if hosts.first().map(String::as_str) == Some(host) {
+            return false;
+        }
+        hosts.retain(|existing| existing != host);
+        hosts.insert(0, host.to_owned());
+        hosts.truncate(MAX_HOSTS);
+        true
+    }
+
+    pub fn remove(hosts: &mut Vec<String>, host: &str) -> bool {
+        let before = hosts.len();
+        hosts.retain(|existing| existing != host);
+        hosts.len() != before
+    }
+}
 
 /// Which screen the app is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -285,6 +479,18 @@ impl LayoutTransition {
     }
 }
 
+/// The marks as crumbs, for the tree and the marks they were resolved
+/// against.
+struct MarkedCrumbs {
+    /// [`Marks::generation`] when resolved.
+    generation: u64,
+    /// The tree then, by address and only ever compared. A tree re-ranked
+    /// in place keeps its address, and refreshes the marks, which moves
+    /// on `generation`.
+    tree: Option<*const Node>,
+    crumbs: Rc<FxHashSet<Vec<usize>>>,
+}
+
 /// Layout for one (crumbs, area, options) combination.
 struct LayoutCache {
     key: LayoutKey,
@@ -324,37 +530,642 @@ pub struct RunSummary {
     pub failed: usize,
 }
 
+/// Pure state machine for the Explore screen's find/filter bar.
+///
+/// Atomic transition: `step(state, event) -> (state, Vec<Effect>)`.
+/// Emitted effects execute sequentially in the order returned; stale search
+/// completions whose `epoch` does not match `state.epoch` are ignored.
+pub mod find_machine {
+    use std::sync::Arc;
+
+    use disktree_core::filter::Matches;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct State {
+        pub epoch: u64,
+        pub phase: Phase,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub enum Phase {
+        #[default]
+        Closed,
+        Editing {
+            query: String,
+            matches: Option<Arc<Matches>>,
+            searching: bool,
+        },
+        /// Enter was pressed while a background search was still running.
+        Applying {
+            query: String,
+            matches: Option<Arc<Matches>>,
+        },
+        /// Filter is applied: only matching tiles are laid out.
+        Applied {
+            query: String,
+            matches: Arc<Matches>,
+        },
+    }
+
+    #[derive(Debug)]
+    pub enum Event {
+        Open,
+        PushText(String),
+        Backspace,
+        Submit,
+        SearchFinished {
+            epoch: u64,
+            found: Option<Arc<Matches>>,
+        },
+        Clear,
+    }
+
+    #[derive(Debug)]
+    pub enum Effect {
+        StartSearch { epoch: u64, query: String },
+        SelectBestMatch(Arc<Matches>),
+        WarnNoMatches(String),
+        ClearNotice,
+        InvalidateLayout,
+    }
+
+    impl State {
+        pub fn query(&self) -> &str {
+            match &self.phase {
+                Phase::Closed => "",
+                Phase::Editing { query, .. }
+                | Phase::Applying { query, .. }
+                | Phase::Applied { query, .. } => query,
+            }
+        }
+
+        pub const fn is_visible(&self) -> bool {
+            !matches!(self.phase, Phase::Closed)
+        }
+
+        pub const fn is_editing(&self) -> bool {
+            matches!(self.phase, Phase::Editing { .. })
+        }
+
+        pub const fn is_applied(&self) -> bool {
+            matches!(self.phase, Phase::Applied { .. })
+        }
+
+        pub const fn is_searching(&self) -> bool {
+            matches!(
+                self.phase,
+                Phase::Editing {
+                    searching: true,
+                    ..
+                } | Phase::Applying { .. }
+            )
+        }
+
+        pub fn matches(&self) -> Option<&Matches> {
+            match &self.phase {
+                Phase::Closed => None,
+                Phase::Editing { matches, .. }
+                | Phase::Applying { matches, .. } => matches.as_deref(),
+                Phase::Applied { matches, .. } => Some(matches),
+            }
+        }
+    }
+
+    /// Pure transition: no background tasks, no GPUI context, no clocks.
+    pub fn step(state: State, event: Event) -> (State, Vec<Effect>) {
+        let State { epoch, phase } = state;
+        match (phase, event) {
+            // Clear is valid from every phase and invalidates any in-flight search.
+            (
+                Phase::Closed
+                | Phase::Editing { .. }
+                | Phase::Applying { .. }
+                | Phase::Applied { .. },
+                Event::Clear,
+            ) => (
+                State {
+                    epoch: epoch + 1,
+                    phase: Phase::Closed,
+                },
+                vec![Effect::InvalidateLayout],
+            ),
+
+            // Open enters Editing from Closed or Applied; already-open phases stay put.
+            (Phase::Closed, Event::Open) => (
+                State {
+                    epoch,
+                    phase: Phase::Editing {
+                        query: String::new(),
+                        matches: None,
+                        searching: false,
+                    },
+                },
+                vec![],
+            ),
+            (Phase::Applied { query, matches }, Event::Open) => (
+                State {
+                    epoch,
+                    phase: Phase::Editing {
+                        query,
+                        matches: Some(matches),
+                        searching: false,
+                    },
+                },
+                vec![Effect::InvalidateLayout],
+            ),
+            // Text edits only apply while Editing; ignored in other phases.
+            (
+                Phase::Editing {
+                    mut query, matches, ..
+                },
+                Event::PushText(text),
+            ) => {
+                query.push_str(&text);
+                begin_search(epoch, query, matches)
+            }
+            (
+                Phase::Editing {
+                    mut query, matches, ..
+                },
+                Event::Backspace,
+            ) => {
+                query.pop();
+                begin_search(epoch, query, matches)
+            }
+
+            // Submit commits ready matches, defers while searching, or closes empty.
+            (
+                Phase::Editing {
+                    query,
+                    matches,
+                    searching: true,
+                },
+                Event::Submit,
+            ) => (
+                State {
+                    epoch,
+                    phase: Phase::Applying { query, matches },
+                },
+                vec![],
+            ),
+            (
+                Phase::Editing {
+                    query,
+                    matches: Some(matches),
+                    searching: false,
+                },
+                Event::Submit,
+            ) => finish_apply(epoch, query, matches),
+            (
+                Phase::Editing {
+                    matches: None,
+                    searching: false,
+                    ..
+                },
+                Event::Submit,
+            ) => (
+                State {
+                    epoch,
+                    phase: Phase::Closed,
+                },
+                vec![],
+            ),
+
+            // Async search results are accepted only for the current epoch.
+            (
+                Phase::Editing { query, .. },
+                Event::SearchFinished {
+                    epoch: done_epoch,
+                    found,
+                },
+            ) if done_epoch == epoch => (
+                State {
+                    epoch,
+                    phase: Phase::Editing {
+                        query,
+                        matches: found,
+                        searching: false,
+                    },
+                },
+                vec![Effect::InvalidateLayout],
+            ),
+            (
+                Phase::Applying { query, .. },
+                Event::SearchFinished {
+                    epoch: done_epoch,
+                    found: Some(matches),
+                },
+            ) if done_epoch == epoch => finish_apply(epoch, query, matches),
+            (
+                Phase::Applying { .. },
+                Event::SearchFinished {
+                    epoch: done_epoch,
+                    found: None,
+                },
+            ) if done_epoch == epoch => (
+                State {
+                    epoch,
+                    phase: Phase::Closed,
+                },
+                vec![Effect::InvalidateLayout],
+            ),
+
+            // Explicitly ignored events: non-applicable inputs or stale epochs.
+            (
+                phase @ (Phase::Editing { .. } | Phase::Applying { .. }),
+                Event::Open,
+            )
+            | (
+                phase @ (Phase::Closed
+                | Phase::Applying { .. }
+                | Phase::Applied { .. }),
+                Event::PushText(_) | Event::Backspace | Event::Submit,
+            )
+            | (
+                phase @ (Phase::Closed
+                | Phase::Editing { .. }
+                | Phase::Applying { .. }
+                | Phase::Applied { .. }),
+                Event::SearchFinished { .. },
+            ) => (State { epoch, phase }, vec![]),
+        }
+    }
+
+    fn begin_search(
+        epoch: u64,
+        query: String,
+        matches: Option<Arc<Matches>>,
+    ) -> (State, Vec<Effect>) {
+        let next_epoch = epoch + 1;
+        if query.trim().is_empty() {
+            return (
+                State {
+                    epoch: next_epoch,
+                    phase: Phase::Editing {
+                        query,
+                        matches: None,
+                        searching: false,
+                    },
+                },
+                vec![Effect::InvalidateLayout],
+            );
+        }
+        let needle = query.clone();
+        (
+            State {
+                epoch: next_epoch,
+                phase: Phase::Editing {
+                    query,
+                    matches,
+                    searching: true,
+                },
+            },
+            vec![Effect::StartSearch {
+                epoch: next_epoch,
+                query: needle,
+            }],
+        )
+    }
+
+    fn finish_apply(
+        epoch: u64,
+        query: String,
+        matches: Arc<Matches>,
+    ) -> (State, Vec<Effect>) {
+        if matches.count == 0 {
+            let needle = matches.needle.clone();
+            return (
+                State {
+                    epoch,
+                    phase: Phase::Editing {
+                        query,
+                        matches: Some(matches),
+                        searching: false,
+                    },
+                },
+                vec![Effect::WarnNoMatches(needle), Effect::InvalidateLayout],
+            );
+        }
+        let selected_matches = Arc::clone(&matches);
+        (
+            State {
+                epoch,
+                phase: Phase::Applied { query, matches },
+            },
+            vec![
+                Effect::SelectBestMatch(selected_matches),
+                Effect::ClearNotice,
+                Effect::InvalidateLayout,
+            ],
+        )
+    }
+}
+
+/// What an in-flight scan is doing to the current tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanIntent {
+    /// First scan or new root: replaces the tree on completion.
+    Initial,
+    /// Widening to an ancestor while keeping the narrower tree on screen.
+    Widening { target: PathBuf },
+    /// Background refresh (`r`, Refresh button, or SWR revalidation): keeps
+    /// the current directory and selection by path when the new tree lands.
+    Refresh { metric: Metric, forced: bool },
+}
+
+/// Exclusive handle to at most one in-flight scan: local OR remote, never both.
+#[derive(Debug)]
+pub enum ActiveScan {
+    Local {
+        handle: ScanHandle,
+        intent: ScanIntent,
+    },
+    Remote {
+        handle: disktree_core::remote::RemoteScan,
+        intent: ScanIntent,
+    },
+}
+
+impl ActiveScan {
+    pub const fn intent(&self) -> &ScanIntent {
+        match self {
+            Self::Local { intent, .. } | Self::Remote { intent, .. } => intent,
+        }
+    }
+
+    pub fn widening_target(&self) -> Option<&Path> {
+        match self.intent() {
+            ScanIntent::Widening { target } => Some(target),
+            ScanIntent::Initial | ScanIntent::Refresh { .. } => None,
+        }
+    }
+
+    pub fn set_intent(&mut self, next: ScanIntent) {
+        match self {
+            Self::Local { intent, .. } | Self::Remote { intent, .. } => {
+                *intent = next;
+            }
+        }
+    }
+}
+
+/// Pure state machine for mount/volume discovery in the location picker.
+///
+/// Atomic transition: `step(state, event) -> (state, Vec<Effect>)`.
+/// Each start or reset increments `epoch`; completions carrying an older epoch
+/// are ignored so a slow local listing can never overwrite a newer remote error.
+pub mod discovery_machine {
+    #[derive(Debug, Default)]
+    pub struct State {
+        pub epoch: u64,
+        pub phase: Phase,
+    }
+
+    #[derive(Debug, Default)]
+    pub enum Phase {
+        #[default]
+        Idle,
+        Loading {
+            job: Option<disktree_core::remote::RemoteRoots>,
+        },
+        Installing {
+            host: String,
+        },
+        Ready,
+        Failed(String),
+    }
+
+    #[derive(Debug)]
+    pub enum Event {
+        StartLocal,
+        StartRemote {
+            host: String,
+        },
+        StartInstall {
+            host: String,
+            command: String,
+        },
+        RemoteSpawned {
+            epoch: u64,
+            job: disktree_core::remote::RemoteRoots,
+        },
+        Completed {
+            epoch: u64,
+            outcome: Result<(), String>,
+        },
+        Reset,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Effect {
+        SpawnLocalListing {
+            epoch: u64,
+        },
+        DiscoverRemote {
+            epoch: u64,
+            host: String,
+        },
+        InstallRemote {
+            epoch: u64,
+            host: String,
+            command: String,
+        },
+        PollRemote {
+            epoch: u64,
+        },
+    }
+
+    impl State {
+        pub const fn is_idle(&self) -> bool {
+            matches!(self.phase, Phase::Idle)
+        }
+
+        pub const fn is_loading(&self) -> bool {
+            matches!(
+                self.phase,
+                Phase::Loading { .. } | Phase::Installing { .. }
+            )
+        }
+
+        pub const fn is_ready(&self) -> bool {
+            matches!(self.phase, Phase::Ready)
+        }
+
+        pub fn error(&self) -> Option<&str> {
+            match &self.phase {
+                Phase::Failed(error) => Some(error),
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready => None,
+            }
+        }
+    }
+
+    /// Pure transition for mount discovery; every `(phase, event)` is handled
+    /// explicitly so no missing transition can hide behind a catch-all.
+    pub fn step(state: State, event: Event) -> (State, Vec<Effect>) {
+        let State { epoch, phase } = state;
+        match (phase, event) {
+            (
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_),
+                Event::Reset,
+            ) => (
+                State {
+                    epoch: epoch + 1,
+                    phase: Phase::Idle,
+                },
+                vec![],
+            ),
+            (
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_),
+                Event::StartLocal,
+            ) => {
+                let next_epoch = epoch + 1;
+                (
+                    State {
+                        epoch: next_epoch,
+                        phase: Phase::Loading { job: None },
+                    },
+                    vec![Effect::SpawnLocalListing { epoch: next_epoch }],
+                )
+            }
+            (
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_),
+                Event::StartRemote { host },
+            ) => {
+                let next_epoch = epoch + 1;
+                (
+                    State {
+                        epoch: next_epoch,
+                        phase: Phase::Loading { job: None },
+                    },
+                    vec![Effect::DiscoverRemote {
+                        epoch: next_epoch,
+                        host,
+                    }],
+                )
+            }
+            (
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_),
+                Event::StartInstall { host, command },
+            ) => {
+                let next_epoch = epoch + 1;
+                (
+                    State {
+                        epoch: next_epoch,
+                        phase: Phase::Installing { host: host.clone() },
+                    },
+                    vec![Effect::InstallRemote {
+                        epoch: next_epoch,
+                        host,
+                        command,
+                    }],
+                )
+            }
+            (
+                Phase::Loading { .. },
+                Event::RemoteSpawned {
+                    epoch: job_epoch,
+                    job,
+                },
+            ) if job_epoch == epoch => (
+                State {
+                    epoch,
+                    phase: Phase::Loading { job: Some(job) },
+                },
+                vec![Effect::PollRemote { epoch }],
+            ),
+            (
+                Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_),
+                Event::Completed {
+                    epoch: done_epoch,
+                    outcome,
+                },
+            ) if done_epoch == epoch => {
+                let next_phase = match outcome {
+                    Ok(()) => Phase::Ready,
+                    Err(message) => Phase::Failed(message),
+                };
+                (
+                    State {
+                        epoch,
+                        phase: next_phase,
+                    },
+                    vec![],
+                )
+            }
+            // Stale spawns/completions from superseded epochs or non-loading
+            // phases are ignored explicitly.
+            (
+                phase @ (Phase::Idle
+                | Phase::Loading { .. }
+                | Phase::Installing { .. }
+                | Phase::Ready
+                | Phase::Failed(_)),
+                Event::RemoteSpawned { .. } | Event::Completed { .. },
+            ) => (State { epoch, phase }, vec![]),
+        }
+    }
+}
+
 /// Everything the app knows and everything it can do.
 pub struct Disktree {
     /// The directory the tree was scanned from.
     pub root_path: PathBuf,
     pub remote: Option<String>,
     remote_disk: bool,
-    pub remote_scan: Option<disktree_core::remote::RemoteScan>,
     pub remote_progress: disktree_core::remote_progress::Progress,
+    remote_stale_seq: u64,
+    /// Persistent full-duplex SSH handle retained after an initial remote scan
+    /// completes so depth-5 prefetches and on-demand `Focus` expansions stream
+    /// over the same SSH pipe in milliseconds.
+    remote_session: Option<disktree_core::remote::RemoteSession>,
+    remote_session_epoch: u64,
+    /// Tailscale SSH check URL opened in the browser while waiting for approval.
+    pub auth_url: Option<String>,
     pub scan_preview: Option<Arc<disktree_core::scan_preview::Preview>>,
     preview_updated: Option<Instant>,
     remote_platform: String,
     pub remote_identity: Option<disktree_core::identity::HostIdentity>,
     pub home: Option<PathBuf>,
     pub options: ScanOptions,
-    pub power_choice: Option<crate::power::PowerEfficiency>,
-    pub power_settings_path: Option<PathBuf>,
-    /// The Power Efficiency menu, when open: the row the arrow keys are on,
-    /// as an index into [`crate::power::PowerEfficiency::ALL`].
-    pub power_menu: Option<usize>,
-    /// The pointer is on the menu's button. A press there is the button's
-    /// to toggle, not a press outside the menu that closes it first.
-    pub power_hover: bool,
+    scanner: Scanner,
+    pub arena: Option<Arc<TreeArena>>,
+    pub freshness: Option<Freshness>,
     /// The language chooser overlays any screen without changing scan state.
     pub language_open: bool,
     /// Stable tab stops for both language choices and Cancel.
     pub language_focus: [FocusHandle; crate::i18n::Language::ALL.len() + 1],
-    /// Separate from scan roots and the power setting.
+    /// Separate from scan roots and SSH host history.
     pub language_settings_path: Option<PathBuf>,
-    pub cpu_threads: usize,
     pub tree: Option<Arc<Node>>,
-    pub scan: Option<ScanHandle>,
+    pub active_scan: Option<ActiveScan>,
+    pub updating_paths: FxHashSet<PathBuf>,
+    pub refreshed_paths: FxHashSet<PathBuf>,
+    pub active_scan_path: Option<PathBuf>,
+    pending_arena_flush: bool,
+    last_arena_flush: Option<Instant>,
     pub scan_epoch: u64,
     pub progress: ScanSnapshot,
     pub scan_error: Option<String>,
@@ -375,8 +1186,14 @@ pub struct Disktree {
     pub view: View,
     /// The in-flight layout transition, if a level was just entered or left.
     pub transition: Option<LayoutTransition>,
+    /// Per-tile smooth colour fade when freshness changes (200 ms ease-out).
+    tile_fades: FxHashMap<PathBuf, TileFade>,
+    /// Per-tile smooth rectangle glide when live updates shift sizes (200 ms).
+    tile_rects: FxHashMap<PathBuf, TileRectAnim>,
+    last_treemap_size: Size<Pixels>,
     pub layout_options: LayoutOptions,
     cache: Option<LayoutCache>,
+    marked: Option<MarkedCrumbs>,
 
     /// Mouse position in treemap-local pixels, for hit-testing and the tooltip.
     pub pointer: Option<Point<Pixels>>,
@@ -411,20 +1228,8 @@ pub struct Disktree {
     pub space_baseline: Option<SpaceInfo>,
     pub notice: Option<(String, Status)>,
 
-    pub find: String,
-    pub find_open: bool,
-    /// What the find text matches in the directory on screen, recomputed
-    /// on every keystroke. While typing it only dims what does not match.
-    pub matches: Option<Arc<Matches>>,
-    /// Enter was pressed: the mosaic lays out only the matches.
-    pub filter_applied: bool,
+    pub find: find_machine::State,
     filter_epoch: u64,
-    /// Bumped per keystroke; only the newest search's result is kept.
-    find_epoch: u64,
-    /// A search is running off the UI thread.
-    pub finding: bool,
-    /// Enter was pressed before the search finished: apply on arrival.
-    apply_pending: bool,
     pub show_help: bool,
     pub show_selection: bool,
     pub focus: FocusHandle,
@@ -459,23 +1264,21 @@ pub struct Disktree {
     /// on. `None` when closed; empty when no volume besides the current one
     /// could be read.
     pub volumes_open: bool,
-    pub volumes_loading: bool,
+    pub discovery: discovery_machine::State,
     pub awaiting_root: bool,
+    pub picker_remote_tab: bool,
     pub volumes_source: Option<String>,
-    pub volumes_error: Option<String>,
+    /// Successfully connected SSH hosts (most recently used first).
+    pub saved_ssh_hosts: Vec<String>,
+    ssh_hosts_path: Option<PathBuf>,
     pub picker_error: Option<String>,
     pub picker_host: Option<Entity<InputState>>,
     pub picker_path: Option<Entity<InputState>>,
-    roots_job: Option<disktree_core::remote::RemoteRoots>,
-    volume_epoch: u64,
     pub volumes: Vec<disktree_core::space::Volume>,
     pub volume_highlight: usize,
     /// The side panel's width, in rem; dragged from its left edge.
     pub panel_rems: f32,
     pub scan_started: Option<Instant>,
-    /// Where the scan in flight is rooted. Differs from `root_path` while
-    /// widening, when the old tree stays on screen until the wider one lands.
-    pub scan_root: PathBuf,
     pub scan_elapsed: Option<Duration>,
     /// Unix seconds when the tree landed: the "now" ages are measured from.
     pub scanned_at: i64,
@@ -530,29 +1333,54 @@ impl Disktree {
             None
         };
         let trash_backend = detect_trash_backend();
+        let scanner = if cfg!(test) {
+            Scanner::new(StorageMode::InMemory, CachePolicy::default())
+                .expect("in-memory scanner")
+        } else {
+            Scanner::open_default().unwrap_or_else(|_| {
+                Scanner::new(StorageMode::InMemory, CachePolicy::default())
+                    .expect("in-memory fallback scanner")
+            })
+        };
+        let (ssh_hosts_path, saved_ssh_hosts) = if cfg!(test) {
+            (None, Vec::new())
+        } else {
+            let path = ssh_hosts::default_path();
+            let hosts = path
+                .as_deref()
+                .map(ssh_hosts::load_from)
+                .unwrap_or_default();
+            (path, hosts)
+        };
         let mut tree = Self {
             root_path,
             remote,
             remote_disk,
-            remote_scan: None,
             scan_preview: None,
             preview_updated: None,
             remote_progress: disktree_core::remote_progress::Progress::default(
             ),
+            remote_stale_seq: 0,
+            remote_session: None,
+            remote_session_epoch: 0,
+            auth_url: None,
             remote_platform: String::new(),
             remote_identity: None,
             home,
             options,
-            power_choice: None,
-            power_settings_path: crate::power::settings_path(),
-            power_menu: None,
-            power_hover: false,
+            scanner,
+            arena: None,
+            freshness: None,
             language_open: false,
             language_focus: std::array::from_fn(|_| cx.focus_handle()),
             language_settings_path: crate::i18n::settings_path(),
-            cpu_threads: crate::power::cpu_threads(),
             tree: None,
-            scan: None,
+            active_scan: None,
+            updating_paths: FxHashSet::default(),
+            refreshed_paths: FxHashSet::default(),
+            active_scan_path: None,
+            pending_arena_flush: false,
+            last_arena_flush: None,
             scan_epoch: 0,
             progress: ScanSnapshot::default(),
             scan_error: None,
@@ -565,11 +1393,15 @@ impl Disktree {
             pointer_active: false,
             view: View::default(),
             transition: None,
+            tile_fades: FxHashMap::default(),
+            tile_rects: FxHashMap::default(),
+            last_treemap_size: Size::default(),
             layout_options: LayoutOptions {
                 max_depth: depth.clamp(1, 6),
                 ..LayoutOptions::default()
             },
             cache: None,
+            marked: None,
             pointer: None,
             treemap_origin: Rc::new(Cell::new(Point::new(px(0.), px(0.)))),
             treemap_size: Rc::new(Cell::new(size(px(0.), px(0.)))),
@@ -594,14 +1426,8 @@ impl Disktree {
             space,
             space_baseline: None,
             notice: None,
-            find: String::new(),
-            find_open: false,
-            matches: None,
-            filter_applied: false,
+            find: find_machine::State::default(),
             filter_epoch: 0,
-            find_epoch: 0,
-            finding: false,
-            apply_pending: false,
             show_help: false,
             show_selection: true,
             focus: cx.focus_handle(),
@@ -617,20 +1443,19 @@ impl Disktree {
             restarting: false,
             disk_root: None,
             volumes_open: false,
-            volumes_loading: false,
+            discovery: discovery_machine::State::default(),
             awaiting_root: !start,
+            picker_remote_tab: false,
             volumes_source: None,
-            volumes_error: None,
+            saved_ssh_hosts,
+            ssh_hosts_path,
             picker_error: None,
             picker_host: None,
             picker_path: None,
-            roots_job: None,
-            volume_epoch: 0,
             volumes: Vec::new(),
             volume_highlight: 0,
             panel_rems: PANEL_REMS,
             scan_started: None,
-            scan_root: PathBuf::new(),
             scan_elapsed: None,
             scanned_at: now_seconds(),
         };
@@ -670,11 +1495,17 @@ impl Disktree {
     ) -> Self {
         let mut app = Self::new(root_path, options, depth, cx);
         // `new` started a walk; this tree stands in for its result.
-        if let Some(scan) = app.scan.take() {
-            scan.cancel();
+        if let Some(ActiveScan::Local { handle, .. }) = app.active_scan.take() {
+            handle.cancel();
         }
         app.scan_epoch += 1;
-        app.marks.refresh(&app.root_path, &tree, app.options.metric);
+        app.marks.refresh(
+            &app.root_path,
+            &tree,
+            app.options.metric,
+            app.path_style(),
+        );
+        app.arena = Some(Arc::new(node_to_arena(app.root_path.clone(), &tree)));
         app.tree = Some(Arc::new(tree));
         app.cache = None;
         app.refresh_insights();
@@ -720,8 +1551,9 @@ impl Disktree {
         if !self.root_path.starts_with(&above) || self.root_path == above {
             return;
         }
-        if let Some(scan) = &self.scan {
-            scan.cancel();
+        if let Some(ActiveScan::Local { handle, .. }) = self.active_scan.take()
+        {
+            handle.cancel();
         }
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
@@ -729,17 +1561,24 @@ impl Disktree {
         self.scan_error = None;
         self.scan_started = Some(Instant::now());
         self.scan_elapsed = None;
-        self.scan_root.clone_from(&above);
         self.remember();
+        let known_path = self
+            .root_path
+            .canonicalize()
+            .unwrap_or_else(|_| self.root_path.clone());
+        let arena = self.arena.clone().unwrap_or_else(|| {
+            Arc::new(node_to_arena(known_path.clone(), &tree))
+        });
         let known = Known {
-            path: self.root_path.clone(),
-            tree,
+            path: known_path,
+            arena,
         };
-        self.scan = Some(ScanHandle::spawn_with(
-            above,
-            self.options.clone(),
-            Some(known),
-        ));
+        let handle =
+            ScanHandle::spawn_with(above.clone(), self.options, Some(known));
+        self.active_scan = Some(ActiveScan::Local {
+            handle,
+            intent: ScanIntent::Widening { target: above },
+        });
         Self::poll_scan(epoch, cx);
         cx.notify();
     }
@@ -752,6 +1591,7 @@ impl Disktree {
             return;
         }
         self.volumes_open = true;
+        self.picker_remote_tab = self.remote.is_some();
         self.picker_host = None;
         self.picker_path = None;
         self.focus_request = Some(FocusTarget::Dialog);
@@ -766,54 +1606,137 @@ impl Disktree {
         if !self.volumes_open {
             return;
         }
-        self.volume_epoch += 1;
-        let epoch = self.volume_epoch;
-        self.roots_job = None;
+        self.picker_remote_tab = host.is_some();
         self.volumes_source.clone_from(&host);
         self.volumes.clear();
         self.volume_highlight = 0;
-        self.volumes_error = None;
         self.picker_error = None;
-        self.volumes_loading = true;
-        if let Some(host) = host {
-            match disktree_core::remote::RemoteRoots::discover(&host) {
-                Ok(job) => {
-                    self.roots_job = Some(job);
-                    cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(110))
-                                .await;
-                            let keep = this
-                                .update(cx, |this, cx| {
-                                    this.poll_roots_once(epoch, cx)
-                                })
-                                .unwrap_or(false);
-                            if !keep {
-                                break;
+        self.auth_url = None;
+        let event = match host {
+            Some(host) => discovery_machine::Event::StartRemote { host },
+            None => discovery_machine::Event::StartLocal,
+        };
+        self.step_discovery(event, cx);
+        cx.notify();
+    }
+
+    fn step_discovery(
+        &mut self,
+        event: discovery_machine::Event,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let state = std::mem::take(&mut self.discovery);
+        let (next, effects) = discovery_machine::step(state, event);
+        self.discovery = next;
+        for effect in effects {
+            self.perform_discovery(effect, cx);
+        }
+    }
+
+    /// Install `disktree-cli` into `~/.local/bin/disktree-cli` on `host` over
+    /// SSH and automatically reconnect once installed.
+    pub fn install_remote_cli(
+        &mut self,
+        host: String,
+        command: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.volumes_open {
+            return;
+        }
+        self.picker_error = None;
+        self.step_discovery(
+            discovery_machine::Event::StartInstall { host, command },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn perform_discovery(
+        &mut self,
+        effect: discovery_machine::Effect,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match effect {
+            discovery_machine::Effect::DiscoverRemote { epoch, host } => {
+                match disktree_core::remote::RemoteRoots::discover(&host) {
+                    Ok(job) => self.step_discovery(
+                        discovery_machine::Event::RemoteSpawned { epoch, job },
+                        cx,
+                    ),
+                    Err(error) => {
+                        self.finish_volume_listing_for(epoch, Err(error), cx);
+                    }
+                }
+            }
+            discovery_machine::Effect::InstallRemote {
+                epoch,
+                host,
+                command,
+            } => {
+                let target = host.clone();
+                let task = cx.background_executor().spawn(async move {
+                    disktree_core::remote::install_remote_cli(&target, &command)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.volumes_open || this.discovery.epoch != epoch {
+                            return;
+                        }
+                        match result {
+                            Ok(()) => {
+                                this.load_volume_source(Some(host), cx);
+                            }
+                            Err(error) => {
+                                this.step_discovery(
+                                    discovery_machine::Event::Completed {
+                                        epoch,
+                                        outcome: Err(error.to_string()),
+                                    },
+                                    cx,
+                                );
+                                cx.notify();
                             }
                         }
-                    })
-                    .detach();
-                }
-                Err(error) => self.finish_volume_listing(Err(error), cx),
+                    });
+                })
+                .detach();
             }
-        } else {
-            let task = cx.background_executor().spawn(async {
-                disktree_core::space::volume_roots()
-                    .map(|volumes| (volumes, std::env::home_dir()))
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.volumes_open && this.volume_epoch == epoch {
-                        this.finish_volume_listing(result, cx);
+            discovery_machine::Effect::PollRemote { epoch } => {
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(110))
+                            .await;
+                        let keep = this
+                            .update(cx, |this, cx| {
+                                this.poll_roots_once(epoch, cx)
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
                     }
+                })
+                .detach();
+            }
+            discovery_machine::Effect::SpawnLocalListing { epoch } => {
+                let task = cx.background_executor().spawn(async {
+                    disktree_core::space::volume_roots()
+                        .map(|volumes| (volumes, std::env::home_dir()))
                 });
-            })
-            .detach();
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.volumes_open {
+                            this.finish_volume_listing_for(epoch, result, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
         }
-        cx.notify();
     }
 
     pub(crate) fn poll_roots_once(
@@ -821,24 +1744,46 @@ impl Disktree {
         epoch: u64,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if !self.volumes_open || self.volume_epoch != epoch {
+        if !self.volumes_open || self.discovery.epoch != epoch {
             return false;
         }
-        let Some(result) = self
-            .roots_job
-            .as_ref()
-            .and_then(disktree_core::remote::RemoteJob::poll)
+        let discovery_machine::Phase::Loading { job: Some(job) } =
+            &self.discovery.phase
         else {
-            return self.roots_job.is_some();
+            return false;
         };
-        self.roots_job = None;
-        self.finish_volume_listing(
+        let auth_url = job.progress().auth_url;
+        let polled = job.poll();
+        self.handle_auth_url(auth_url, cx);
+        let Some(result) = polled else {
+            return true;
+        };
+        self.auth_url = None;
+        self.finish_volume_listing_for(
+            epoch,
             result.map(|roots| (roots.volumes, roots.home)),
             cx,
         );
         false
     }
 
+    fn handle_auth_url(
+        &mut self,
+        url: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(url) = url {
+            if self.auth_url.as_deref() != Some(url.as_str()) {
+                self.auth_url = Some(url.clone());
+                cx.open_url(&url);
+                cx.notify();
+            }
+        } else if self.auth_url.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish_volume_listing(
         &mut self,
         result: std::io::Result<(
@@ -847,8 +1792,23 @@ impl Disktree {
         )>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.volumes_loading = false;
-        match result {
+        let epoch = self.discovery.epoch;
+        self.finish_volume_listing_for(epoch, result, cx);
+    }
+
+    fn finish_volume_listing_for(
+        &mut self,
+        epoch: u64,
+        result: std::io::Result<(
+            Vec<disktree_core::space::Volume>,
+            Option<PathBuf>,
+        )>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if epoch != self.discovery.epoch {
+            return;
+        }
+        let outcome = match result {
             Ok((mut volumes, home)) => {
                 if let Some(home) = home
                     && !volumes.iter().any(|volume| volume.point == home)
@@ -863,9 +1823,24 @@ impl Disktree {
                     );
                 }
                 self.volumes = volumes;
+                if let Some(host) = self.volumes_source.clone() {
+                    self.record_saved_ssh_host(&host);
+                }
+                Ok(())
             }
-            Err(error) => self.volumes_error = Some(error.to_string()),
-        }
+            Err(error) => {
+                let target = self.volumes_source.as_deref().unwrap_or("local");
+                disktree_core::error_log::record(
+                    &format!("discover:{target}"),
+                    &error.to_string(),
+                );
+                Err(error.to_string())
+            }
+        };
+        self.step_discovery(
+            discovery_machine::Event::Completed { epoch, outcome },
+            cx,
+        );
         cx.notify();
     }
 
@@ -892,12 +1867,13 @@ impl Disktree {
         }
         if self.picker_path.is_none() {
             let path = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("/absolute/path")
+                InputState::new(window, cx).placeholder("/path/to/folder")
             });
             cx.subscribe(&path, |this, _, event, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.choose_picker_path(cx);
                 }
+                cx.notify();
             })
             .detach();
             self.picker_path = Some(path);
@@ -914,10 +1890,59 @@ impl Disktree {
     }
 
     pub fn picker_source_matches(&self, cx: &Context<'_, Self>) -> bool {
+        if self.picker_remote_tab && self.volumes_source.is_none() {
+            return false;
+        }
         self.picker_host.as_ref().is_none_or(|input| {
             input.read(cx).value().trim()
                 == self.volumes_source.as_deref().unwrap_or_default()
         })
+    }
+
+    pub fn picker_path_value(&self, cx: &Context<'_, Self>) -> String {
+        self.picker_path
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn picker_has_path(&self, cx: &Context<'_, Self>) -> bool {
+        !self.picker_path_value(cx).is_empty()
+    }
+
+    pub fn set_picker_tab(
+        &mut self,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.picker_remote_tab == remote {
+            return;
+        }
+        if !remote {
+            self.choose_local_source(window, cx);
+            return;
+        }
+        self.picker_remote_tab = true;
+        self.picker_error = None;
+        if let Some(current_remote) = self.remote.clone() {
+            if let Some(host) = self.picker_host.clone() {
+                host.update(cx, |host, cx| {
+                    host.set_value(current_remote.clone(), window, cx);
+                });
+            }
+            self.load_volume_source(Some(current_remote), cx);
+        } else {
+            self.step_discovery(discovery_machine::Event::Reset, cx);
+            self.volumes_source = None;
+            self.volumes.clear();
+            self.volume_highlight = 0;
+            if let Some(host) = self.picker_host.as_ref() {
+                let focus = host.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
     }
 
     pub fn choose_local_source(
@@ -932,6 +1957,7 @@ impl Disktree {
     }
 
     pub fn connect_picker(&mut self, cx: &mut Context<'_, Self>) {
+        self.picker_remote_tab = true;
         let host = self
             .picker_host
             .as_ref()
@@ -940,14 +1966,84 @@ impl Disktree {
         self.load_volume_source(Some(host), cx);
     }
 
-    pub fn choose_picker_path(&mut self, cx: &mut Context<'_, Self>) {
-        let path = self
-            .picker_path
-            .as_ref()
-            .map(|input| PathBuf::from(input.read(cx).value().as_str()));
-        if let Some(path) = path {
-            self.choose_source_root(path, cx);
+    pub fn connect_saved_ssh_host(
+        &mut self,
+        host: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.picker_remote_tab = true;
+        if let Some(input) = self.picker_host.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(host.to_owned(), window, cx);
+            });
         }
+        self.load_volume_source(Some(host.to_owned()), cx);
+    }
+
+    pub fn remove_saved_ssh_host(
+        &mut self,
+        host: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if ssh_hosts::remove(&mut self.saved_ssh_hosts, host) {
+            if let Some(path) = self.ssh_hosts_path.as_deref() {
+                ssh_hosts::save_to(path, &self.saved_ssh_hosts);
+            }
+            cx.notify();
+        }
+    }
+
+    fn record_saved_ssh_host(&mut self, host: &str) {
+        if ssh_hosts::record(&mut self.saved_ssh_hosts, host)
+            && let Some(path) = self.ssh_hosts_path.as_deref()
+        {
+            ssh_hosts::save_to(path, &self.saved_ssh_hosts);
+        }
+    }
+
+    pub fn accept_picker(&mut self, cx: &mut Context<'_, Self>) {
+        if self.picker_has_path(cx) {
+            self.choose_picker_path(cx);
+        } else {
+            self.choose_volume(cx);
+        }
+    }
+
+    pub fn browse_local_folder(&mut self, cx: &mut Context<'_, Self>) {
+        self.close_volumes(cx);
+        self.open_folder(cx);
+    }
+
+    pub fn choose_picker_path(&mut self, cx: &mut Context<'_, Self>) {
+        let raw = self.picker_path_value(cx);
+        if raw.is_empty() {
+            self.choose_source_root(PathBuf::new(), cx);
+            return;
+        }
+        let path = if self.volumes_source.is_none() {
+            expand_tilde(&raw)
+        } else {
+            PathBuf::from(raw)
+        };
+        self.choose_source_root(path, cx);
+    }
+
+    fn clear_machine_state(&mut self, local: bool) {
+        // Absolute paths only identify marks within one machine.
+        self.marks.clear();
+        self.history = History::default();
+        self.remote_identity = None;
+        self.remote_platform.clear();
+        self.git.clear();
+        self.git_pending.clear();
+        self.space = None;
+        self.space_baseline = None;
+        self.disk_root = None;
+        self.device = None;
+        self.full_disk_access = None;
+        self.file_table = false;
+        self.home = if local { std::env::home_dir() } else { None };
     }
 
     pub fn choose_source_root(
@@ -956,19 +2052,23 @@ impl Disktree {
         cx: &mut Context<'_, Self>,
     ) {
         if !self.volumes_open
-            || self.volumes_loading
-            || self.volumes_error.is_some()
+            || self.discovery.is_loading()
+            || self.discovery.error().is_some()
         {
             return;
         }
         if !self.picker_source_matches(cx) {
-            self.picker_error = Some(
-                "Connect SSH or choose This computer before scanning.".into(),
-            );
+            self.picker_error =
+                Some("Connect to the SSH host before scanning.".into());
             cx.notify();
             return;
         }
-        if !path.is_absolute() {
+        let absolute = if self.volumes_source.is_some() {
+            disktree_core::remote::is_remote_absolute(&path)
+        } else {
+            path.is_absolute()
+        };
+        if !absolute {
             self.picker_error =
                 Some("Enter an absolute directory path.".into());
             cx.notify();
@@ -987,24 +2087,7 @@ impl Disktree {
         }
         self.picker_error = None;
         if self.remote != self.volumes_source {
-            // Absolute paths only identify marks within one machine.
-            self.marks.clear();
-            self.history = History::default();
-            self.remote_identity = None;
-            self.remote_platform.clear();
-            self.git.clear();
-            self.git_pending.clear();
-            self.space = None;
-            self.space_baseline = None;
-            self.disk_root = None;
-            self.device = None;
-            self.full_disk_access = None;
-            self.file_table = false;
-            self.home = if self.volumes_source.is_none() {
-                std::env::home_dir()
-            } else {
-                None
-            };
+            self.clear_machine_state(self.volumes_source.is_none());
         }
         self.remote.clone_from(&self.volumes_source);
         if self.remote.is_some() {
@@ -1018,9 +2101,8 @@ impl Disktree {
 
     /// Closing cancels discovery, not the scan already on screen.
     pub fn close_volumes(&mut self, cx: &mut Context<'_, Self>) {
-        self.volume_epoch += 1;
-        self.roots_job = None;
-        self.volumes_loading = false;
+        self.step_discovery(discovery_machine::Event::Reset, cx);
+        self.auth_url = None;
         self.volumes_open = false;
         self.focus_request = Some(FocusTarget::Root);
         cx.notify();
@@ -1129,23 +2211,25 @@ impl Disktree {
     /// and a widening scan leaves the tree it started from on screen.
     pub fn cancel_scan(&mut self, cx: &mut Context<'_, Self>) {
         self.scan_preview = None;
-        if self.remote_scan.take().is_some() {
-            self.scan_epoch += 1;
-            self.progress.cancelled = true;
-            self.progress.finished = true;
-            self.scan_elapsed = self.scan_started.map(|t| t.elapsed());
-            cx.notify();
-            return;
-        }
-        let Some(scan) = self.scan.take() else {
+        self.auth_url = None;
+        self.updating_paths.clear();
+        self.refreshed_paths.clear();
+        self.active_scan_path = None;
+        let Some(active) = self.active_scan.take() else {
             return;
         };
-        scan.cancel();
-        // The poller stops at its next tick instead of taking the result.
         self.scan_epoch += 1;
-        self.progress = scan.progress.snapshot();
+        match active {
+            ActiveScan::Remote { .. } => {
+                self.progress.cancelled = true;
+                self.progress.finished = true;
+            }
+            ActiveScan::Local { handle, .. } => {
+                handle.cancel();
+                self.progress = handle.progress.snapshot();
+            }
+        }
         self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
-        self.scan_root.clone_from(&self.root_path);
         cx.notify();
     }
 
@@ -1155,7 +2239,6 @@ impl Disktree {
             return;
         }
         self.language_open = true;
-        self.power_menu = None;
         self.crumb_menu = None;
         self.focus_request = Some(FocusTarget::Dialog);
         cx.notify();
@@ -1192,7 +2275,7 @@ impl Disktree {
         cx.notify();
     }
 
-    /// Apply immediately and save independently of the scan and power policy.
+    /// Apply immediately and save independently of the current scan.
     pub fn set_language(
         &mut self,
         language: crate::i18n::Language,
@@ -1216,119 +2299,104 @@ impl Disktree {
         self.close_language(cx);
     }
 
-    /// Changing resource policy leaves the current scan and result intact;
-    /// rescan, navigation to a new root and restart use the new fixed budget.
-    pub fn set_power_efficiency(
-        &mut self,
-        preset: crate::power::PowerEfficiency,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.power_menu = None;
-        // Not offered here: it would run the same workers as the preset
-        // below it, under a name that promises more.
-        if !preset.available(self.cpu_threads) {
-            cx.notify();
+    /// Refresh the whole scanned root in the background. Keeping its old tree
+    /// visible also preserves hardlink accounting across the current view and
+    /// the rest of the root; a subtree-only scan could charge a link twice.
+    pub fn refresh_scan(&mut self, cx: &mut Context<'_, Self>) {
+        if self.tree.is_none() {
+            self.start_scan_with_policy(
+                CachePolicy {
+                    force_refresh: true,
+                    ..CachePolicy::default()
+                },
+                cx,
+            );
             return;
         }
-        self.options.threads = preset.policy(self.cpu_threads);
-        self.power_choice = Some(preset);
-        let label = preset.label(self.cpu_threads, crate::i18n::language(cx));
-        self.notice = Some(match self.power_settings_path.as_deref() {
-            Some(path) => match crate::power::save(path, preset) {
-                Ok(()) => (
-                    t!(cx, "{0} from the next scan; r rescans now", label),
-                    Status::Success,
-                ),
-                Err(error) => (
-                    t!(
-                        cx,
-                        "{0} from the next scan, but it could not be saved: {1}",
-                        label,
-                        error
-                    ),
-                    Status::Warning,
-                ),
-            },
-            None => (
-                t!(
-                    cx,
-                    "{0} from the next scan; no settings directory to save it in",
-                    label
-                ),
-                Status::Warning,
-            ),
-        });
-        cx.notify();
-    }
-
-    /// Open the Power Efficiency menu on the current preset, or close it.
-    pub fn toggle_power_menu(&mut self, cx: &mut Context<'_, Self>) {
-        use crate::power::PowerEfficiency;
-        self.power_menu = if self.power_menu.is_some() {
-            None
-        } else {
-            // On the current preset, or the nearest one below it that this
-            // machine offers: a custom count starts from Balanced.
-            let current = self.power_choice.unwrap_or_default() as usize;
-            (0..=current)
-                .rev()
-                .find(|&index| {
-                    PowerEfficiency::ALL[index].available(self.cpu_threads)
-                })
-                .or(Some(0))
+        if self.is_indexing() {
+            return;
+        }
+        self.scan_epoch += 1;
+        let epoch = self.scan_epoch;
+        let intent = ScanIntent::Refresh {
+            metric: self.options.metric,
+            forced: true,
         };
-        cx.notify();
-    }
-
-    /// Keys while the Power Efficiency menu is open, as the sibling menu
-    /// takes them. The arrows step over presets this machine cannot offer.
-    fn on_power_key(&mut self, key: &str, cx: &mut Context<'_, Self>) -> bool {
-        use crate::power::PowerEfficiency;
-        let Some(highlighted) = self.power_menu else {
-            return false;
-        };
-        let cpus = self.cpu_threads;
-        let offered: Vec<usize> = (0..PowerEfficiency::ALL.len())
-            .filter(|&index| PowerEfficiency::ALL[index].available(cpus))
-            .collect();
-        let step = |forward: bool| {
-            let next = if forward {
-                offered.iter().find(|&&index| index > highlighted)
-            } else {
-                offered.iter().rev().find(|&&index| index < highlighted)
+        self.updating_paths.clear();
+        self.refreshed_paths.clear();
+        self.active_scan_path = None;
+        self.progress = ScanSnapshot::default();
+        self.remote_progress =
+            disktree_core::remote_progress::Progress::default();
+        self.remote_stale_seq = 0;
+        self.scan_error = None;
+        self.scan_preview = None;
+        self.preview_updated = None;
+        self.scan_started = Some(Instant::now());
+        self.scan_elapsed = None;
+        if let Some(host) = &self.remote {
+            let request = disktree_core::remote::Request {
+                root: Some(self.root_path.clone()),
+                disk: self.remote_disk,
+                options: self.options,
             };
-            next.copied().unwrap_or(highlighted)
-        };
-        match key {
-            "down" | "j" => self.power_menu = Some(step(true)),
-            "up" | "k" => self.power_menu = Some(step(false)),
-            "home" => self.power_menu = offered.first().copied(),
-            "end" => self.power_menu = offered.last().copied(),
-            "enter" | "space" => {
-                self.set_power_efficiency(
-                    PowerEfficiency::ALL[highlighted],
-                    cx,
-                );
+            match disktree_core::remote::RemoteScan::spawn_with_refresh(
+                host, &request, true,
+            ) {
+                Ok(handle) => {
+                    self.active_scan =
+                        Some(ActiveScan::Remote { handle, intent });
+                }
+                Err(error) => {
+                    self.scan_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
             }
-            "escape" => self.power_menu = None,
-            _ => {
-                self.power_menu = None;
-                cx.notify();
-                return false;
+        } else {
+            let policy = CachePolicy {
+                force_refresh: true,
+                ..CachePolicy::default()
+            };
+            match ScanHandle::spawn_session(
+                &self.scanner,
+                self.root_path.clone(),
+                self.options,
+                policy,
+            ) {
+                Ok(handle) => {
+                    self.active_scan =
+                        Some(ActiveScan::Local { handle, intent });
+                }
+                Err(error) => {
+                    self.scan_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
             }
         }
+        Self::poll_scan(epoch, cx);
         cx.notify();
-        true
     }
 
-    /// Start a fresh scan, abandoning any walk still in progress.
+    /// Start a scan, serving fresh/stale cache immediately via SWR when
+    /// available and abandoning any walk still in progress.
     pub fn start_scan(&mut self, cx: &mut Context<'_, Self>) {
+        self.start_scan_with_policy(CachePolicy::default(), cx);
+    }
+
+    fn start_scan_with_policy(
+        &mut self,
+        policy: CachePolicy,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.awaiting_root {
             self.open_volumes(cx);
             return;
         }
-        if let Some(scan) = self.scan.take() {
-            scan.cancel();
+        if let Some(ActiveScan::Local { handle, .. }) = self.active_scan.take()
+        {
+            handle.cancel();
         }
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
@@ -1336,6 +2404,7 @@ impl Disktree {
         self.scan_error = None;
         self.remote_progress =
             disktree_core::remote_progress::Progress::default();
+        self.remote_stale_seq = 0;
         self.scan_preview = None;
         self.preview_updated = None;
         // A new scan starts at its root; where it was is one `<` away.
@@ -1343,6 +2412,17 @@ impl Disktree {
             self.remember();
         }
         discard(self.tree.take());
+        self.arena = None;
+        self.freshness = None;
+        self.updating_paths.clear();
+        self.refreshed_paths.clear();
+        self.active_scan_path = None;
+        self.pending_arena_flush = false;
+        self.last_arena_flush = None;
+        self.remote_session = None;
+        self.remote_session_epoch += 1;
+        self.tile_fades.clear();
+        self.tile_rects.clear();
         self.crumbs.clear();
         self.selected = None;
         self.hovered = None;
@@ -1354,31 +2434,92 @@ impl Disktree {
         self.clear_filter();
         self.scan_started = Some(Instant::now());
         self.scan_elapsed = None;
-        self.scan_root.clone_from(&self.root_path);
-        self.remote_scan = None;
-        if let Some(host) = &self.remote {
+        if let Some(host) = self.remote.clone() {
+            let intent = if !self.root_path.as_os_str().is_empty()
+                && let Some((arena, freshness)) = self.scanner.lookup_cached(
+                    &remote_cache_host(&host),
+                    &self.root_path,
+                    &self.options.to_scanner(),
+                    &policy,
+                )
+                && !matches!(freshness, Freshness::Partial { .. })
+            {
+                let is_fresh = matches!(freshness, Freshness::Fresh { .. });
+                let node = disktree_core::scan::arena_to_node(
+                    &arena,
+                    self.options.apparent_size,
+                    self.options.include_hidden,
+                    self.options.dedup_hardlinks,
+                    self.options.metric,
+                );
+                self.arena = Some(arena);
+                self.freshness = Some(freshness);
+                self.device = Some(format!("{host} · read-only · cached"));
+                self.install_tree(node, None, cx);
+                if is_fresh && !policy.force_refresh {
+                    self.progress.finished = true;
+                    self.scan_elapsed = self.scan_started.map(|t| t.elapsed());
+                    cx.notify();
+                    return;
+                }
+                ScanIntent::Refresh {
+                    metric: self.options.metric,
+                    forced: policy.force_refresh,
+                }
+            } else {
+                ScanIntent::Initial
+            };
             let request = disktree_core::remote::Request {
                 root: (!self.root_path.as_os_str().is_empty())
                     .then(|| self.root_path.clone()),
                 disk: self.remote_disk,
-                options: self.options.clone(),
+                options: self.options,
             };
-            match disktree_core::remote::RemoteScan::spawn(host, &request) {
-                Ok(scan) => {
-                    self.remote_scan = Some(scan);
+            match disktree_core::remote::RemoteScan::spawn_with_refresh(
+                &host,
+                &request,
+                policy.force_refresh,
+            ) {
+                Ok(handle) => {
+                    self.active_scan =
+                        Some(ActiveScan::Remote { handle, intent });
                     Self::poll_scan(epoch, cx);
                 }
-                Err(error) => self.scan_error = Some(error.to_string()),
+                Err(error) => {
+                    if self.tree.is_some() {
+                        self.notice = Some((
+                            format!("Refresh failed: {error}"),
+                            Status::Warning,
+                        ));
+                    } else {
+                        self.scan_error = Some(error.to_string());
+                    }
+                }
             }
             cx.notify();
             return;
         }
-        self.scan = Some(ScanHandle::spawn(
+        match ScanHandle::spawn_session(
+            &self.scanner,
             self.root_path.clone(),
-            self.options.clone(),
-        ));
-        Self::poll_scan(epoch, cx);
-        cx.notify();
+            self.options,
+            policy,
+        ) {
+            Ok(handle) => {
+                self.active_scan = Some(ActiveScan::Local {
+                    handle,
+                    intent: ScanIntent::Initial,
+                });
+                // Drain any instant cache hit so warm launches paint on frame 1.
+                if self.poll_scan_once(epoch, cx) {
+                    Self::poll_scan(epoch, cx);
+                }
+            }
+            Err(error) => {
+                self.scan_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
     }
 
     fn poll_scan(epoch: u64, cx: &Context<'_, Self>) {
@@ -1428,109 +2569,495 @@ impl Disktree {
         if epoch != self.scan_epoch {
             return false;
         }
-        if let Some(scan) = &self.remote_scan {
-            let outcome = scan.poll();
-            self.remote_progress = scan.progress();
-            self.scan_preview.clone_from(&self.remote_progress.preview);
-            self.progress.files = self.remote_progress.files;
-            self.progress.dirs = self.remote_progress.dirs;
-            self.progress.bytes = self.remote_progress.bytes;
-            self.progress.errors = self.remote_progress.errors;
-            let Some(outcome) = outcome else {
-                cx.notify();
-                return true;
-            };
-            match outcome {
-                Ok(snapshot) => {
-                    self.root_path = snapshot.header.root;
-                    self.home = snapshot.header.home;
-                    self.disk_root = snapshot.header.disk_root;
-                    self.space = snapshot.header.space;
-                    self.remote_platform = snapshot.header.platform;
-                    self.update_remote_identity(snapshot.header.identity, cx);
-                    self.device = self.remote.as_ref().map(|host| {
-                        format!("{host} · read-only · space at scan")
+        let Some(active) = &self.active_scan else {
+            return false;
+        };
+        match active {
+            ActiveScan::Remote { handle, intent } => {
+                let outcome = handle.poll();
+                let refresh_metric = match intent {
+                    ScanIntent::Refresh { metric, .. } => Some(*metric),
+                    ScanIntent::Initial | ScanIntent::Widening { .. } => None,
+                };
+                self.remote_progress = handle.progress();
+                let auth_url = self.remote_progress.auth_url.clone();
+                self.handle_auth_url(auth_url, cx);
+                if self.remote_progress.stale_seq > self.remote_stale_seq
+                    && let Some(stale) =
+                        self.remote_progress.stale_snapshot.clone()
+                {
+                    self.remote_stale_seq = self.remote_progress.stale_seq;
+                    let had_tree = self.tree.is_some();
+                    let prev_dir = had_tree.then(|| self.current_path());
+                    let prev_sel = had_tree.then(|| {
+                        self.selected.as_deref().and_then(|c| self.path_at(c))
                     });
-                    let node = snapshot.tree;
-                    self.marks.refresh(
-                        &self.root_path,
-                        &node,
-                        self.options.metric,
+                    let stale_dirs = stale.tree.dirs;
+                    self.root_path.clone_from(&stale.header.root);
+                    self.home.clone_from(&stale.header.home);
+                    self.disk_root.clone_from(&stale.header.disk_root);
+                    self.space = stale.header.space;
+                    self.remote_platform.clone_from(&stale.header.platform);
+                    self.update_remote_identity(
+                        stale.header.identity.clone(),
+                        cx,
                     );
-                    self.tree = Some(Arc::new(node));
-                    self.refresh_insights();
-                    self.select_largest(cx);
-                    self.scan_elapsed = self.scan_started.map(|t| t.elapsed());
-                }
-                Err(error) => {
-                    self.scan_error = Some(error.to_string());
-                }
-            }
-            self.remote_scan = None;
-            self.scan_preview = None;
-            self.progress.finished = true;
-            cx.notify();
-            return false;
-        }
-        let Some(scan) = &self.scan else {
-            return false;
-        };
-        self.progress = scan.progress.snapshot();
-        if self
-            .preview_updated
-            .is_none_or(|at| at.elapsed().as_secs() >= 1)
-        {
-            let preview = scan.progress.preview();
-            if !preview.entries.is_empty() {
-                self.scan_preview = Some(Arc::new(preview));
-                self.preview_updated = Some(Instant::now());
-            }
-        }
-        let Some(outcome) = scan.poll() else {
-            cx.notify();
-            return true;
-        };
-        match outcome {
-            Ok(node) => {
-                // A widening scan lands on a new root: move the view up to it,
-                // with the directory it came from selected.
-                let came_from = (self.scan_root != self.root_path)
-                    .then(|| self.root_path.clone());
-                if came_from.is_some() {
-                    self.clear_filter();
-                    self.root_path.clone_from(&self.scan_root);
-                    self.space = space_info(&self.root_path).ok();
-                    self.device = device_for(&self.root_path);
-                    self.file_table = file_table_readable(&self.root_path);
-                }
-                let metric = self.options.metric;
-                self.marks.refresh(&self.root_path, &node, metric);
-                discard(self.tree.replace(Arc::new(node)));
-                self.cache = None;
-                self.refresh_insights();
-                self.scan_elapsed =
-                    self.scan_started.map(|started| started.elapsed());
-                if let Some(from) = came_from {
-                    let crumbs = self.crumbs_for_path(&from);
-                    self.crumbs.clear();
-                    self.view = View::default();
-                    self.transition = None;
-                    self.forget_hover();
-                    self.selected = crumbs.and_then(|crumbs| {
-                        crumbs.first().map(|&top| vec![top])
+                    let ver = stale
+                        .header
+                        .helper_version
+                        .as_deref()
+                        .map_or_else(String::new, |v| format!(" · v{v}"));
+                    self.device = self.remote.as_ref().map(|host| {
+                        format!("{host}{ver} · read-only · live updating")
                     });
+                    self.arena =
+                        Some(Arc::new(disktree_core::scan::node_to_arena_at(
+                            self.root_path.clone(),
+                            &stale.tree,
+                            1,
+                        )));
+                    self.freshness = Some(Freshness::Stale {
+                        oldest_at: 1,
+                        newest_at: 1,
+                        stale_dirs,
+                    });
+                    if let Some(directory) = prev_dir {
+                        self.install_refresh(
+                            stale.tree.clone(),
+                            self.options.metric,
+                            &directory,
+                            prev_sel.flatten(),
+                            cx,
+                        );
+                    } else {
+                        self.install_tree(stale.tree.clone(), None, cx);
+                    }
                 }
-                self.keep_selection_valid();
-                self.prune_history();
-                self.select_largest(cx);
+                if self.remote_progress.preview.is_some()
+                    && (self.scan_preview.is_none()
+                        || self
+                            .preview_updated
+                            .is_none_or(|at| at.elapsed().as_secs() >= 1))
+                {
+                    self.scan_preview.clone_from(&self.remote_progress.preview);
+                    self.preview_updated = Some(Instant::now());
+                }
+                self.progress.files = self.remote_progress.files;
+                self.progress.dirs = self.remote_progress.dirs;
+                self.progress.bytes = self.remote_progress.bytes;
+                self.progress.errors = self.remote_progress.errors;
+                let Some(outcome) = outcome else {
+                    cx.notify();
+                    return true;
+                };
+                let mut promote_session = false;
+                match outcome {
+                    Ok(snapshot) => {
+                        promote_session = true;
+                        let refresh_paths = refresh_metric.map(|metric| {
+                            (
+                                metric,
+                                self.current_path(),
+                                self.selected
+                                    .as_deref()
+                                    .and_then(|c| self.path_at(c)),
+                            )
+                        });
+                        self.root_path = snapshot.header.root;
+                        self.home = snapshot.header.home;
+                        self.disk_root = snapshot.header.disk_root;
+                        self.space = snapshot.header.space;
+                        self.remote_platform = snapshot.header.platform;
+                        self.update_remote_identity(
+                            snapshot.header.identity,
+                            cx,
+                        );
+                        let ver = snapshot
+                            .header
+                            .helper_version
+                            .as_deref()
+                            .map_or_else(String::new, |v| format!(" · v{v}"));
+                        self.device = self.remote.as_ref().map(|host| {
+                            format!("{host}{ver} · read-only · space at scan")
+                        });
+                        let node = snapshot.tree;
+                        let scanned_at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let arena =
+                            Arc::new(disktree_core::scan::node_to_arena_at(
+                                self.root_path.clone(),
+                                &node,
+                                scanned_at,
+                            ));
+                        if let Some(host) = self.remote.clone() {
+                            self.record_saved_ssh_host(&host);
+                            self.scanner.store_snapshot(
+                                &remote_cache_host(&host),
+                                &arena,
+                                &self.options.to_scanner(),
+                                scanned_at,
+                            );
+                        }
+                        self.arena = Some(arena);
+                        self.freshness = Some(Freshness::Live { scanned_at });
+                        if let Some((metric, directory, selected)) =
+                            refresh_paths
+                        {
+                            self.install_refresh(
+                                node, metric, &directory, selected, cx,
+                            );
+                        } else {
+                            self.marks.refresh(
+                                &self.root_path,
+                                &node,
+                                self.options.metric,
+                                self.path_style(),
+                            );
+                            self.tree = Some(Arc::new(node));
+                            self.refresh_insights();
+                            self.select_largest(cx);
+                        }
+                        self.scan_elapsed =
+                            self.scan_started.map(|t| t.elapsed());
+                    }
+                    Err(error) => {
+                        let host = self.remote.as_deref().unwrap_or("remote");
+                        disktree_core::error_log::record(
+                            &format!("ssh:{host}:{}", self.root_path.display()),
+                            &error.to_string(),
+                        );
+                        if self.tree.is_some() {
+                            self.notice = Some((
+                                format!("Refresh failed: {error}"),
+                                Status::Warning,
+                            ));
+                        } else {
+                            self.scan_error = Some(error.to_string());
+                        }
+                    }
+                }
+                let finished = self.active_scan.take();
+                if promote_session
+                    && let Some(ActiveScan::Remote { handle, .. }) = finished
+                    && let Some(session) = handle.into_session()
+                {
+                    self.remote_session_epoch += 1;
+                    let session_epoch = self.remote_session_epoch;
+                    self.remote_session = Some(session);
+                    Self::poll_remote_patches(session_epoch, cx);
+                }
+                self.auth_url = None;
+                self.scan_preview = None;
+                self.progress.finished = true;
+                cx.notify();
+                return false;
             }
-            Err(error) => self.scan_error = Some(error.to_string()),
+            ActiveScan::Local { handle, intent } => {
+                let intent = intent.clone();
+                self.progress = handle.progress.snapshot();
+                self.active_scan_path = handle.active_path();
+                if self
+                    .preview_updated
+                    .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                {
+                    let preview = handle.progress.preview();
+                    if !preview.entries.is_empty() {
+                        self.scan_preview = Some(Arc::new(preview));
+                        self.preview_updated = Some(Instant::now());
+                    }
+                }
+                let mut drained = Vec::new();
+                while drained.len() < 64
+                    && let Some(update) = handle.poll_update()
+                {
+                    let stop = matches!(
+                        update,
+                        ScanUpdate::Live { .. }
+                            | ScanUpdate::Error(_)
+                            | ScanUpdate::Finished
+                    );
+                    drained.push(update);
+                    if stop {
+                        break;
+                    }
+                }
+                let mut keep_polling = true;
+                let mut spliced_arenas: Vec<(PathBuf, Arc<TreeArena>)> =
+                    Vec::new();
+                for update in drained {
+                    match update {
+                        ScanUpdate::Cached {
+                            arena,
+                            node,
+                            freshness,
+                        } => {
+                            let is_fresh =
+                                matches!(freshness, Freshness::Fresh { .. });
+                            self.arena = Some(arena);
+                            self.freshness = Some(freshness);
+                            self.install_tree(node, None, cx);
+                            if is_fresh {
+                                keep_polling = false;
+                                break;
+                            }
+                            // Stale SWR hit: paint immediately and transition
+                            // the active scan's intent to Refresh so the live
+                            // landing preserves navigation by path.
+                            if let Some(active) = &mut self.active_scan {
+                                active.set_intent(ScanIntent::Refresh {
+                                    metric: self.options.metric,
+                                    forced: false,
+                                });
+                            }
+                        }
+                        ScanUpdate::SubtreeUpdating { path } => {
+                            self.updating_paths.insert(path);
+                        }
+                        ScanUpdate::SubtreeRefreshed { path, arena: sub } => {
+                            self.updating_paths.remove(&path);
+                            self.refreshed_paths.insert(path.clone());
+                            spliced_arenas.push((path, sub));
+                        }
+                        ScanUpdate::Live { arena, node } => {
+                            spliced_arenas.clear();
+                            self.pending_arena_flush = false;
+                            self.arena = Some(arena);
+                            self.freshness = Some(Freshness::Live {
+                                scanned_at: disktree_scanner::unix_now(),
+                            });
+                            match &intent {
+                                ScanIntent::Refresh { metric, .. } => {
+                                    let directory = self.current_path();
+                                    let selected = self
+                                        .selected
+                                        .as_deref()
+                                        .and_then(|c| self.path_at(c));
+                                    self.install_refresh(
+                                        node, *metric, &directory, selected, cx,
+                                    );
+                                    self.scan_elapsed = self
+                                        .scan_started
+                                        .map(|started| started.elapsed());
+                                }
+                                ScanIntent::Widening { target } => {
+                                    self.install_tree(
+                                        node,
+                                        Some(target.clone()),
+                                        cx,
+                                    );
+                                }
+                                ScanIntent::Initial => {
+                                    self.install_tree(node, None, cx);
+                                }
+                            }
+                            keep_polling = false;
+                            break;
+                        }
+                        ScanUpdate::Error(error) => {
+                            disktree_core::error_log::record(
+                                &format!("local:{}", self.root_path.display()),
+                                &error.to_string(),
+                            );
+                            self.scan_error = Some(error.to_string());
+                            keep_polling = false;
+                            break;
+                        }
+                        ScanUpdate::Finished => {
+                            keep_polling = false;
+                            break;
+                        }
+                    }
+                }
+
+                // Coalesce all SubtreeRefreshed checkpoints received on this
+                // tick into one arena splice, and buffer full tree re-layout to
+                // at most once per LIVE_REPROJECT_BUFFER so the treemap stays
+                // calm instead of jumping around on every folder.
+                if !spliced_arenas.is_empty()
+                    && let Some(current_arena) = self.arena.as_ref()
+                {
+                    let root = current_arena.root_path().to_path_buf();
+                    let mut next = (**current_arena).clone();
+                    let mut changed = false;
+                    for (path, sub) in spliced_arenas {
+                        if path == root {
+                            next = (*sub).clone();
+                            changed = true;
+                        } else if let Ok(rel) = path.strip_prefix(&root) {
+                            let parts: Vec<String> = rel
+                                .components()
+                                .map(|c| {
+                                    c.as_os_str().to_string_lossy().into_owned()
+                                })
+                                .collect();
+                            if let Some(target_id) = next
+                                .find_relative(parts.iter().map(String::as_str))
+                            {
+                                next.replace_node_contents(target_id, &sub);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        next.aggregate(
+                            self.options.dedup_hardlinks,
+                            self.options.include_hidden,
+                        );
+                        self.arena = Some(Arc::new(next));
+                        self.pending_arena_flush = true;
+                    }
+                }
+
+                if self.pending_arena_flush
+                    && self
+                        .last_arena_flush
+                        .is_none_or(|t| t.elapsed() >= LIVE_REPROJECT_BUFFER)
+                    && let Some(arena) = self.arena.clone()
+                {
+                    self.pending_arena_flush = false;
+                    self.last_arena_flush = Some(Instant::now());
+                    self.reproject_arena(&arena, cx);
+                }
+
+                if keep_polling {
+                    cx.notify();
+                    return true;
+                }
+            }
         }
-        self.scan = None;
+        self.active_scan = None;
+        self.updating_paths.clear();
+        self.refreshed_paths.clear();
+        self.active_scan_path = None;
         self.scan_preview = None;
         self.progress.finished = true;
         cx.notify();
         false
+    }
+
+    fn install_tree(
+        &mut self,
+        node: Node,
+        widened_to: Option<PathBuf>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let came_from = widened_to.as_ref().map(|_| self.root_path.clone());
+        if let Some(target) = widened_to {
+            self.clear_filter();
+            self.root_path = target;
+            self.space = space_info(&self.root_path).ok();
+            self.device = device_for(&self.root_path);
+            self.file_table = file_table_readable(&self.root_path);
+        }
+        let metric = self.options.metric;
+        self.marks
+            .refresh(&self.root_path, &node, metric, self.path_style());
+        discard(self.tree.replace(Arc::new(node)));
+        self.cache = None;
+        self.refresh_insights();
+        self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
+        if let Some(from) = came_from {
+            let crumbs = self.crumbs_for_path(&from);
+            self.crumbs.clear();
+            self.view = View::default();
+            self.transition = None;
+            self.forget_hover();
+            self.selected =
+                crumbs.and_then(|crumbs| crumbs.first().map(|&top| vec![top]));
+        }
+        self.keep_selection_valid();
+        self.prune_history();
+        self.select_largest(cx);
+    }
+
+    /// Re-project the current `TreeArena` after toggling `apparent_size` or
+    /// `include_hidden` without rescanning disk.
+    pub fn toggle_hidden(&mut self, cx: &mut Context<'_, Self>) {
+        self.options.include_hidden = !self.options.include_hidden;
+        if self.remote.is_none()
+            && let Some(arena) = self.arena.clone()
+        {
+            self.reproject_arena(&arena, cx);
+        } else {
+            self.start_scan(cx);
+        }
+    }
+
+    /// Toggle allocated vs apparent sizes with zero rescan when backed by a
+    /// local `TreeArena`.
+    pub fn toggle_apparent_size(&mut self, cx: &mut Context<'_, Self>) {
+        self.options.apparent_size = !self.options.apparent_size;
+        if self.remote.is_none()
+            && let Some(arena) = self.arena.clone()
+        {
+            self.reproject_arena(&arena, cx);
+        } else {
+            self.start_scan(cx);
+        }
+    }
+
+    fn reproject_arena(
+        &mut self,
+        arena: &TreeArena,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let directory = self.current_path();
+        let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
+        let node = arena_to_node(
+            arena,
+            self.options.apparent_size,
+            self.options.include_hidden,
+            self.options.dedup_hardlinks,
+            self.options.metric,
+        );
+        self.install_refresh(
+            node,
+            self.options.metric,
+            &directory,
+            selected,
+            cx,
+        );
+        self.select_largest(cx);
+    }
+
+    /// Reattach the view and selection by absolute path: sorting may have
+    /// changed every crumb while the old tree remained interactive.
+    fn install_refresh(
+        &mut self,
+        mut node: Node,
+        scanned_metric: Metric,
+        directory: &Path,
+        selected: Option<PathBuf>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if scanned_metric != self.options.metric {
+            disktree_core::tree::aggregate(&mut node, self.options.metric);
+        }
+        self.marks.refresh(
+            &self.root_path,
+            &node,
+            self.options.metric,
+            self.path_style(),
+        );
+        discard(self.tree.replace(Arc::new(node)));
+        self.clear_filter();
+        self.cache = None;
+        self.transition = None;
+        self.forget_hover();
+        self.git.clear();
+        self.git_pending.clear();
+        self.refresh_insights();
+        let style = self.path_style();
+        self.crumbs = style
+            .ancestors(directory)
+            .find_map(|path| self.crumbs_for_path(path))
+            .unwrap_or_default();
+        self.selected = selected
+            .and_then(|path| self.crumbs_for_path(&path))
+            .filter(|crumbs| crumbs.starts_with(&self.crumbs));
+        self.prune_history();
+        cx.notify();
     }
 
     fn keep_selection_valid(&mut self) {
@@ -1562,6 +3089,29 @@ impl Disktree {
                     })
                     .unwrap_or(Duration::from_millis(1200));
                 cx.background_executor().timer(interval).await;
+                let Ok(path) = this.update(cx, |this, _| {
+                    if this.remote.is_some()
+                        || this.awaiting_root
+                        || this.tree.is_none()
+                    {
+                        None
+                    } else {
+                        Some(this.root_path.clone())
+                    }
+                }) else {
+                    break;
+                };
+                let Some(path) = path else {
+                    continue;
+                };
+                // Asked off the UI thread: a network share or a drive
+                // spinning up can take seconds to answer, and the window,
+                // Escape included, must not wait with it.
+                let asked = path.clone();
+                let fresh = cx
+                    .background_executor()
+                    .spawn(async move { space_info(&asked).ok() })
+                    .await;
                 let ok = this
                     .update(cx, |this, cx| {
                         if this.remote.is_some()
@@ -1570,9 +3120,9 @@ impl Disktree {
                         {
                             return;
                         }
-                        let path = this.root_path.clone();
-                        let fresh = space_info(&path).ok();
-                        if fresh != this.space {
+                        // A root chosen while the old one answered has
+                        // been measured already; this is not its number.
+                        if this.root_path == path && fresh != this.space {
                             this.space = fresh;
                             cx.notify();
                         }
@@ -1589,7 +3139,28 @@ impl Disktree {
     // ── navigation ──────────────────────────────────────────────────────
 
     pub const fn is_indexing(&self) -> bool {
-        self.scan.is_some() || self.remote_scan.is_some()
+        self.active_scan.is_some()
+    }
+
+    pub const fn is_refreshing(&self) -> bool {
+        matches!(
+            &self.active_scan,
+            Some(
+                ActiveScan::Local {
+                    intent: ScanIntent::Refresh { .. },
+                    ..
+                } | ActiveScan::Remote {
+                    intent: ScanIntent::Refresh { .. },
+                    ..
+                }
+            )
+        )
+    }
+
+    pub fn widening_target(&self) -> Option<&Path> {
+        self.active_scan
+            .as_ref()
+            .and_then(ActiveScan::widening_target)
     }
 
     pub fn tree(&self) -> Option<&Node> {
@@ -1609,7 +3180,22 @@ impl Disktree {
 
     pub fn path_at(&self, crumbs: &[usize]) -> Option<PathBuf> {
         let tree = self.tree.as_ref()?;
-        Some(path_of(&self.root_path, tree, crumbs))
+        Some(path_of(&self.root_path, tree, crumbs, self.path_style()))
+    }
+
+    /// The path rules of the machine on screen: an SSH host is Unix, so its
+    /// paths are POSIX on every client.
+    pub const fn path_style(&self) -> PathStyle {
+        PathStyle::of(self.remote.is_some())
+    }
+
+    /// `path` shortened under the scanned machine's home, in its separators.
+    pub fn display_path(&self, path: &Path) -> String {
+        crate::marks::display_path(
+            path,
+            self.home.as_deref(),
+            self.path_style(),
+        )
     }
 
     /// Path of the directory currently drawn.
@@ -1622,16 +3208,21 @@ impl Disktree {
     /// The trail, from `/`: the directories above the scanned root, which
     /// widen the scan, then the root and the path into the tree.
     pub fn breadcrumbs(&self) -> Vec<(String, Crumb)> {
-        let mut trail: Vec<(String, Crumb)> = self
-            .root_path
-            .ancestors()
+        let style = self.path_style();
+        let mut trail: Vec<(String, Crumb)> = style
+            .ancestors(&self.root_path)
             .skip(1)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .map(|path| (crumb_label(path), Crumb::Above(path.to_path_buf())))
+            .map(|path| {
+                (crumb_label(path, style), Crumb::Above(path.to_path_buf()))
+            })
             .collect();
-        trail.push((crumb_label(&self.root_path), Crumb::Tree(Vec::new())));
+        trail.push((
+            crumb_label(&self.root_path, style),
+            Crumb::Tree(Vec::new()),
+        ));
         let Some(tree) = &self.tree else {
             return trail;
         };
@@ -1655,21 +3246,31 @@ impl Disktree {
         let Some(node) = self.node_at(parent) else {
             return (Vec::new(), 0);
         };
-        let mut rows: Vec<Sibling> = node
+        // Ranked as plain numbers, with names copied only for the rows
+        // shown: a directory can hold a million entries, and the menu asks
+        // again on every key.
+        let mut ranked: Vec<(usize, u64)> = node
             .children
             .iter()
             .enumerate()
-            .map(|(index, child)| Sibling {
-                index,
-                name: child.name.to_string(),
-                value: child.value(metric),
-                category: child.category,
-                is_dir: child.is_dir(),
+            .map(|(index, child)| (index, child.value(metric)))
+            .collect();
+        ranked.sort_by_key(|&(_, value)| std::cmp::Reverse(value));
+        let more = ranked.len().saturating_sub(SIBLING_ROWS);
+        ranked.truncate(SIBLING_ROWS);
+        let rows = ranked
+            .into_iter()
+            .map(|(index, value)| {
+                let child = &node.children[index];
+                Sibling {
+                    index,
+                    name: child.name.to_string(),
+                    value,
+                    category: child.category,
+                    is_dir: child.is_dir(),
+                }
             })
             .collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.value));
-        let more = rows.len().saturating_sub(SIBLING_ROWS);
-        rows.truncate(SIBLING_ROWS);
         (rows, more)
     }
 
@@ -1910,7 +3511,95 @@ impl Disktree {
         self.view = View::IDENTITY;
         self.transition = None;
         self.cache = None;
+        // Entering a directory while a background SWR refresh is running
+        // prioritizes that subtree first.
+        match &self.active_scan {
+            Some(ActiveScan::Local { handle, .. }) => {
+                let target = self.current_path();
+                handle.prioritize(&target);
+            }
+            Some(ActiveScan::Remote { handle, .. }) => {
+                let target = self.current_path();
+                handle.prioritize(&target);
+                handle.focus(&target, 4);
+            }
+            None => {
+                if let Some(session) = &self.remote_session {
+                    let target = self.current_path();
+                    session.focus(&target, 4);
+                }
+            }
+        }
         cx.notify();
+    }
+
+    fn poll_remote_patches(epoch: u64, cx: &Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        this.poll_remote_patches_once(epoch, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_remote_patches_once(
+        &mut self,
+        epoch: u64,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if epoch != self.remote_session_epoch || self.remote_session.is_none() {
+            return false;
+        }
+        let mut patches = Vec::new();
+        if let Some(session) = &self.remote_session {
+            while let Some(patch) = session.poll_patch() {
+                patches.push(patch);
+            }
+        }
+        if patches.is_empty() {
+            return true;
+        }
+        let Some(root_tree) = self.tree.as_ref() else {
+            return true;
+        };
+        let mut updated = (**root_tree).clone();
+        let mut applied = false;
+        for patch in patches {
+            if let Ok(rel) = patch.path.strip_prefix(&self.root_path) {
+                let parts: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                if splice_node_by_names(&mut updated, &parts, patch.tree) {
+                    applied = true;
+                }
+            }
+        }
+        if applied {
+            disktree_core::tree::aggregate(&mut updated, self.options.metric);
+            disktree_core::classify::classify(&mut updated);
+            let directory = self.current_path();
+            let selected =
+                self.selected.as_deref().and_then(|c| self.path_at(c));
+            self.install_refresh(
+                updated,
+                self.options.metric,
+                &directory,
+                selected,
+                cx,
+            );
+        }
+        true
     }
 
     /// Note the directory on screen as one to come back to, before leaving
@@ -2216,8 +3905,8 @@ impl Disktree {
                 t!(
                     cx,
                     "{0} goes with the marked {1}; unmark that to keep it",
-                    display_path(&target.path, self.home.as_deref()),
-                    display_path(&ancestor, self.home.as_deref())
+                    self.display_path(&target.path),
+                    self.display_path(&ancestor)
                 ),
                 Status::Warning,
             ));
@@ -2225,15 +3914,14 @@ impl Disktree {
             return;
         }
         let path = target.path.clone();
+        let style = self.path_style();
         if self.marks.toggle(target) {
             self.space_baseline = self.space_baseline.or(self.space);
             let inside: Vec<PathBuf> = self
                 .marks
                 .items()
                 .iter()
-                .filter(|item| {
-                    item.path != path && item.path.starts_with(&path)
-                })
+                .filter(|item| style.is_below(&item.path, &path))
                 .map(|item| item.path.clone())
                 .collect();
             for inner in &inside {
@@ -2244,7 +3932,7 @@ impl Disktree {
                     t!(
                         cx,
                         "{0} now covers {1} mark{2} inside it",
-                        display_path(&path, self.home.as_deref()),
+                        self.display_path(&path),
                         inside.len(),
                         if crate::i18n::language(cx)
                             == crate::i18n::Language::English
@@ -2267,7 +3955,7 @@ impl Disktree {
         self.marks
             .items()
             .iter()
-            .filter(|item| item.path != path && path.starts_with(&item.path))
+            .filter(|item| self.path_style().is_below(path, &item.path))
             .map(|item| item.path.clone())
             .min_by_key(|ancestor| ancestor.as_os_str().len())
     }
@@ -2276,7 +3964,7 @@ impl Disktree {
         let node = self.node_at(crumbs)?;
         let path = self.path_at(crumbs)?;
         Some(Target {
-            hidden: is_hidden(&path),
+            hidden: is_hidden(&path, self.path_style()),
             path,
             bytes: node.bytes,
             is_dir: node.is_dir(),
@@ -2305,8 +3993,7 @@ impl Disktree {
                 .items()
                 .iter()
                 .filter(|target| {
-                    target.path != self.root_path
-                        && target.path.starts_with(&self.root_path)
+                    self.path_style().is_below(&target.path, &self.root_path)
                 })
                 .cloned()
                 .collect();
@@ -2320,6 +4007,124 @@ impl Disktree {
 
     // ── layout and hit-testing ──────────────────────────────────────────
 
+    /// When a background refresh is running, returns `Some(forced)`:
+    /// `true` for an explicit `r` / Refresh button rescan, `false` for SWR.
+    pub const fn refresh_mode(&self) -> Option<bool> {
+        match &self.active_scan {
+            Some(
+                ActiveScan::Local {
+                    intent: ScanIntent::Refresh { forced, .. },
+                    ..
+                }
+                | ActiveScan::Remote {
+                    intent: ScanIntent::Refresh { forced, .. },
+                    ..
+                },
+            ) => Some(*forced),
+            _ => None,
+        }
+    }
+
+    /// Freshness / refresh-queue state of the tile at `crumbs`.
+    pub fn tile_freshness(
+        &self,
+        crumbs: &[usize],
+    ) -> crate::treemap_view::TileFreshness {
+        self.tile_freshness_at(
+            crumbs,
+            disktree_scanner::unix_now(),
+            self.refresh_mode(),
+        )
+    }
+
+    fn tile_freshness_at(
+        &self,
+        crumbs: &[usize],
+        now_unix: u64,
+        refresh_mode: Option<bool>,
+    ) -> crate::treemap_view::TileFreshness {
+        use crate::treemap_view::TileFreshness;
+
+        let ttl = DEFAULT_CACHE_TTL.as_secs();
+        if let Some(forced) = refresh_mode {
+            let Some(path) = self.path_at(crumbs) else {
+                return TileFreshness::Fresh;
+            };
+            let is_updating = self
+                .updating_paths
+                .iter()
+                .any(|u| path.starts_with(u) || u.starts_with(&path))
+                || self.active_scan_path.as_ref().is_some_and(|active| {
+                    active.starts_with(&path) || path.starts_with(active)
+                });
+            if is_updating {
+                return TileFreshness::Updating;
+            }
+            if self.refreshed_paths.iter().any(|r| path.starts_with(r)) {
+                return TileFreshness::Fresh;
+            }
+            if forced || self.arena_path_is_stale(&path, now_unix, ttl) {
+                return TileFreshness::Scheduled;
+            }
+            return TileFreshness::Fresh;
+        }
+
+        // Fast path: a freshly completed live scan is within TTL everywhere.
+        if let Some(Freshness::Live { scanned_at }) = self.freshness
+            && now_unix.saturating_sub(scanned_at) <= ttl
+        {
+            return TileFreshness::Fresh;
+        }
+        let Some(path) = self.path_at(crumbs) else {
+            return TileFreshness::Fresh;
+        };
+        if self.arena_path_is_stale(&path, now_unix, ttl) {
+            TileFreshness::Stale
+        } else {
+            TileFreshness::Fresh
+        }
+    }
+
+    /// Whether the directory at (or holding) `path` in `self.arena` is stale
+    /// relative to `now_unix` and `ttl`.
+    fn arena_path_is_stale(
+        &self,
+        path: &Path,
+        now_unix: u64,
+        ttl: u64,
+    ) -> bool {
+        let Some(arena) = &self.arena else {
+            return false;
+        };
+        let root = arena.root_path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            return false;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let Some(mut id) =
+            arena.find_relative(parts.iter().map(String::as_str))
+        else {
+            return false;
+        };
+        // A leaf inherits its containing directory's freshness.
+        if !arena.node(id).is_dir()
+            && let Some(parent) = arena.node(id).parent
+        {
+            id = parent;
+        }
+        let node = arena.node(id);
+        match node.status() {
+            SubtreeStatus::Stale { .. } | SubtreeStatus::Unscanned => true,
+            SubtreeStatus::Fresh { scanned_at } => {
+                scanned_at > 0 && now_unix.saturating_sub(scanned_at) > ttl
+            }
+            SubtreeStatus::Updating { .. } => false,
+        }
+    }
+
     /// Resolve everything the mosaic needs for this frame.
     ///
     /// Runs once per render, before the paint callbacks: painting then only has
@@ -2331,29 +4136,45 @@ impl Disktree {
         let hovered = self.hovered.clone();
         let selected = self.selected.clone();
 
-        // Marks are paths; the mosaic thinks in crumbs. Resolve once per frame
-        // rather than building a path for every tile.
-        let mut marked: FxHashSet<Vec<usize>> = FxHashSet::default();
-        for item in self.marks.items() {
-            if let Some(crumbs) = self.crumbs_for_path(&item.path) {
-                marked.insert(crumbs);
-            }
-        }
+        // Marks are paths; the mosaic thinks in crumbs.
+        let marked = self.marked_crumbs();
 
-        let Some(tiles) = self.layout().map(<[Tile]>::to_vec) else {
+        // Bring the cache up to date, then take it out for the pass and put
+        // it back after: the tiles are read beside the tree and the marks,
+        // and copying thousands of them, crumbs and all, ran on every
+        // pointer move.
+        let cache = if self.layout().is_some() {
+            self.cache.take()
+        } else {
+            None
+        };
+        let Some(cache) = cache else {
             return Mosaic {
                 view,
                 ..Mosaic::default()
             };
         };
+        let tiles = &cache.tiles;
 
         // Hue comes from the node's kind; lightness from its depth in this
         // view, so the first level always reads as the first level.
         let age = self.color_mode == ColorMode::Age;
         let now = self.scanned_at;
+        let now_unix = disktree_scanner::unix_now();
+        let refresh_mode = self.refresh_mode();
         let mut decorations = Vec::with_capacity(tiles.len());
-        let mut labels = Vec::new();
-        for tile in &tiles {
+        let mut slots: Vec<LabelSlot<'_>> = Vec::new();
+        let now_instant = Instant::now();
+        let current_area = self.treemap_size.get();
+        let viewport_resized = current_area != self.last_treemap_size;
+        self.last_treemap_size = current_area;
+        if viewport_resized || self.transition.is_some() {
+            self.tile_rects.clear();
+        }
+        let mut tile_fades = std::mem::take(&mut self.tile_fades);
+        let mut tile_rects = std::mem::take(&mut self.tile_rects);
+        let mut visible_fade_keys = FxHashSet::default();
+        for tile in tiles {
             let crumbs = tile.crumbs();
             let node = match &tile.kind {
                 TileKind::Node { crumbs } => self.node_at(crumbs),
@@ -2366,11 +4187,28 @@ impl Disktree {
                         (now - node.map_or(now, |n| n.modified)) / 86_400;
                     crate::palette::age_bucket(days)
                 });
-            let filtered = match self.matches.as_deref().map(|m| m.keep(crumbs))
-            {
+            let filtered = match self.find.matches().map(|m| m.keep(crumbs)) {
                 None | Some(Some(Keep::Whole)) => Filtered::Shown,
                 Some(Some(Keep::Partial { .. })) => Filtered::Holds,
                 Some(None) => Filtered::Out,
+            };
+            let freshness =
+                self.tile_freshness_at(crumbs, now_unix, refresh_mode);
+            let target_fade = freshness.fade_amount();
+            let node_path = match &tile.kind {
+                TileKind::Node { crumbs } => self.path_at(crumbs),
+                TileKind::Others { .. } => None,
+            };
+            let freshness_fade = if let Some(path) = &node_path {
+                visible_fade_keys.insert(path.clone());
+                sample_tile_fade(
+                    &mut tile_fades,
+                    path.clone(),
+                    target_fade,
+                    now_instant,
+                )
+            } else {
+                target_fade
             };
             let is_marked = marked.contains(crumbs);
             // Everything inside a marked directory goes with it, so it is
@@ -2378,13 +4216,22 @@ impl Disktree {
             let is_covered = !marked.is_empty()
                 && (1..crumbs.len())
                     .any(|length| marked.contains(&crumbs[..length]));
+            let rect = if self.transition.is_some() {
+                self.animated_rect(tile.rect)
+            } else if let Some(path) = node_path {
+                sample_tile_rect(&mut tile_rects, path, tile.rect, now_instant)
+            } else {
+                tile.rect
+            };
             decorations.push(TileDeco {
-                rect: self.animated_rect(tile.rect),
+                rect,
                 depth: tile.depth,
                 category,
                 age_bucket,
                 reclaimable: node.is_some_and(|n| n.reclaim.is_some()),
                 filtered,
+                freshness,
+                freshness_fade,
                 unreadable: node.is_some_and(|n| n.read_error),
                 marked: is_marked,
                 covered: is_covered,
@@ -2394,57 +4241,118 @@ impl Disktree {
 
             // Labels are chosen in screen space: zooming in makes room for more
             // of them, which is the point of zooming in.
-            let drawn = self.animated_rect(tile.rect);
-            let screen = view.project(
-                tile.header
-                    .map_or(drawn, |header| self.animated_rect(header)),
-            );
+            let header = tile.header.map(|header| {
+                if self.transition.is_some() {
+                    self.animated_rect(header)
+                } else {
+                    Rect::new(
+                        rect.x + (header.x - tile.rect.x),
+                        rect.y + (header.y - tile.rect.y),
+                        rect.w.min(header.w),
+                        rect.h.min(header.h),
+                    )
+                }
+            });
+            let screen = view.project(header.unwrap_or(rect));
             if screen.w < LABEL_MIN_W_REMS * self.rem
                 || screen.h < LABEL_MIN_H_REMS * self.rem
             {
                 continue;
             }
-            match &tile.kind {
-                TileKind::Node { crumbs } => {
-                    let Some(node) = self.node_at(crumbs) else {
+            let (others, dim) = match &tile.kind {
+                TileKind::Node { .. } => {
+                    if node.is_none() {
                         continue;
-                    };
-                    labels.push(Label {
-                        text: node.name.to_string(),
-                        rect: self.animated_rect(tile.rect),
-                        header: tile
-                            .header
-                            .map(|header| self.animated_rect(header)),
-                        depth: tile.depth,
-                        dim: filtered == Filtered::Out,
-                        marked: is_marked || is_covered,
-                        size_text: crate::widgets::short_value(node, metric),
-                    });
+                    }
+                    (0, filtered == Filtered::Out)
                 }
-                TileKind::Others { count, .. } => labels.push(Label {
-                    text: t!(cx, "+{0} more", count),
-                    rect: self.animated_rect(tile.rect),
-                    header: None,
-                    depth: tile.depth,
-                    dim: self.matches.is_some(),
-                    marked: false,
-                    size_text: String::new(),
-                }),
-            }
+                TileKind::Others { count, .. } => {
+                    (*count, self.find.matches().is_some())
+                }
+            };
+            slots.push(LabelSlot {
+                node,
+                others,
+                rect,
+                header,
+                depth: tile.depth,
+                dim,
+                // The merged tail is never marked: its crumbs are its
+                // parent's, and a mark there is drawn on the parent.
+                marked: node.is_some() && (is_marked || is_covered),
+            });
         }
+        tile_fades.retain(|path, fade| {
+            visible_fade_keys.contains(path) || fade.is_running(now_instant)
+        });
+        tile_rects.retain(|path, anim| {
+            visible_fade_keys.contains(path) || anim.is_running(now_instant)
+        });
+        drop(visible_fade_keys);
 
-        labels.sort_by(|left, right| {
+        slots.sort_by(|left, right| {
             let left_area = left.rect.w * left.rect.h;
             let right_area = right.rect.w * right.rect.h;
             right_area.total_cmp(&left_area)
         });
-        labels.truncate(MAX_LABELS);
+        slots.truncate(MAX_LABELS);
+        // Text only for the labels that will be shaped: a deep view has
+        // thousands of tiles big enough for one, and a name and a size
+        // formatted for each was thrown away for all but `MAX_LABELS`.
+        let labels = slots
+            .into_iter()
+            .map(|slot| Label {
+                text: slot.node.map_or_else(
+                    || t!(cx, "+{0} more", slot.others),
+                    |node| node.name.to_string(),
+                ),
+                rect: slot.rect,
+                header: slot.header,
+                depth: slot.depth,
+                dim: slot.dim,
+                marked: slot.marked,
+                size_text: slot.node.map_or_else(String::new, |node| {
+                    crate::widgets::short_value(node, metric)
+                }),
+            })
+            .collect();
+        self.cache = Some(cache);
+        self.tile_fades = tile_fades;
+        self.tile_rects = tile_rects;
 
         Mosaic {
             tiles: decorations,
             labels,
             view,
         }
+    }
+
+    /// The marks as crumbs. Resolved when the marks or the tree change
+    /// rather than on every frame: each mark is a walk down the tree with
+    /// a search through a directory's entries at every level, and a frame
+    /// is drawn for every pointer move.
+    fn marked_crumbs(&mut self) -> Rc<FxHashSet<Vec<usize>>> {
+        let generation = self.marks.generation();
+        let tree = self.tree.as_ref().map(Arc::as_ptr);
+        if let Some(marked) = &self.marked
+            && marked.generation == generation
+            && marked.tree == tree
+        {
+            return Rc::clone(&marked.crumbs);
+        }
+        let crumbs: Rc<FxHashSet<Vec<usize>>> = Rc::new(
+            self.marks
+                .items()
+                .iter()
+                .filter_map(|item| self.crumbs_for_path(&item.path))
+                .collect(),
+        );
+        self.marked = Some(MarkedCrumbs {
+            generation,
+            tree,
+            crumbs: Rc::clone(&crumbs),
+        });
+        crumbs
     }
 
     /// Crumbs for an absolute path, if the tree still contains it.
@@ -2455,12 +4363,13 @@ impl Disktree {
     pub fn crumbs_for_path(&self, path: &Path) -> Option<Vec<usize>> {
         // The path is relative to the scanned root, so the walk starts there,
         // not at the directory currently drawn.
-        let relative = path.strip_prefix(&self.root_path).ok()?;
+        // Names are split by the scanned machine's rules, so a Unix host's
+        // `a\b` stays one name on a Windows client.
+        let relative = self.path_style().relative(&self.root_path, path)?;
         let tree = self.tree.clone()?;
         let mut node: &Node = &tree;
         let mut crumbs = Vec::new();
-        for component in relative.components() {
-            let name = component.as_os_str().to_string_lossy();
+        for name in relative {
             let index = node
                 .children
                 .iter()
@@ -2480,8 +4389,8 @@ impl Disktree {
         // A filter is about the directory it was typed in: above it, it
         // would hide everything beside that directory, so it lapses.
         if self
-            .matches
-            .as_ref()
+            .find
+            .matches()
             .is_some_and(|matches| !self.crumbs.starts_with(&matches.base))
         {
             self.clear_filter();
@@ -2502,8 +4411,7 @@ impl Disktree {
             let tree = self.tree.clone()?;
             let node = tree.resolve(&self.crumbs)?;
             let rect = Rect::new(0.0, 0.0, key.width, key.height);
-            let filter =
-                self.matches.as_deref().filter(|_| self.filter_applied);
+            let filter = self.find.matches().filter(|_| self.find.is_applied());
             let tiles = layout_filtered(
                 node,
                 &key.crumbs,
@@ -2608,15 +4516,23 @@ impl Disktree {
         let directory = self.current_path();
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
         self.options.metric = self.options.metric.toggled();
+        let style = self.path_style();
+        if let Some(tree) = &mut self.tree {
+            // Re-ranked in place: copying a disk's millions of nodes took
+            // seconds and held two trees at once. Only a search or a
+            // widening scan still reading the tree makes this a copy, and
+            // then whichever of them finishes last frees the old one.
+            disktree_core::tree::aggregate(
+                Arc::make_mut(tree),
+                self.options.metric,
+            );
+        }
         if let Some(tree) = &self.tree {
-            let mut tree = (**tree).clone();
-            disktree_core::tree::aggregate(&mut tree, self.options.metric);
-            discard(self.tree.replace(Arc::new(tree)));
-            let metric = self.options.metric;
             self.marks.refresh(
                 &self.root_path,
-                self.tree.as_ref().unwrap(),
-                metric,
+                tree,
+                self.options.metric,
+                style,
             );
         }
         self.crumbs = self.crumbs_for_path(&directory).unwrap_or_default();
@@ -2806,7 +4722,8 @@ impl Disktree {
                 } => {
                     if outcome.is_ok() {
                         self.run_summary.removed += 1;
-                        self.run_summary.bytes += bytes;
+                        self.run_summary.bytes =
+                            self.run_summary.bytes.saturating_add(bytes);
                     } else {
                         self.run_summary.failed += 1;
                     }
@@ -2828,6 +4745,20 @@ impl Disktree {
             self.run = None;
             self.marks.clear();
             self.screen = Screen::Done;
+            // Invalidate every removed path in the cache DB so the follow-up
+            // scan refreshes them immediately while keeping untouched siblings
+            // fast.
+            let removed: Vec<PathBuf> = self
+                .run_log
+                .iter()
+                .filter(|(_, outcome)| outcome.is_ok())
+                .map(|(path, _)| path.clone())
+                .collect();
+            if !removed.is_empty() {
+                let _ = self
+                    .scanner
+                    .invalidate(&disktree_scanner::HostKey::Local, &removed);
+            }
             // The tree on screen is now wrong; start over rather than leaving
             // numbers that include what was just removed.
             self.start_scan(cx);
@@ -2836,99 +4767,100 @@ impl Disktree {
         !finished
     }
 
-    /// Descend to a path found by the search field.
-    /// Recompute what the find text matches in the directory on screen.
-    ///
-    /// Off the UI thread: a whole disk is millions of names, a few hundred
-    /// milliseconds to search, and typing must not wait for it. Each
-    /// keystroke supersedes the search before it.
-    pub fn refresh_matches(&mut self, cx: &Context<'_, Self>) {
-        self.find_epoch += 1;
-        let epoch = self.find_epoch;
-        let needle = self.find.clone();
-        let Some(tree) =
-            self.tree.clone().filter(|_| !needle.trim().is_empty())
-        else {
-            self.matches = None;
-            self.filter_applied = false;
-            self.finding = false;
-            self.filter_epoch += 1;
-            return;
-        };
-        self.finding = true;
-        let base = self.crumbs.clone();
-        let task = cx.background_executor().spawn(async move {
-            tree.resolve(&base)
-                .and_then(|node| filter(node, &base, &needle))
-        });
-        cx.spawn(async move |this, cx| {
-            let found = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if epoch != this.find_epoch {
-                    return;
-                }
-                this.finding = false;
-                this.matches = found.map(Arc::new);
-                this.filter_epoch += 1;
-                if std::mem::take(&mut this.apply_pending) {
-                    this.apply_filter(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    /// Drive the pure [`find_machine`] and execute any emitted effects.
+    fn step_find(
+        &mut self,
+        event: find_machine::Event,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let state = std::mem::take(&mut self.find);
+        let (next, effects) = find_machine::step(state, event);
+        self.find = next;
+        for effect in effects {
+            self.perform_find(effect, cx);
+        }
     }
 
-    /// Enter in the find field: lay out only the matches, with the largest
-    /// selected so Space marks it.
-    pub fn apply_filter(&mut self, cx: &mut Context<'_, Self>) {
-        self.find_open = false;
-        if self.finding {
-            self.apply_pending = true;
-            return;
+    fn perform_find(
+        &mut self,
+        effect: find_machine::Effect,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match effect {
+            find_machine::Effect::StartSearch { epoch, query } => {
+                let Some(tree) = self.tree.clone() else {
+                    self.step_find(
+                        find_machine::Event::SearchFinished {
+                            epoch,
+                            found: None,
+                        },
+                        cx,
+                    );
+                    return;
+                };
+                let base = self.crumbs.clone();
+                let task = cx.background_executor().spawn(async move {
+                    tree.resolve(&base)
+                        .and_then(|node| filter(node, &base, &query))
+                });
+                cx.spawn(async move |this, cx| {
+                    let found = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.step_find(
+                            find_machine::Event::SearchFinished {
+                                epoch,
+                                found: found.map(Arc::new),
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            find_machine::Effect::SelectBestMatch(matches) => {
+                self.view = View::IDENTITY;
+                self.transition = None;
+                self.forget_hover();
+                self.pointer_active = false;
+                let tree = self.tree.clone();
+                self.selected = matches
+                    .keep
+                    .iter()
+                    .filter(|(_, keep)| **keep == Keep::Whole)
+                    .filter_map(|(crumbs, _)| {
+                        let node = tree.as_deref()?.resolve(crumbs)?;
+                        Some((node.bytes, crumbs))
+                    })
+                    .max_by_key(|(bytes, _)| *bytes)
+                    .map(|(_, crumbs)| crumbs.clone());
+            }
+            find_machine::Effect::WarnNoMatches(needle) => {
+                self.notice = Some((
+                    format!("nothing here matches {needle}"),
+                    Status::Warning,
+                ));
+            }
+            find_machine::Effect::ClearNotice => {
+                self.notice = None;
+            }
+            find_machine::Effect::InvalidateLayout => {
+                self.filter_epoch += 1;
+            }
         }
-        let Some(matches) = self.matches.clone() else {
-            return;
-        };
-        if matches.count == 0 {
-            self.notice = Some((
-                t!(cx, "nothing here matches {0}", matches.needle),
-                Status::Warning,
-            ));
-            cx.notify();
-            return;
-        }
-        self.filter_applied = true;
-        self.filter_epoch += 1;
-        self.view = View::IDENTITY;
-        self.transition = None;
-        self.forget_hover();
-        self.pointer_active = false;
-        let tree = self.tree.clone();
-        self.selected = matches
-            .keep
-            .iter()
-            .filter(|(_, keep)| **keep == Keep::Whole)
-            .filter_map(|(crumbs, _)| {
-                let node = tree.as_deref()?.resolve(crumbs)?;
-                Some((node.bytes, crumbs))
-            })
-            .max_by_key(|(bytes, _)| *bytes)
-            .map(|(_, crumbs)| crumbs.clone());
-        self.notice = None;
-        cx.notify();
     }
 
     /// Drop the find text and the filter with it.
     pub fn clear_filter(&mut self) {
-        self.find_epoch += 1;
-        self.finding = false;
-        self.apply_pending = false;
-        self.find.clear();
-        self.find_open = false;
-        self.matches = None;
-        self.filter_applied = false;
-        self.filter_epoch += 1;
+        let state = std::mem::take(&mut self.find);
+        let (next, effects) =
+            find_machine::step(state, find_machine::Event::Clear);
+        self.find = next;
+        for effect in effects {
+            if matches!(effect, find_machine::Effect::InvalidateLayout) {
+                self.filter_epoch += 1;
+            }
+        }
     }
 
     // ── input ───────────────────────────────────────────────────────────
@@ -2951,10 +4883,11 @@ impl Disktree {
             && !self.volumes_open
     }
 
-    /// Ask for a directory and scan it: an app opened from the Dock has no
-    /// command line to name one.
+    /// Ask for a local directory and scan it: an app opened from the launcher
+    /// or Dock has no command line to name one, and this also switches back
+    /// from an SSH session cleanly.
     pub fn open_folder(&self, cx: &Context<'_, Self>) {
-        if self.remote.is_some() {
+        if !self.can_start_over() {
             return;
         }
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -2972,11 +4905,16 @@ impl Disktree {
             };
             // Canonical, like a root from the command line, so a later
             // widening recognises this tree in the wider walk.
-            let path = path.canonicalize().unwrap_or(path);
+            let path = dunce::canonicalize(&path).unwrap_or(path);
             // The panel does not block the window: the review list or a
             // removal may have started while it was open.
             let _ = this.update(cx, |this, cx| {
                 if this.can_start_over() {
+                    if this.remote.is_some() {
+                        this.clear_machine_state(true);
+                        this.remote = None;
+                    }
+                    this.awaiting_root = false;
                     this.set_root(path, cx);
                 }
             });
@@ -3094,13 +5032,23 @@ impl Disktree {
             cx.notify();
             return;
         }
-        let mut prompt = if self.remote.is_some() {
+        let mut prompt = if let Some(host) = &self.remote {
+            let fallback_identity;
+            let identity = if let Some(id) = self.remote_identity.as_ref() {
+                Some(id)
+            } else {
+                fallback_identity = disktree_core::identity::HostIdentity {
+                    hostname: host.clone(),
+                    machine_id: None,
+                };
+                Some(&fallback_identity)
+            };
             disktree_core::export::agent_prompt_for(
                 &plan.targets,
                 &self.root_path,
                 self.space,
                 &self.remote_platform,
-                self.remote_identity.as_ref(),
+                identity,
             )
         } else {
             disktree_core::export::agent_prompt(
@@ -3150,11 +5098,7 @@ impl Disktree {
         // GPUI's reveal cannot report failure, so check what it can't.
         if std::fs::symlink_metadata(&path).is_err() {
             self.notice = Some((
-                t!(
-                    cx,
-                    "{0} is no longer on disk",
-                    crate::marks::display_path(&path, self.home.as_deref())
-                ),
+                t!(cx, "{0} is no longer on disk", self.display_path(&path)),
                 Status::Warning,
             ));
             cx.notify();
@@ -3221,9 +5165,6 @@ impl Disktree {
         if self.crumb_menu.is_some() && self.on_menu_key(key, cx) {
             return;
         }
-        if self.power_menu.is_some() && self.on_power_key(key, cx) {
-            return;
-        }
 
         if self.show_help {
             if matches!(key, "escape" | "?" | "/" | "q") {
@@ -3236,13 +5177,12 @@ impl Disktree {
         // The search field takes the keyboard while it is open. It is a field
         // of three keys on purpose: no editor state to keep in sync with the
         // tree, and Escape always means "give the keyboard back".
-        if self.screen == Screen::Explore && self.find_open {
+        if self.screen == Screen::Explore && self.find.is_editing() {
             match key {
-                "escape" => self.clear_filter(),
-                "enter" => self.apply_filter(cx),
+                "escape" => self.step_find(find_machine::Event::Clear, cx),
+                "enter" => self.step_find(find_machine::Event::Submit, cx),
                 "backspace" => {
-                    self.find.pop();
-                    self.refresh_matches(cx);
+                    self.step_find(find_machine::Event::Backspace, cx);
                 }
                 _ => {
                     // Some platforms report only `key` for a character and
@@ -3254,8 +5194,10 @@ impl Disktree {
                         .as_deref()
                         .unwrap_or(event.keystroke.key.as_str());
                     if !control && typed.chars().count() == 1 {
-                        self.find.push_str(typed);
-                        self.refresh_matches(cx);
+                        self.step_find(
+                            find_machine::Event::PushText(typed.to_owned()),
+                            cx,
+                        );
                     }
                 }
             }
@@ -3318,7 +5260,7 @@ impl Disktree {
         }
         match key {
             "/" | "s" if !control => {
-                self.find_open = true;
+                self.step_find(find_machine::Event::Open, cx);
                 cx.notify();
             }
             "enter" => self.descend(cx),
@@ -3334,8 +5276,11 @@ impl Disktree {
             }
             "backspace" | "u" if !control => self.ascend(cx),
             // A filter is the first thing Escape takes away.
-            "escape" if self.matches.is_some() => self.clear_filter(),
-            "escape" if self.scan.is_some() || self.remote_scan.is_some() => {
+            "escape" if self.find.matches().is_some() => {
+                self.step_find(find_machine::Event::Clear, cx);
+                cx.notify();
+            }
+            "escape" if self.is_indexing() => {
                 self.cancel_scan(cx);
             }
             "escape" => {
@@ -3385,17 +5330,11 @@ impl Disktree {
             "t" if !control => {
                 self.set_mode((self.mode_index() + 1) % 3, cx);
             }
-            "r" if !control => self.start_scan(cx),
+            "r" if !control => self.refresh_scan(cx),
             "g" if !control => self.go_to_disk(cx),
             "v" if !control && !shift => self.open_volumes(cx),
-            "i" if !control => {
-                self.options.include_hidden = !self.options.include_hidden;
-                self.start_scan(cx);
-            }
-            "d" if !control => {
-                self.options.apparent_size = !self.options.apparent_size;
-                self.start_scan(cx);
-            }
+            "i" if !control => self.toggle_hidden(cx),
+            "d" if !control => self.toggle_apparent_size(cx),
             "p" if !control => {
                 self.show_selection = !self.show_selection;
                 cx.notify();
@@ -3584,8 +5523,10 @@ impl Disktree {
         }
         if event.modifiers.shift {
             // Pan instead of zoom, for looking around a magnified view.
-            self.view.origin_y =
-                (self.view.origin_y - lines * 40.0 / self.view.scale).max(0.0);
+            // Clamped at both ends, as zooming is: stopping only at the
+            // top let the mosaic be scrolled off the bottom of the view.
+            self.view.origin_y -= lines * 40.0 / self.view.scale;
+            self.view = self.view.clamped(self.treemap_size.get());
             cx.notify();
             return;
         }
@@ -3603,8 +5544,163 @@ impl Disktree {
                 self.transition = None;
             }
         }
+        self.tick_freshness_fades(window);
     }
 
+    /// Plain-language explanation of active scan work for the unified sidebar
+    /// status card (`(heading, why)`).
+    #[must_use]
+    pub fn scan_activity_summary(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(String, String)> {
+        let active = self.active_scan.as_ref()?;
+        let has_tree = self.tree.is_some();
+        match active {
+            ActiveScan::Remote { intent, .. } => {
+                let host = self.remote.as_deref().unwrap_or("remote");
+                let stage = self.remote_progress.stage;
+                let (heading, why) = match intent {
+                    ScanIntent::Refresh { forced: true, .. } => (
+                        t!(cx, "Rescanning {0}", host),
+                        t!(cx, "Rescanning on request — keep browsing").into(),
+                    ),
+                    ScanIntent::Refresh { forced: false, .. } => (
+                        t!(cx, "Refreshing {0}", host),
+                        t!(cx, "Updating stale cache — keep browsing").into(),
+                    ),
+                    ScanIntent::Widening { .. } => (
+                        t!(cx, "Expanding {0}", host),
+                        t!(cx, "Reading parent folder — keep browsing").into(),
+                    ),
+                    ScanIntent::Initial if has_tree => (
+                        t!(cx, "Updating {0}", host),
+                        t!(cx, "Filling remaining folders — keep browsing")
+                            .into(),
+                    ),
+                    ScanIntent::Initial => (
+                        t!(cx, "Scanning {0}", host),
+                        if stage
+                            == disktree_core::remote_progress::Stage::Indexing
+                        {
+                            t!(cx, "Building initial index — preview is provisional")
+                                .into()
+                        } else {
+                            t!(cx, stage.label()).to_owned()
+                        },
+                    ),
+                };
+                Some((heading, why))
+            }
+            ActiveScan::Local { intent, .. } => Some(match intent {
+                ScanIntent::Refresh { forced: true, .. } => (
+                    t!(cx, "Rescanning").into(),
+                    t!(cx, "Rescanning on request — keep browsing").into(),
+                ),
+                ScanIntent::Refresh { forced: false, .. } => (
+                    t!(cx, "Refreshing cache").into(),
+                    t!(cx, "Updating folders >15m old — keep browsing").into(),
+                ),
+                ScanIntent::Widening { .. } => (
+                    t!(cx, "Expanding scan").into(),
+                    t!(cx, "Reading parent folder — keep browsing").into(),
+                ),
+                ScanIntent::Initial if has_tree => (
+                    t!(cx, "Updating").into(),
+                    t!(cx, "Filling remaining folders — keep browsing").into(),
+                ),
+                ScanIntent::Initial => (
+                    t!(cx, "Scanning").into(),
+                    t!(cx, "Building initial index — preview is provisional")
+                        .into(),
+                ),
+            }),
+        }
+    }
+
+    /// Keep animation frames flowing while any tile is mid-fade or mid-glide
+    /// after a freshness/layout change (200 ms ease-out), then stop cleanly at
+    /// 0% idle CPU.
+    pub fn tick_freshness_fades(&self, window: &Window) {
+        let now = Instant::now();
+        if self.tile_fades.values().any(|fade| fade.is_running(now))
+            || self.tile_rects.values().any(|anim| anim.is_running(now))
+        {
+            window.request_animation_frame();
+        }
+    }
+}
+
+/// Splice a remote `SubtreePatch` rooted at `parts` (relative path
+/// components beneath the scanned root) directly into `root`, keeping its
+/// original node name intact.
+fn splice_node_by_names(
+    root: &mut Node,
+    parts: &[String],
+    mut replacement: Node,
+) -> bool {
+    if parts.is_empty() {
+        replacement.name = root.name.clone();
+        *root = replacement;
+        return true;
+    }
+    let mut cur = root;
+    for part in parts {
+        let Some(next) = cur
+            .children
+            .iter_mut()
+            .find(|child| child.name.as_ref() == part.as_str())
+        else {
+            return false;
+        };
+        cur = next;
+    }
+    replacement.name = cur.name.clone();
+    *cur = replacement;
+    true
+}
+
+fn sample_tile_rect(
+    tile_rects: &mut FxHashMap<PathBuf, TileRectAnim>,
+    path: PathBuf,
+    target: Rect,
+    now: Instant,
+) -> Rect {
+    if let Some(anim) = tile_rects.get_mut(&path) {
+        if !TileRectAnim::rects_close(anim.target, target) {
+            let current = anim.value(now);
+            anim.from = current;
+            anim.target = target;
+            anim.started = now;
+        }
+        anim.value(now)
+    } else {
+        tile_rects.insert(path, TileRectAnim::settled(target, now));
+        target
+    }
+}
+
+fn sample_tile_fade(
+    tile_fades: &mut FxHashMap<PathBuf, TileFade>,
+    path: PathBuf,
+    target: f32,
+    now: Instant,
+) -> f32 {
+    if let Some(fade) = tile_fades.get_mut(&path) {
+        if (fade.target - target).abs() >= f32::EPSILON {
+            let current = fade.value(now);
+            fade.from = current;
+            fade.target = target;
+            fade.started = now;
+        }
+        fade.value(now)
+    } else {
+        tile_fades.insert(path, TileFade::settled(target, now));
+        target
+    }
+}
+
+impl Disktree {
     /// A tile's rectangle for this frame: mid-transition it is on its way from
     /// where it was to where it is.
     fn animated_rect(&self, rect: Rect) -> Rect {
@@ -3691,6 +5787,20 @@ pub struct Label {
     pub size_text: String,
 }
 
+/// A label a tile has room for, before its text is made: only the
+/// [`MAX_LABELS`] largest get any.
+struct LabelSlot<'a> {
+    /// The tile's node; `None` for the merged tail.
+    node: Option<&'a Node>,
+    /// How many entries a merged tail stands for.
+    others: usize,
+    rect: Rect,
+    header: Option<Rect>,
+    depth: u32,
+    dim: bool,
+    marked: bool,
+}
+
 /// How many labels one frame will shape.
 const MAX_LABELS: usize = 150;
 
@@ -3701,8 +5811,8 @@ const HEADER_REMS: f32 = 1.375;
 const HEADER_INNER_REMS: f32 = 1.0;
 
 /// A trail step's label: the directory's own name, or `/` for the root.
-fn crumb_label(path: &Path) -> String {
-    path.file_name().map_or_else(
+fn crumb_label(path: &Path, style: PathStyle) -> String {
+    style.file_name(path).map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
@@ -3722,18 +5832,10 @@ impl Disktree {
         cx.notify();
         // While a widening scan runs, the wider root is where this window
         // ends up, and the drive the offer is about: reopening the folder
-        // still on screen would walk it again. `scan_root` equals
-        // `root_path` for any other scan, and is stale once none runs.
-        let root = if self.scan.is_some() {
-            &self.scan_root
-        } else {
-            &self.root_path
-        };
-        let mut args =
+        // still on screen would walk it again.
+        let root = self.widening_target().unwrap_or(&self.root_path);
+        let args =
             restart_args(&self.options, self.layout_options.max_depth, root);
-        if let Some(preset) = self.power_choice {
-            args.extend(["--power-efficiency".into(), preset.key().into()]);
-        }
         // Off the UI thread: the prompt runs its own message loop, which
         // would re-enter this window while it is still being handled.
         let restart = cx.background_executor().spawn(async move {
@@ -3779,25 +5881,10 @@ pub fn restart_args(
     if options.metric == Metric::Files {
         args.push("files".into());
     }
-    args.push("--scan-threads".into());
-    args.push(options.threads.max_threads.to_string().into());
-    args.push(if options.threads.adaptive {
-        "--adaptive-threads".into()
-    } else {
-        "--fixed-threads".into()
-    });
-    args.push("--thread-throughput-percent".into());
-    args.push(
-        format!("{:.0}", options.threads.retained_throughput * 100.0).into(),
-    );
-    args.push("--thread-system-cpu-percent".into());
-    args.push(
-        format!(
-            "{:.0}",
-            options.threads.system_cpu_limit.unwrap_or(0.0) * 100.0
-        )
-        .into(),
-    );
+    if let Some(threads) = options.threads {
+        args.push("--scan-threads".into());
+        args.push(threads.to_string().into());
+    }
     args.push("--depth".into());
     args.push(depth.to_string().into());
     args.push(root.as_os_str().to_owned());
@@ -3811,6 +5898,22 @@ pub fn now_seconds() -> i64 {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+/// Expand a leading `~` or `~/` against the local home directory.
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) =
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 /// Let go of a tree off the UI thread: freeing a disk's millions of nodes
@@ -3865,10 +5968,7 @@ impl Render for Disktree {
                 self.remote.as_ref().map_or_else(String::new, |host| {
                     t!(cx, " · {0} · read-only", host)
                 }),
-                crate::marks::display_path(
-                    &self.current_path(),
-                    self.home.as_deref()
-                )
+                self.display_path(&self.current_path())
             )
         };
         if title != self.window_title {
@@ -3999,5 +6099,194 @@ mod tests {
                 .offset(&from, &Rect::new(200.0, 160.0, 20.0, 20.0))
                 > 0.0
         );
+    }
+
+    #[test]
+    fn find_machine_ignores_stale_epochs_and_applies_pending_submit() {
+        use find_machine::{Effect, Event, Phase, State, step};
+
+        let sample_matches = |needle: &str, count: usize| {
+            Arc::new(disktree_core::filter::Matches {
+                needle: needle.to_owned(),
+                base: Vec::new(),
+                keep: FxHashMap::default(),
+                count,
+                bytes: count as u64 * 100,
+                files: count as u64,
+            })
+        };
+
+        let (state, effects) = step(State::default(), Event::Open);
+        assert!(state.is_editing());
+        assert!(effects.is_empty());
+
+        let (state, effects) = step(state, Event::PushText("b".into()));
+        let epoch_b = state.epoch;
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartSearch { epoch, query }] if *epoch == epoch_b && query == "b"
+        ));
+
+        let (state, effects) = step(state, Event::PushText("lob".into()));
+        let epoch_blob = state.epoch;
+        assert!(epoch_blob > epoch_b);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartSearch { epoch, query }] if *epoch == epoch_blob && query == "blob"
+        ));
+
+        // Enter before the search lands enters Applying.
+        let (state, effects) = step(state, Event::Submit);
+        assert!(matches!(state.phase, Phase::Applying { .. }));
+        assert!(effects.is_empty());
+
+        // Stale completion for "b" is ignored.
+        let (state, effects) = step(
+            state,
+            Event::SearchFinished {
+                epoch: epoch_b,
+                found: Some(sample_matches("b", 9)),
+            },
+        );
+        assert!(matches!(state.phase, Phase::Applying { .. }));
+        assert!(effects.is_empty());
+
+        // Current completion for "blob" transitions straight to Applied.
+        let (state, effects) = step(
+            state,
+            Event::SearchFinished {
+                epoch: epoch_blob,
+                found: Some(sample_matches("blob", 2)),
+            },
+        );
+        assert!(state.is_applied());
+        assert_eq!(state.matches().map(|m| m.count), Some(2));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SelectBestMatch(_)))
+        );
+
+        // Clear resets to Closed and invalidates the epoch.
+        let (state, effects) = step(state, Event::Clear);
+        assert!(matches!(state.phase, Phase::Closed));
+        assert!(state.epoch > epoch_blob);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::InvalidateLayout))
+        );
+    }
+
+    #[test]
+    fn discovery_machine_rejects_stale_local_completion_after_remote_error() {
+        use discovery_machine::{Effect, Event, Phase, State, step};
+
+        let (state, effects) = step(State::default(), Event::StartLocal);
+        let local_epoch = state.epoch;
+        assert!(state.is_loading());
+        assert_eq!(
+            effects,
+            vec![Effect::SpawnLocalListing { epoch: local_epoch }]
+        );
+
+        let (state, effects) = step(
+            state,
+            Event::StartRemote {
+                host: "-bad".into(),
+            },
+        );
+        let remote_epoch = state.epoch;
+        assert!(remote_epoch > local_epoch);
+        assert_eq!(
+            effects,
+            vec![Effect::DiscoverRemote {
+                epoch: remote_epoch,
+                host: "-bad".into(),
+            }]
+        );
+
+        let (state, effects) = step(
+            state,
+            Event::Completed {
+                epoch: remote_epoch,
+                outcome: Err("invalid SSH".into()),
+            },
+        );
+        assert_eq!(state.error(), Some("invalid SSH"));
+        assert!(effects.is_empty());
+
+        // Late local completion cannot overwrite the remote error.
+        let (state, effects) = step(
+            state,
+            Event::Completed {
+                epoch: local_epoch,
+                outcome: Ok(()),
+            },
+        );
+        assert_eq!(state.error(), Some("invalid SSH"));
+        assert!(effects.is_empty());
+
+        let (state, effects) = step(state, Event::Reset);
+        assert!(matches!(state.phase, Phase::Idle));
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn tile_fade_eases_smoothly_over_200ms() {
+        let start = Instant::now();
+        let fade = TileFade {
+            from: 0.28,
+            target: 0.0,
+            started: start,
+        };
+        assert!((fade.value(start) - 0.28).abs() < 1e-5);
+        assert!(fade.is_running(start));
+        let mid = fade.value(start + Duration::from_millis(100));
+        assert!(
+            mid > 0.0 && mid < 0.28,
+            "expected smooth mid fade, got {mid}"
+        );
+        let done = fade.value(start + Duration::from_millis(200));
+        assert!(done.abs() < 1e-5);
+        assert!(!fade.is_running(start + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn tile_rect_glides_smoothly_over_200ms() {
+        let start = Instant::now();
+        let anim = TileRectAnim {
+            from: Rect::new(0.0, 0.0, 100.0, 100.0),
+            target: Rect::new(50.0, 20.0, 200.0, 140.0),
+            started: start,
+        };
+        assert!(anim.is_running(start));
+        let mid = anim.value(start + Duration::from_millis(100));
+        assert!(mid.x > 0.0 && mid.x < 50.0);
+        assert!(mid.w > 100.0 && mid.w < 200.0);
+        let done = anim.value(start + Duration::from_millis(200));
+        assert!((done.x - 50.0).abs() < 1e-3);
+        assert!((done.w - 200.0).abs() < 1e-3);
+        assert!(!anim.is_running(start + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn ssh_hosts_record_deduplicates_mru_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disktree/ssh-hosts");
+        let mut hosts = Vec::new();
+        assert!(ssh_hosts::record(&mut hosts, "dev"));
+        assert!(ssh_hosts::record(&mut hosts, "user@prod"));
+        assert!(ssh_hosts::record(&mut hosts, "dev"));
+        assert!(!ssh_hosts::record(&mut hosts, "dev"));
+        assert!(!ssh_hosts::record(&mut hosts, "-oProxyCommand=bad"));
+        assert_eq!(hosts, vec!["dev", "user@prod"]);
+
+        ssh_hosts::save_to(&path, &hosts);
+        assert_eq!(ssh_hosts::load_from(&path), vec!["dev", "user@prod"]);
+
+        assert!(ssh_hosts::remove(&mut hosts, "user@prod"));
+        ssh_hosts::save_to(&path, &hosts);
+        assert_eq!(ssh_hosts::load_from(&path), vec!["dev"]);
     }
 }

@@ -17,7 +17,6 @@ mod git;
 mod i18n;
 mod marks;
 mod palette;
-mod power;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -49,7 +48,6 @@ struct Args {
     choose_root: bool,
     options: ScanOptions,
     depth: u32,
-    power: Option<power::PowerEfficiency>,
 }
 
 const USAGE: &str = "\
@@ -59,20 +57,21 @@ usage: disktree [OPTIONS] [PATH]
        disktree ssh HOST [OPTIONS] [PATH]
        disktree extract-scanner ARCH OUTPUT
 
-Linux packaged builds deploy an embedded static scanner over SSH on demand.
-Unbundled development builds need disktree-scan on the remote PATH or in
+Linux packaged builds deploy an embedded static disktree-cli over SSH on demand.
+Unbundled development builds need disktree-cli on the remote PATH or in
 ~/.local/bin. ARCH for extraction is x86_64 or aarch64.
 SSH uses your config, keys and agent; password prompts use the terminal.
 Remote sessions are read-only: mark, export list/prompt/delete script.
 Use --check with ssh to deploy and scan without opening a window.
 
 arguments:
-  PATH              explicit directory to scan; omitted opens root selection
+  PATH              directory to scan (default: your home directory)
 
-Without PATH, choose this computer or SSH, then a mount or directory.
-No scan starts before explicit acceptance. Nested mounts are excluded.
-With PATH the window scans it directly, largest first. Space marks the
-selected tile, Enter opens it, c reviews the marked list, ? lists every key.
+Without PATH, disktree scans your home directory directly, largest first.
+Press v (or click the source button) to switch folders, disks, or an SSH host.
+With `disktree ssh HOST` and no PATH, root selection opens for that host.
+Space marks the selected tile, Enter opens it, c reviews the marked list,
+? lists every key.
 
 options:
   -a, --apparent-size   measure apparent length instead of allocated blocks
@@ -82,17 +81,8 @@ options:
   -X, --cross-filesystems
                         also measure other disks, network shares and pseudo
                         filesystems mounted below PATH (local only; off by default)
-  -d, --depth N         how many levels to draw at once (1-6, default 3)
-      --power-efficiency PRESET
-                        miser, balanced (default), aggressive, drain-my-battery
-      --scan-threads N  fixed scan workers, capped by available CPU count
-      --adaptive-threads
-                        experimental adaptive admission (opt-in)
-      --fixed-threads   disable adaptive admission and CPU governor
-      --thread-throughput-percent N
-                        retain this percent of sampled initial throughput (80)
-      --thread-system-cpu-percent N
-                        best-effort host CPU budget; 0 disables it (80)
+  -d, --depth N         how many levels to draw at once (1-6, default 4)
+      --scan-threads N  fixed scan workers (default: automatic heuristic)
       --metric files    rank by file count instead of bytes
   -h, --help            show this help
 ";
@@ -110,16 +100,7 @@ fn run() -> Result<()> {
     if extract_scanner()? {
         return Ok(());
     }
-    let saved = power::settings_path()
-        .map_or_else(
-            || Ok(power::PowerEfficiency::default()),
-            |path| power::load(&path),
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("Cannot load Power Efficiency: {error}; using Balanced");
-            power::PowerEfficiency::default()
-        });
-    let args = parse_args_with_power(std::env::args_os().skip(1), saved)?;
+    let args = parse_args(std::env::args_os().skip(1))?;
 
     if args.check {
         let host = args
@@ -178,11 +159,14 @@ fn run() -> Result<()> {
     let root = args.root.clone();
     let depth = args.depth;
     let title_root = root.clone();
+    let title_style =
+        disktree_core::path_style::PathStyle::of(args.remote.is_some());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_omarchy::init(cx);
+            appearance::follow_desktop_face(cx);
             let language = i18n::settings_path()
                 .map_or_else(
                     || Ok(i18n::Language::default()),
@@ -201,7 +185,7 @@ fn run() -> Result<()> {
             if native_look {
                 appearance::apply(cx.window_appearance(), cx);
             }
-            let options = args.options.clone();
+            let options = args.options;
             let root_for_app = root.clone();
             let window = cx
                 .open_window(
@@ -219,6 +203,7 @@ fn run() -> Result<()> {
                                     marks::display_path(
                                         &title_root,
                                         home.as_deref(),
+                                        title_style,
                                     )
                                 )
                                 .into(),
@@ -241,9 +226,9 @@ fn run() -> Result<()> {
                             appearance::follow(window);
                         }
                         cx.new(|cx| {
-                            let mut app = if args.choose_root {
+                            if args.choose_root {
                                 Disktree::choose(
-                                    options.clone(),
+                                    options,
                                     depth,
                                     args.remote.clone(),
                                     cx,
@@ -251,15 +236,13 @@ fn run() -> Result<()> {
                             } else {
                                 Disktree::open(
                                     root_for_app.clone(),
-                                    options.clone(),
+                                    options,
                                     depth,
                                     args.remote.clone(),
                                     args.remote_disk,
                                     cx,
                                 )
-                            };
-                            app.power_choice = args.power;
-                            app
+                            }
                         })
                     },
                 )
@@ -308,22 +291,10 @@ fn extract_scanner() -> Result<bool> {
 }
 
 /// Read the command line, program name already skipped.
-#[cfg(test)]
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
-    parse_args_with_power(args, power::PowerEfficiency::default())
-}
-
-fn parse_args_with_power(
-    args: impl Iterator<Item = std::ffi::OsString>,
-    preset: power::PowerEfficiency,
-) -> Result<Args> {
     let mut root: Option<PathBuf> = None;
-    let mut options = ScanOptions {
-        threads: preset.policy(power::cpu_threads()),
-        ..ScanOptions::default()
-    };
-    let mut power = Some(preset);
-    let mut depth = 3_u32;
+    let mut options = ScanOptions::default();
+    let mut depth = 4_u32;
     let mut disk = false;
     // `std::env::args` panics on a name that is not Unicode, and a path is
     // any name: a restart as administrator hands the root back exactly as
@@ -368,59 +339,13 @@ fn parse_args_with_power(
                     "--depth must be 1 to 6"
                 );
             }
-            "--power-efficiency" => {
-                let value =
-                    text(args.next(), "--power-efficiency needs a preset")?;
-                let preset = power::PowerEfficiency::parse(&value)
-                    .context("unknown Power Efficiency preset")?;
-                options.threads = preset.policy(power::cpu_threads());
-                power = Some(preset);
-            }
             "--scan-threads" => {
-                power = None;
                 let value = text(args.next(), "--scan-threads needs a number")?;
-                options.threads.max_threads = value
+                let threads: usize = value
                     .parse()
                     .context("--scan-threads needs a positive integer")?;
-                anyhow::ensure!(
-                    options.threads.max_threads > 0,
-                    "--scan-threads must be positive"
-                );
-            }
-            "--fixed-threads" => {
-                options.threads.adaptive = false;
-                power = None;
-            }
-            "--adaptive-threads" => {
-                options.threads.adaptive = true;
-                options.threads.system_cpu_limit = Some(0.80);
-                power = None;
-            }
-            "--thread-throughput-percent" => {
-                let value = text(
-                    args.next(),
-                    "--thread-throughput-percent needs a number",
-                )?;
-                let percent: u8 = value
-                    .parse()
-                    .context("throughput percent must be 1 to 100")?;
-                anyhow::ensure!(
-                    (1..=100).contains(&percent),
-                    "throughput percent must be 1 to 100"
-                );
-                options.threads.retained_throughput =
-                    f64::from(percent) / 100.0;
-            }
-            "--thread-system-cpu-percent" => {
-                let value = text(
-                    args.next(),
-                    "--thread-system-cpu-percent needs a number",
-                )?;
-                let percent: u8 =
-                    value.parse().context("CPU percent must be 0 to 100")?;
-                anyhow::ensure!(percent <= 100, "CPU percent must be 0 to 100");
-                options.threads.system_cpu_limit =
-                    (percent > 0).then(|| f64::from(percent) / 100.0);
+                anyhow::ensure!(threads > 0, "--scan-threads must be positive");
+                options.threads = Some(threads);
             }
             "--metric" => {
                 let value = text(args.next(), "--metric needs a value")?;
@@ -449,15 +374,22 @@ fn parse_args_with_power(
         !(disk && root.is_some()),
         "--disk and a PATH cannot be combined"
     );
-    let choose_root = root.is_none() && !disk && !check;
+    let choose_root = remote.is_some() && root.is_none() && !disk && !check;
     if remote.is_some() {
+        // SSH hosts are Unix: a root such as `C:\x` names nothing there, and
+        // a relative one would be resolved against an unknown directory.
+        if let Some(root) = &root {
+            anyhow::ensure!(
+                disktree_core::remote::is_remote_absolute(root),
+                "an SSH path must start with /, as on the Unix host"
+            );
+        }
         return Ok(Args {
             root: root.unwrap_or_default(),
             remote,
             remote_disk: disk,
             check,
             choose_root,
-            power,
             options,
             depth,
         });
@@ -498,7 +430,6 @@ fn parse_args_with_power(
         choose_root,
         options,
         depth: depth.clamp(1, 6),
-        power,
     })
 }
 
@@ -547,38 +478,20 @@ mod argument_tests {
     }
 
     #[test]
-    fn adaptive_budget_and_fixed_override_are_explicit() {
+    fn worker_budget_defaults_to_heuristic_and_allows_override() {
         let args = parse_args(arguments(&[])).expect("defaults");
-        assert_eq!(
-            args.options.threads.max_threads,
-            4.min(power::cpu_threads())
-        );
-        assert!(!args.options.threads.adaptive);
-        let args = parse_args(arguments(&[
-            "--scan-threads",
-            "4",
-            "--fixed-threads",
-            "--thread-throughput-percent",
-            "85",
-            "--thread-system-cpu-percent",
-            "0",
-        ]))
-        .expect("custom");
-        assert_eq!(args.options.threads.max_threads, 4);
-        assert!(!args.options.threads.adaptive);
-        assert!(
-            (args.options.threads.retained_throughput - 0.85).abs()
-                < f64::EPSILON
-        );
-        assert_eq!(args.options.threads.system_cpu_limit, None);
+        assert_eq!(args.options.threads, None);
+        let args =
+            parse_args(arguments(&["--scan-threads", "4"])).expect("custom");
+        assert_eq!(args.options.threads, Some(4));
     }
 
     #[test]
-    fn no_implicit_root_requires_selection_but_explicit_scans_do_not() {
+    fn local_defaults_to_home_while_bare_ssh_asks_for_a_root() {
         let parse = |args: &[&str]| {
             parse_args(args.iter().map(std::ffi::OsString::from)).unwrap()
         };
-        assert!(parse(&[]).choose_root);
+        assert!(!parse(&[]).choose_root);
         assert!(parse(&["ssh", "dev"]).choose_root);
         assert!(!parse(&["."]).choose_root);
         assert!(!parse(&["--disk"]).choose_root);
@@ -603,9 +516,19 @@ mod argument_tests {
         .expect("remote arguments");
         assert_eq!(args.remote.as_deref(), Some("dev"));
         assert!(args.check);
-        assert_eq!(args.options.threads.max_threads, 4);
+        assert_eq!(args.options.threads, Some(4));
         assert_eq!(args.root, PathBuf::from("/only-on-the-remote-machine"));
-        assert!(args.power.is_none());
+        for root in ["relative", r"C:\Users", r"\srv"] {
+            assert!(
+                parse_args(
+                    ["ssh", "dev", root]
+                        .into_iter()
+                        .map(std::ffi::OsString::from),
+                )
+                .is_err(),
+                "{root} is not a path on a Unix host"
+            );
+        }
 
         let args = parse_args(
             ["ssh", "dev", "--disk"]
@@ -615,41 +538,7 @@ mod argument_tests {
         .expect("remote volume");
         assert!(args.remote_disk);
         assert!(args.root.as_os_str().is_empty());
-        assert!(args.power.is_some());
-    }
-
-    #[test]
-    fn saved_power_is_loaded_before_cli_overrides() {
-        use power::PowerEfficiency as Power;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("power-efficiency");
-        power::save(&path, Power::Miser).expect("save");
-        let saved = power::load(&path).expect("load");
-        let args = parse_args_with_power(arguments(&[]), saved).expect("saved");
-        assert_eq!(args.power, Some(Power::Miser));
-        assert_eq!(
-            args.options.threads.max_threads,
-            2.min(power::cpu_threads())
-        );
-        let args = parse_args_with_power(
-            arguments(&["--power-efficiency", "drain-my-battery"]),
-            saved,
-        )
-        .expect("override");
-        assert_eq!(args.power, Some(Power::DrainMyBattery));
-        assert_eq!(args.options.threads.max_threads, power::cpu_threads());
-        let args = parse_args_with_power(
-            arguments(&["--scan-threads", "8", "--adaptive-threads"]),
-            saved,
-        )
-        .expect("experiment");
-        assert!(args.power.is_none());
-        assert!(args.options.threads.adaptive);
-        assert_eq!(args.options.threads.max_threads, 8);
-        assert_eq!(power::load(&path).expect("unchanged"), saved);
-        assert!(
-            parse_args(arguments(&["--power-efficiency", "invalid"])).is_err()
-        );
+        assert_eq!(args.options.threads, None);
     }
 
     // APFS rejects these filename bytes; Linux filesystems permit them.
@@ -673,18 +562,13 @@ mod argument_tests {
         )
         .expect("native path");
         assert_eq!(args.root, dunce::canonicalize(root).expect("root"));
-        assert_eq!(args.options.threads.max_threads, 4);
+        assert_eq!(args.options.threads, Some(4));
     }
 
     #[test]
     fn invalid_worker_budgets_are_rejected() {
-        for extra in [
-            vec!["--scan-threads", "0"],
-            vec!["--scan-threads", "-1"],
-            vec!["--thread-throughput-percent", "0"],
-            vec!["--thread-throughput-percent", "101"],
-            vec!["--thread-system-cpu-percent", "101"],
-        ] {
+        for extra in [vec!["--scan-threads", "0"], vec!["--scan-threads", "-1"]]
+        {
             assert!(parse_args(arguments(&extra)).is_err());
         }
     }

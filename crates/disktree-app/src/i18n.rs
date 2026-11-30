@@ -91,9 +91,9 @@ pub fn format(template: &str, values: &[String]) -> String {
     result
 }
 
-/// Save beside the existing per-user power preference, never in a scan root.
+/// Store the language in the same user config directory as SSH history.
 pub fn settings_path() -> Option<PathBuf> {
-    crate::power::settings_path().map(|path| path.with_file_name("language"))
+    crate::state::config_file("language").filter(|path| path.is_absolute())
 }
 
 /// Missing preferences use English; filesystem failures remain visible.

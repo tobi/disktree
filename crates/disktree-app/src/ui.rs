@@ -49,10 +49,8 @@ pub mod text {
     pub const TITLE: Rems = Rems(0.875);
     /// The app name and the selection's name.
     pub const HEADING: Rems = Rems(1.125);
-    /// A figure worth reading from across the room: the free space.
+    /// A figure worth reading from across the room: selection size and free space.
     pub const FIGURE: Rems = Rems(1.625);
-    /// The selection's size: the one number the panel exists to show.
-    pub const DISPLAY: Rems = Rems(2.5);
 }
 
 /// Icon slots, sized with the text they sit beside.
@@ -71,12 +69,6 @@ pub mod size {
     /// A crumb's sibling menu.
     pub const SIBLING_MENU: Rems = Rems(24.0);
     pub const SIBLING_MENU_HEIGHT: Rems = Rems(32.0);
-    /// The Power Efficiency menu: narrower than a sibling menu, since its
-    /// names are four known words, but wide enough for Drain My Battery
-    /// beside the check, bar and count.
-    pub const POWER_MENU: Rems = Rems(22.0);
-    /// One bar of the Power Efficiency gauge.
-    pub const SIGNAL_BAR: Rems = Rems(0.1875);
     /// A list row's share bar.
     pub const ROW_BAR: Rems = Rems(5.5);
     /// A legend or identity swatch.
@@ -85,7 +77,9 @@ pub mod size {
     pub const METER: Rems = Rems(0.3125);
     /// Fixed progress rows keep paths and changing counters from reflowing.
     pub const PROGRESS_ROW: Rems = Rems(1.375);
-    pub const PROGRESS_VALUE: Rems = Rems(9.0);
+    /// Fixed height of the top-right Selection card so the lists below never
+    /// jump while hovering or selecting different tiles.
+    pub const SELECTION_HEIGHT: Rems = Rems(12.25);
     /// The Size | Files | Age choice in the settings row.
     pub const RANKING_CHOICE: Rems = Rems(11.0);
     /// The review screen's summary column.
@@ -96,9 +90,9 @@ pub mod size {
     pub const SIZE_LANE: Rems = Rems(5.0);
     /// The cursor tooltip.
     pub const TOOLTIP: Rems = Rems(16.75);
-    /// Source/root chooser, with room for host, path and mount labels.
-    pub const SOURCE_PICKER: Rems = Rems(40.0);
-    pub const SOURCE_LIST_HEIGHT: Rems = Rems(18.0);
+    /// Location/source chooser, sized for paths and mount device names.
+    pub const SOURCE_PICKER: Rems = Rems(36.0);
+    pub const SOURCE_LIST_HEIGHT: Rems = Rems(15.0);
     /// Leave a visible backdrop even at large interface zoom.
     pub const SOURCE_VIEWPORT_FRACTION: f32 = 0.92;
     /// The keyboard overlay.

@@ -1,9 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/disktree-app", "crates/disktree-core", "crates/disktree-scan", "xtask"]
+members = [
+    "crates/disktree-app",
+    "crates/disktree-cli",
+    "crates/disktree-core",
+    "crates/disktree-scanner",
+    "xtask",
+]
 
 [workspace.package]
-version = "0.11.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -11,6 +17,7 @@ repository = "https://github.com/tobi/disktree"
 
 [workspace.dependencies]
 disktree-core = { path = "crates/disktree-core" }
+disktree-scanner = { path = "crates/disktree-scanner" }
 anyhow = "1"
 rayon = "1"
 rustc-hash = "2"

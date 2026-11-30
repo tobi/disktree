@@ -3,8 +3,8 @@
 The desktop window currently offers English and Simplified Chinese. Use
 **Language / 语言** or `F2` to switch without restarting or rescanning.
 Language names are written in their own language so users can switch back.
-The preference is the separate `language` file in the same user directory as
-`power-efficiency`; neither preference overwrites the other.
+The preference is saved to a `language` file in the platform’s per-user
+disktree configuration directory, beside (but separate from) SSH history.
 
 The catalog lives in `crates/disktree-app/src/locales/zh_cn.rs`. English source
 messages are stable lookup keys and the fallback for untranslated messages.

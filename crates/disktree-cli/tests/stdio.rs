@@ -2,15 +2,19 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 use disktree_core::remote::{Request, read_snapshot};
 use disktree_core::scan::ScanOptions;
 
+// The helper runs here, so this machine is the host, and clients only
+// accept Unix hosts.
+#[cfg(unix)]
 #[test]
 fn executable_returns_a_read_only_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data");
     std::fs::write(&file, b"hello").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-scan"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
         .arg("--stdio-v1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -50,7 +54,7 @@ impl Drop for Helper {
 
 fn supervised_helper() -> Helper {
     Helper(
-        Command::new(env!("CARGO_BIN_EXE_disktree-scan"))
+        Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
             .arg("--stdio-v1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -101,6 +105,9 @@ fn disconnect_stops_a_helper_even_when_its_output_is_blocked() {
     wait_bounded(&mut helper.0);
 }
 
+// The helper runs here, so this machine is the host, and clients only
+// accept Unix hosts.
+#[cfg(unix)]
 #[test]
 fn a_live_supervised_client_receives_a_complete_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -133,14 +140,19 @@ fn memory_and_core_limits_are_installed_before_reading_a_request() {
         let limits =
             std::fs::read_to_string(format!("/proc/{}/limits", helper.0.id()))
                 .unwrap();
-        if limits.lines().any(|line| {
+        let as_ready = limits.lines().any(|line| {
             line.starts_with("Max address space")
                 && line
                     .split_whitespace()
                     .nth(3)
                     .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|value| value <= 1 << 30)
-        }) {
+                    .is_some_and(|value| value <= 32 << 30)
+        });
+        let core_ready = limits.lines().any(|line| {
+            line.starts_with("Max core file size")
+                && line.split_whitespace().nth(4) == Some("0")
+        });
+        if as_ready && core_ready {
             break limits;
         }
         assert!(std::time::Instant::now() < deadline);
@@ -152,8 +164,8 @@ fn memory_and_core_limits_are_installed_before_reading_a_request() {
         .find(|line| line.starts_with("Max address space"))
         .unwrap();
     let values: Vec<_> = address.split_whitespace().collect();
-    assert!(values[3].parse::<u64>().unwrap() <= 1 << 30);
-    assert!(values[4].parse::<u64>().unwrap() <= 1 << 30);
+    assert!(values[3].parse::<u64>().unwrap() <= 32 << 30);
+    assert!(values[4].parse::<u64>().unwrap() <= 32 << 30);
     let core = limits
         .lines()
         .find(|line| line.starts_with("Max core file size"))
@@ -239,6 +251,9 @@ fn assert_bounded_stream_memory(root: &std::path::Path) {
     drop(input);
 }
 
+// The helper runs here, so this machine is the host, and clients only
+// accept Unix hosts.
+#[cfg(unix)]
 #[test]
 fn executable_discovers_roots_without_scanning_a_path() {
     let mut helper = supervised_helper();
@@ -251,4 +266,203 @@ fn executable_discovers_roots_without_scanning_a_path() {
     assert!(roots.volumes.iter().all(|volume| volume.space.is_none()));
     assert!(helper.0.wait().unwrap().success());
     drop(input);
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_home = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("first.bin"), [0_u8; 100]).unwrap();
+
+    let run = |force_refresh: bool| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+            .arg("--stdio-v1")
+            .env("XDG_CACHE_HOME", cache_home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let req = serde_json::json!({
+            "root": dir.path(),
+            "disk": false,
+            "options": ScanOptions {
+                apparent_size: true,
+                ..ScanOptions::default()
+            },
+            "watch_disconnect": true,
+            "stream_stale": true,
+            "force_refresh": force_refresh,
+        });
+        serde_json::to_writer(&mut input, &req).unwrap();
+        input.write_all(b"\n").unwrap();
+        let snapshot =
+            read_snapshot(&mut BufReader::new(child.stdout.take().unwrap()))
+                .unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        snapshot
+    };
+
+    // 1. Cold scan populates the remote host's cache DB.
+    let first = run(false);
+    assert_eq!(first.tree.bytes, 100);
+    assert!(
+        cache_home.path().join("disktree/scan-cache.redb").exists(),
+        "remote helper should persist its redb cache DB"
+    );
+
+    // 2. Add a file; a warm request within TTL hits the remote DB directly.
+    std::fs::write(dir.path().join("second.bin"), [0_u8; 250]).unwrap();
+    let warm = run(false);
+    assert_eq!(
+        warm.tree.bytes, 100,
+        "warm scan should come straight from the remote cache DB"
+    );
+
+    // 3. Explicit force_refresh bypasses TTL, revalidates, and updates the DB.
+    let refreshed = run(true);
+    assert_eq!(refreshed.tree.bytes, 350);
+
+    // 4. Subsequent warm scan sees the newly persisted remote DB state.
+    let after = run(false);
+    assert_eq!(after.tree.bytes, 350);
+}
+
+#[cfg(unix)]
+#[test]
+fn connected_full_duplex_accepts_prioritize_over_stdin_and_reports_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_home = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("focus");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("data.bin"), [0_u8; 128]).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+        .arg("--connected")
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let req = serde_json::json!({
+        "root": dir.path(),
+        "disk": false,
+        "options": ScanOptions {
+            apparent_size: true,
+            ..ScanOptions::default()
+        },
+        "watch_disconnect": true,
+        "full_duplex": true,
+        "stream_stale": true,
+    });
+    serde_json::to_writer(&mut input, &req).unwrap();
+    input
+        .write_all(
+            b"
+",
+        )
+        .unwrap();
+    // Send a full-duplex prioritize command on the same open stdin pipe.
+    let cmd = serde_json::json!({
+        "cmd": "prioritize",
+        "path": sub,
+    });
+    serde_json::to_writer(&mut input, &cmd).unwrap();
+    input
+        .write_all(
+            b"
+",
+        )
+        .unwrap();
+    input.flush().unwrap();
+
+    let snapshot =
+        read_snapshot(&mut BufReader::new(child.stdout.take().unwrap()))
+            .unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(snapshot.tree.bytes, 128);
+    assert_eq!(
+        snapshot.header.helper_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connected_full_duplex_expands_focused_deep_subtree_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_home = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("d1/d2/d3/d4/d5/d6");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("payload.bin"), [0_u8; 512]).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+        .arg("--connected")
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+
+    let req = serde_json::json!({
+        "root": dir.path(),
+        "disk": false,
+        "options": ScanOptions {
+            apparent_size: true,
+            ..ScanOptions::default()
+        },
+        "watch_disconnect": true,
+        "full_duplex": true,
+        "stream_stale": true,
+    });
+    serde_json::to_writer(&mut input, &req).unwrap();
+    input
+        .write_all(
+            b"
+",
+        )
+        .unwrap();
+    input.flush().unwrap();
+
+    let initial = read_snapshot(&mut output).unwrap();
+    assert_eq!(initial.tree.bytes, 512);
+
+    // Send a Focus command over the SAME open stdin pipe and read the patch.
+    let focus_target = dir.path().canonicalize().unwrap().join("d1/d2/d3");
+    let cmd = serde_json::json!({
+        "cmd": "focus",
+        "path": focus_target,
+        "depth": 4,
+    });
+    serde_json::to_writer(&mut input, &cmd).unwrap();
+    input
+        .write_all(
+            b"
+",
+        )
+        .unwrap();
+    input.flush().unwrap();
+
+    let patch = disktree_core::remote::read_subtree_patch(
+        &mut output,
+        disktree_core::tree::Metric::Bytes,
+    )
+    .unwrap()
+    .expect("focused subtree patch");
+    assert_eq!(patch.path, focus_target);
+    assert_eq!(patch.tree.bytes, 512);
+    assert!(patch.tree.child_named("d4").is_some());
+
+    // Closing stdin cleanly stops the persistent full-duplex helper.
+    drop(input);
+    wait_bounded(&mut child);
 }

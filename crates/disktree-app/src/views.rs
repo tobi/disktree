@@ -8,6 +8,7 @@ use crate::i18n::t;
 
 use disktree_core::classify::Category;
 use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
+use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{Plan, RemovalMode, Target};
 use disktree_core::size::human_bytes;
 use disktree_core::tree::Metric;
@@ -27,6 +28,7 @@ use gpui_omarchy::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::appearance;
 use crate::palette;
 use crate::state::{
     ColorMode, Crumb, Disktree, PANEL_REMS, Screen, panel_width,
@@ -66,7 +68,7 @@ pub fn root(
             // Where `r` would: not behind the confirmation, and not under
             // the review list or a removal that is still running.
             if this.can_start_over() {
-                this.start_scan(cx);
+                this.refresh_scan(cx);
             }
         }))
         .on_action(cx.listener(
@@ -94,8 +96,9 @@ pub fn root(
                 }
             },
         ))
-        .on_action(cx.listener(|this, _: &crate::app_menu::ChooseLanguage, _, cx| {
+        .on_action(cx.listener(|this, _: &crate::app_menu::ChooseLanguage, window, cx| {
             this.open_language(cx);
+            this.apply_focus(window, cx);
         }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if this.zoom_interface(event, window) {
@@ -121,7 +124,7 @@ pub fn root(
         .size_full()
         .bg(theme.background)
         .text_color(theme.foreground)
-        .font_family(theme.font)
+        .font_family(appearance::font(&theme))
         .text_size(text::BODY)
         .child(body);
     if let Some(tip) = cursor_tooltip(app, window, cx) {
@@ -238,69 +241,44 @@ fn language_dialog(
 /// Discovery is lightweight; a separate, explicit action starts the walk.
 fn volumes_dialog(
     app: &Disktree,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<'_, Disktree>,
 ) -> impl IntoElement {
     let theme = cx.omarchy().clone();
-    let cancel = cx.entity().downgrade();
+    let entity = cx.entity().downgrade();
+    let cancel = entity.clone();
     let source_ready = app.picker_source_matches(cx);
-    let source = app.volumes_source.as_ref().map_or_else(
-        || t!(cx, "This computer").to_owned(),
-        |host| t!(cx, "{0} · SSH · read-only", host),
-    );
-    let mut rows = div()
-        .id("volume-rows")
-        .debug_selector(|| "volume-rows".into())
-        .flex()
-        .flex_col()
-        .gap(space::XS)
-        .max_h(size::SOURCE_LIST_HEIGHT)
-        .overflow_y_scroll();
-    if app.volumes_loading {
-        rows = rows.child(dialog_description(
-            t!(cx, "Listing mounts, not scanning files…"),
+    let has_path = app.picker_has_path(cx);
+    let can_scan = source_ready
+        && !app.discovery.is_loading()
+        && app.discovery.error().is_none()
+        && (has_path || !app.volumes.is_empty());
+    let show_locations = !app.picker_remote_tab
+        || app.volumes_source.is_some()
+        || !app.discovery.is_idle();
+
+    let source_tabs = {
+        let entity = entity.clone();
+        button_group(
+            "source-tabs",
+            vec![
+                ChoiceItem::new("source-local", t!(cx, "This computer")),
+                ChoiceItem::new("source-remote", t!(cx, "SSH remote")),
+            ],
+            Some(usize::from(app.picker_remote_tab)),
+            move |index, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.set_picker_tab(index == 1, window, cx);
+                });
+            },
+            window,
             cx,
-        ));
-    } else if let Some(error) = &app.volumes_error {
-        rows = rows.child(div().text_color(theme.danger).child(error.clone()));
-    } else if app.volumes.is_empty() {
-        rows = rows.child(dialog_description(
-            t!(cx, "No mounts listed. Enter a directory below."),
-            cx,
-        ));
-    }
-    for (index, volume) in app.volumes.iter().enumerate() {
-        let highlighted = index == app.volume_highlight;
-        let label = format!(
-            "{}  ·  {}",
-            volume.point.display(),
-            volume
-                .device
-                .as_deref()
-                .unwrap_or_else(|| t!(cx, "Mounted volume"))
-        );
-        rows = rows.child(
-            div()
-                .id(ElementId::Name(format!("volume-{index}").into()))
-                .debug_selector(move || format!("volume-{index}"))
-                .px(space::MD)
-                .py(space::SM)
-                .text_size(text::BODY)
-                .text_color(if highlighted {
-                    theme.bright
-                } else {
-                    theme.foreground
-                })
-                .when(highlighted, |row| row.bg(theme.accent.opacity(0.18)))
-                .hover(|row| row.bg(theme.accent.opacity(0.1)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.volume_highlight = index;
-                    window.focus(&this.confirm_focus, cx);
-                    cx.notify();
-                })),
-        );
-    }
+        )
+        .debug_selector(|| "source-tabs".into())
+        .w_full()
+        .p(space::XXS)
+    };
+
     let host = app
         .picker_host
         .as_ref()
@@ -309,42 +287,537 @@ fn volumes_dialog(
         .picker_path
         .as_ref()
         .expect("picker prepared before rendering");
-    let popup = dialog_popup(cx).w_full()
-        .child(div().flex().items_center().justify_between()
-            .child(dialog_title(t!(cx, "Choose what to scan"), cx))
-            .child(language_button(cx)))
-        .child(dialog_description(
-            t!(cx, "Connect, then select a mount or directory. No new scan starts until you choose Scan."),
-            cx))
-        .child(div().flex().flex_row().gap(space::SM)
-            .child(button("source-local", t!(cx, "This computer"), ButtonVariant::Secondary, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.choose_local_source(window, cx))))
-            .child(gpui_omarchy::input("source-host", host, window, cx)
-                .debug_selector(|| "source-host".into()).flex_1())
-            .child(button("source-connect", t!(cx, "Connect SSH"), ButtonVariant::Secondary, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.connect_picker(cx)))))
-        .child(div().text_color(theme.bright).child(source))
-        .children(notice_line(app, &theme, cx))
-        .child(rows)
-        .child(dialog_description(
-            t!(cx, "Nested mounts and symlinks are not traversed. Space is measured only after selection."), cx))
-        .child(div().flex().flex_row().gap(space::SM)
-            .child(gpui_omarchy::input("source-path", path, window, cx)
-                .debug_selector(|| "source-path".into()).flex_1())
-            .child(button("source-scan-path", t!(cx, "Scan directory"), ButtonVariant::Secondary, cx)
-                .disabled(!source_ready || app.volumes_loading || app.volumes_error.is_some())
-                .on_click(cx.listener(|this, _, _, cx| this.choose_picker_path(cx)))))
-        .children(app.picker_error.as_ref().map(|error| div().text_color(theme.danger).child(t!(cx, error).to_owned())))
-        .child(div().flex().flex_row().justify_end().gap(space::SM)
-            .child(dialog_button("source-cancel", t!(cx, "Cancel"), ButtonVariant::Secondary, cx)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.close_volumes(cx); this.apply_focus(window, cx);
-                })))
-            .child(dialog_button("source-scan", t!(cx, "Scan selected root"), ButtonVariant::Primary, cx)
-                .disabled(!source_ready || app.volumes_loading || app.volumes_error.is_some() || app.volumes.is_empty())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.choose_volume(cx); this.apply_focus(window, cx);
-                }))));
+
+    let mut rows = div()
+        .id("volume-rows")
+        .debug_selector(|| "volume-rows".into())
+        .flex()
+        .flex_col()
+        .max_h(size::SOURCE_LIST_HEIGHT)
+        .overflow_y_scroll()
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.divider());
+    match &app.discovery.phase {
+        crate::state::discovery_machine::Phase::Loading { .. } => {
+            if let Some(url) = app.auth_url.clone() {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::SM)
+                        .p(space::MD)
+                        .child(dialog_description(
+                            t!(cx, "Waiting for Tailscale SSH approval in your browser…"),
+                            cx,
+                        ))
+                        .child(
+                            div().flex().flex_row().child(
+                                button(
+                                    "source-auth-link",
+                                    t!(cx, "Open login link"),
+                                    ButtonVariant::Outline,
+                                    cx,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&url);
+                                }),
+                            ),
+                        ),
+                );
+            } else {
+                rows =
+                    rows.child(div().p(space::MD).child(dialog_description(
+                        t!(cx, "Listing mounts…"),
+                        cx,
+                    )));
+            }
+        }
+        crate::state::discovery_machine::Phase::Installing { host } => {
+            rows = rows.child(div().p(space::MD).child(dialog_description(
+                t!(cx, "Installing disktree-cli on {0}…", host),
+                cx,
+            )));
+        }
+        crate::state::discovery_machine::Phase::Failed(error) => {
+            if let Some(cmd) = disktree_core::remote::install_cli_command(error)
+            {
+                let host_name = app
+                    .volumes_source
+                    .clone()
+                    .unwrap_or_else(|| "the server".to_owned());
+                let install_host = app.volumes_source.clone();
+                let install_cmd = cmd.clone();
+                let copy_cmd = cmd.clone();
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::SM)
+                        .p(space::MD)
+                        .child(
+                            div().text_color(theme.foreground).child(format!(
+                                "disktree-cli is not installed on {host_name}."
+                            )),
+                        )
+                        .child(
+                            div()
+                                .p(space::SM)
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.divider())
+                                .font_family(theme.mono_font.clone())
+                                .text_size(text::CAPTION)
+                                .text_color(theme.secondary)
+                                .child(cmd),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(space::SM)
+                                .when_some(install_host, |row, host| {
+                                    let label = format!("Install on {host}");
+                                    let cmd = install_cmd.clone();
+                                    row.child(
+                                        button(
+                                            "source-install-cli",
+                                            label,
+                                            ButtonVariant::Primary,
+                                            cx,
+                                        )
+                                        .debug_selector(|| {
+                                            "source-install-cli".into()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.install_remote_cli(
+                                                    host.clone(),
+                                                    cmd.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    )
+                                })
+                                .child(
+                                    button(
+                                        "source-copy-install",
+                                        "Copy command",
+                                        ButtonVariant::Outline,
+                                        cx,
+                                    )
+                                    .debug_selector(|| {
+                                        "source-copy-install".into()
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(
+                                                    copy_cmd.clone(),
+                                                ),
+                                            );
+                                            this.picker_error = None;
+                                            this.notice = Some((
+                                                "Copied remote install command"
+                                                    .into(),
+                                                gpui_omarchy::Status::Success,
+                                            ));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            } else {
+                rows = rows.child(
+                    div()
+                        .p(space::MD)
+                        .text_color(theme.danger)
+                        .child(error.clone()),
+                );
+            }
+        }
+        crate::state::discovery_machine::Phase::Idle
+        | crate::state::discovery_machine::Phase::Ready
+            if app.volumes.is_empty() =>
+        {
+            rows = rows.child(div().p(space::MD).child(dialog_description(
+                "No mounts listed. Enter a folder path below.",
+                cx,
+            )));
+        }
+        crate::state::discovery_machine::Phase::Idle
+        | crate::state::discovery_machine::Phase::Ready => {
+            let count = app.volumes.len();
+            for (index, volume) in app.volumes.iter().enumerate() {
+                let highlighted = index == app.volume_highlight;
+                let is_home =
+                    volume.device.as_deref() == Some("Home directory");
+                let primary = if is_home {
+                    "Home".to_owned()
+                } else {
+                    volume.point.display().to_string()
+                };
+                let secondary = if is_home {
+                    volume.point.display().to_string()
+                } else {
+                    volume.device.clone().unwrap_or_default()
+                };
+                let glyph = if is_home {
+                    gpui_omarchy::IconName::FolderOpen
+                } else {
+                    gpui_omarchy::IconName::HardDrive
+                };
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("volume-{index}").into()))
+                        .debug_selector(move || format!("volume-{index}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(space::SM)
+                        .px(space::MD)
+                        .py(space::SM)
+                        .cursor_pointer()
+                        .when(index + 1 < count, |row| {
+                            row.border_b_1()
+                                .border_color(theme.divider().opacity(0.45))
+                        })
+                        .when(highlighted, |row| {
+                            row.bg(theme.accent.opacity(0.16))
+                        })
+                        .hover(|row| row.bg(theme.accent.opacity(0.1)))
+                        .child(
+                            gpui_omarchy::icon(glyph)
+                                .size(icon::SM)
+                                .text_color(if highlighted {
+                                    theme.accent
+                                } else {
+                                    theme.secondary
+                                })
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(text::BODY)
+                                .font_weight(if highlighted {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if highlighted {
+                                    theme.bright
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(primary),
+                        )
+                        .when(!secondary.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(text::CAPTION)
+                                    .text_color(theme.secondary)
+                                    .child(secondary),
+                            )
+                        })
+                        .on_click(cx.listener(
+                            move |this, event: &ClickEvent, window, cx| {
+                                this.volume_highlight = index;
+                                if event.click_count() >= 2 {
+                                    this.choose_volume(cx);
+                                    this.apply_focus(window, cx);
+                                } else {
+                                    window.focus(&this.confirm_focus, cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                );
+            }
+        }
+    }
+
+    let mut popup = dialog_popup(cx)
+        .w_full()
+        .gap(space::MD)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(dialog_title(t!(cx, "Open location"), cx))
+                .child(language_button(cx)),
+        )
+        .child(source_tabs);
+
+    if app.picker_remote_tab {
+        let connect_variant = if source_ready {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Primary
+        };
+        popup = popup.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::SM)
+                .child(
+                    gpui_omarchy::input("source-host", host, window, cx)
+                        .debug_selector(|| "source-host".into())
+                        .flex_1(),
+                )
+                .child(
+                    button(
+                        "source-connect",
+                        t!(cx, "Connect"),
+                        connect_variant,
+                        cx,
+                    )
+                    .debug_selector(|| "source-connect".into())
+                    .on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.connect_picker(cx);
+                        },
+                    )),
+                ),
+        );
+        if !app.saved_ssh_hosts.is_empty() {
+            let mut pills = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(space::XS);
+            for (index, saved) in app.saved_ssh_hosts.iter().enumerate() {
+                let active = app.volumes_source.as_deref()
+                    == Some(saved.as_str())
+                    && app.discovery.is_ready();
+                let connect_host = saved.clone();
+                let remove_host = saved.clone();
+                pills = pills.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .bg(if active {
+                            theme.accent.opacity(0.14)
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            theme.accent
+                        } else {
+                            theme.control_border()
+                        })
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("saved-host-{index}").into(),
+                                ))
+                                .debug_selector(move || {
+                                    format!("saved-host-{index}")
+                                })
+                                .px(space::SM)
+                                .py(space::XXS)
+                                .cursor_pointer()
+                                .font_family(theme.mono_font.clone())
+                                .text_size(text::CAPTION)
+                                .text_color(if active {
+                                    theme.bright
+                                } else {
+                                    theme.foreground
+                                })
+                                .hover(|row| row.bg(theme.accent.opacity(0.1)))
+                                .child(saved.clone())
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.connect_saved_ssh_host(
+                                            &connect_host,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("saved-host-remove-{index}").into(),
+                                ))
+                                .px(space::XS)
+                                .py(space::XXS)
+                                .cursor_pointer()
+                                .text_color(theme.secondary)
+                                .hover(|row| {
+                                    row.text_color(theme.danger)
+                                        .bg(theme.danger.opacity(0.1))
+                                })
+                                .child(
+                                    gpui_omarchy::icon(
+                                        gpui_omarchy::IconName::Close,
+                                    )
+                                    .size(icon::SM),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.remove_saved_ssh_host(
+                                            &remove_host,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                        ),
+                );
+            }
+            popup = popup.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::XS)
+                    .child(widgets::eyebrow(t!(cx, "Recent hosts"), cx))
+                    .child(pills),
+            );
+        }
+    }
+
+    if show_locations {
+        let list_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(widgets::eyebrow(
+                if app.picker_remote_tab {
+                    t!(cx, "Remote mounts")
+                } else {
+                    t!(cx, "Locations")
+                },
+                cx,
+            ))
+            .when_some(
+                app.volumes_source.as_ref().filter(|_| {
+                    app.picker_remote_tab && app.discovery.is_ready()
+                }),
+                |header, connected_host| {
+                    header.child(
+                        div()
+                            .text_size(text::CAPTION)
+                            .text_color(theme.secondary)
+                            .child(t!(cx, "{0} · read-only", connected_host)),
+                    )
+                },
+            );
+        popup = popup.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::XS)
+                .child(list_header)
+                .child(rows),
+        );
+    } else {
+        popup = popup.child(dialog_description(
+            t!(cx, "Enter an SSH alias or user@host and connect to list its mounts. Remote scans are read-only."),
+            cx,
+        ));
+    }
+
+    if !app.picker_remote_tab || source_ready {
+        popup =
+            popup.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::XS)
+                    .child(widgets::eyebrow(t!(cx, "Folder path"), cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(space::SM)
+                            .child(
+                                gpui_omarchy::input(
+                                    "source-path",
+                                    path,
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(|| "source-path".into())
+                                .flex_1(),
+                            )
+                            .when(!app.picker_remote_tab, |row| {
+                                row.child(
+                                    button(
+                                        "source-browse",
+                                        t!(cx, "Browse…"),
+                                        ButtonVariant::Outline,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "source-browse".into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.browse_local_folder(cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            );
+    }
+
+    popup = popup
+        .children(app.picker_error.as_ref().map(|error| {
+            div()
+                .text_size(text::CAPTION)
+                .text_color(theme.danger)
+                .child(t!(cx, error).to_owned())
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(space::SM)
+                .pt(space::XS)
+                .child(
+                    dialog_button(
+                        "source-cancel",
+                        t!(cx, "Cancel"),
+                        ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.close_volumes(cx);
+                            this.apply_focus(window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    dialog_button(
+                        "source-scan",
+                        t!(cx, "Scan"),
+                        ButtonVariant::Primary,
+                        cx,
+                    )
+                    .disabled(!can_scan)
+                    .on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.accept_picker(cx);
+                            this.apply_focus(window, cx);
+                        },
+                    )),
+                ),
+        );
+
     let popup = div()
         .id("source-picker-scroll")
         .debug_selector(|| "source-picker".into())
@@ -368,7 +841,7 @@ fn volumes_dialog(
             });
         }
     });
-    let accept = cx.entity().downgrade();
+    let accept = entity;
     alert_dialog(&app.confirm_focus, cx)
         .open(true)
         .on_ok(move |_, window, cx| {
@@ -387,7 +860,7 @@ fn volumes_dialog(
                     } else if path_focused {
                         this.choose_picker_path(cx);
                     } else {
-                        this.choose_volume(cx);
+                        this.accept_picker(cx);
                     }
                 }
                 this.apply_focus(window, cx);
@@ -442,6 +915,84 @@ fn centred_popup(
         )
 }
 
+/// A page over the dimmed window: the keys, for one. A press outside the
+/// card closes it, as Escape does; one on the card is the card's own, and
+/// nothing reaches the screen behind either way.
+fn modal(
+    id: &'static str,
+    theme: &Theme,
+    card: impl IntoElement,
+    close: fn(&mut Disktree, &mut Context<'_, Disktree>),
+    cx: &Context<'_, Disktree>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme.background.opacity(0.86))
+        .on_any_mouse_down(cx.listener(
+            move |this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                close(this, cx);
+                window.focus(&this.focus, cx);
+            },
+        ))
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id}-card").into()))
+                .debug_selector(move || format!("{id}-card"))
+                .on_any_mouse_down(
+                    |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                    },
+                )
+                .child(card),
+        )
+}
+
+/// A page's heading with the way out of it at the far end, for a hand on
+/// the mouse; Escape and a press outside do the same.
+fn page_header(
+    id: &'static str,
+    glyph: gpui_omarchy::IconName,
+    title: &'static str,
+    close: fn(&mut Disktree, &mut Context<'_, Disktree>),
+    cx: &Context<'_, Disktree>,
+) -> Div {
+    let theme = cx.omarchy();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            gpui_omarchy::icon(glyph)
+                .size(icon::MD)
+                .text_color(theme.accent),
+        )
+        .child(
+            div()
+                .text_size(text::TITLE)
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.bright)
+                .child(title),
+        )
+        .child(div().flex_1())
+        .child(
+            button(id, "Close", ButtonVariant::Secondary, cx)
+                .debug_selector(move || id.into())
+                .tab_stop(false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    close(this, cx);
+                    window.focus(&this.focus, cx);
+                })),
+        )
+}
+
 /// The one question disktree asks: a permanent deletion cannot be undone, so
 /// it is an alert dialog that names what goes and what comes back. The trash is
 /// reversible and needs no dialog.
@@ -451,7 +1002,11 @@ fn delete_dialog(
 ) -> impl IntoElement {
     let plan = app.plan();
     let title = match plan.targets.as_slice() {
-        [only] => t!(cx, "Delete “{0}” permanently?", short_name(&only.path)),
+        [only] => t!(
+            cx,
+            "Delete “{0}” permanently?",
+            short_name(&only.path, app.path_style())
+        ),
         targets => t!(cx, "Delete {0} items permanently?", targets.len()),
     };
     let body = t!(
@@ -569,6 +1124,7 @@ fn explore(
             .children(notice_line(app, &theme, cx));
     }
     let mosaic: Mosaic = app.prepare(cx);
+    app.tick_freshness_fades(window);
     let width_rems = window.viewport_size().width.as_f32() / app.rem;
     // The panel is where the selection, the marks and the disk live; it
     // only gives way when the mosaic would be too narrow to read.
@@ -690,26 +1246,73 @@ fn top_bar(
     window: &mut Window,
     cx: &mut Context<'_, Disktree>,
 ) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(space::LG)
-        .px(space::LG)
-        .py(space::MD)
-        .border_b_1()
-        .border_color(theme.divider())
-        .child(with_tooltip(
-            logo(theme).id("choose-source").cursor_pointer()
+    let source_button = {
+        let (glyph, label, variant, icon_color) =
+            if let Some(host) = &app.remote {
+                (
+                    gpui_omarchy::IconName::Globe,
+                    Some(host.clone()),
+                    ButtonVariant::Primary,
+                    theme.accent,
+                )
+            } else {
+                (
+                    gpui_omarchy::IconName::FolderOpen,
+                    None,
+                    ButtonVariant::Outline,
+                    theme.secondary,
+                )
+            };
+        with_tooltip(
+            button("choose-source", "", variant, cx)
+                .debug_selector(|| "choose-source".into())
+                .tab_stop(false)
+                .flex_shrink_0()
+                .px(space::XS)
+                .py(space::XS)
+                .gap(space::XS)
+                .child(
+                    gpui_omarchy::icon(glyph)
+                        .size(icon::SM)
+                        .text_color(icon_color),
+                )
+                .when_some(label, |btn, host| {
+                    btn.child(
+                        div().max_w(size::KEY_LANE).truncate().child(host),
+                    )
+                })
+                .child(
+                    gpui_omarchy::icon(gpui_omarchy::IconName::ChevronsUpDown)
+                        .size(icon::SM)
+                        .text_color(theme.secondary),
+                )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_volumes(cx);
                     this.apply_focus(window, cx);
                 })),
-            t!(cx, "Choose local or SSH source · v"),
-        ))
+            t!(cx, "Open folder, disk or SSH remote · v"),
+        )
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(space::SM)
+        .px(space::LG)
+        .py(space::MD)
+        .border_b_1()
+        .border_color(theme.divider())
+        .child(logo(theme))
+        .child(source_button)
         // Where you are is navigation, and it belongs to the whole window.
-        .child(trail(app, theme, cx))
-        .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(trail(app, theme, cx)),
+        )
         .child(view_settings(app, window, cx))
         .child(language_button(cx))
 }
@@ -720,7 +1323,7 @@ fn top_bar(
 fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
     let steps = app.breadcrumbs();
     let last = steps.len().saturating_sub(1);
-    let widening = app.scan.is_some() && app.scan_root != app.root_path;
+    let widening_target = app.widening_target();
     let hidden = if steps.len() > TRAIL_STEPS {
         2..steps.len() - (TRAIL_STEPS - 3)
     } else {
@@ -739,23 +1342,24 @@ fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
     for (index, (label, step)) in steps.into_iter().enumerate() {
         if hidden.contains(&index) {
             if index == hidden.start {
-                row = row.child(separator_glyph(theme)).child(
-                    div()
-                        .px(space::XS)
-                        .text_color(theme.secondary.opacity(0.6))
-                        .child("…"),
-                );
+                row =
+                    row.child(separator_glyph(theme, app.path_style())).child(
+                        div()
+                            .px(space::XS)
+                            .text_color(theme.secondary.opacity(0.6))
+                            .child("…"),
+                    );
             }
             continue;
         }
         // The root is its own separator: "/" then "home", not "/ / home".
         if index > 1 {
-            row = row.child(separator_glyph(theme));
+            row = row.child(separator_glyph(theme, app.path_style()));
         }
         let id = ElementId::Name(SharedString::from(format!("crumb-{index}")));
         let crumb = match step {
             Crumb::Above(path) => {
-                let pending = widening && app.scan_root == path;
+                let pending = widening_target == Some(path.as_path());
                 with_tooltip(
                     widgets::crumb(id, label, false, cx)
                         .text_color(if pending {
@@ -782,13 +1386,13 @@ fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
 /// Steps a trail shows before it folds its middle into an ellipsis.
 const TRAIL_STEPS: usize = 7;
 
-/// The platform's path separator, so the trail reads like the paths shown
-/// elsewhere: `/` here, `\` on Windows.
-fn separator_glyph(theme: &Theme) -> Div {
+/// The scanned machine's path separator, so the trail reads like the paths
+/// shown elsewhere: `/` here and on SSH hosts, `\` on Windows.
+fn separator_glyph(theme: &Theme, style: PathStyle) -> Div {
     div()
         .text_color(theme.secondary.opacity(0.5))
         .text_size(text::BODY)
-        .child(std::path::MAIN_SEPARATOR_STR)
+        .child(style.separator().to_string())
 }
 
 /// A crumb in the tree. Its label goes there (the current one opens the
@@ -886,7 +1490,7 @@ fn sibling_menu(
     let largest = rows.first().map_or(1, |row| row.value.max(1));
     let parent_name = app.node_at(parent).map_or_else(String::new, |node| {
         if parent.is_empty() {
-            crate::marks::display_path(&app.root_path, app.home.as_deref())
+            app.display_path(&app.root_path)
         } else {
             node.name.to_string()
         }
@@ -1074,8 +1678,6 @@ fn view_settings(
         }
     };
     let hidden = {
-        let entity = entity.clone();
-        let focus = focus.clone();
         checkbox(
             "hidden",
             t!(cx, "Hidden files"),
@@ -1085,24 +1687,7 @@ fn view_settings(
         .tab_stop(false)
         .on_change(move |_, _, window, cx| {
             let _ = entity.update(cx, |this, cx| {
-                this.options.include_hidden = !this.options.include_hidden;
-                this.start_scan(cx);
-            });
-            window.focus(&focus, cx);
-        })
-    };
-    let apparent = {
-        checkbox(
-            "apparent",
-            t!(cx, "Apparent size"),
-            check(app.options.apparent_size),
-            cx,
-        )
-        .tab_stop(false)
-        .on_change(move |_, _, window, cx| {
-            let _ = entity.update(cx, |this, cx| {
-                this.options.apparent_size = !this.options.apparent_size;
-                this.start_scan(cx);
+                this.toggle_hidden(cx);
             });
             window.focus(&focus, cx);
         })
@@ -1229,211 +1814,7 @@ fn view_settings(
         .child(history)
         .child(mode)
         .child(hidden)
-        .child(apparent)
         .child(depth_control)
-        .child(power_efficiency(app, cx))
-}
-
-/// What the tooltip says the choice will do, where the gauge alone cannot.
-/// Measured on an 18-core Apple silicon Mac scanning its whole Data volume
-/// (medians of three): 4 workers 209 s and 433 CPU-seconds, 8 workers 133 s
-/// and 580, 18 workers 137 s and 1,314. Elsewhere the shape is expected, not
-/// measured, so it gives no numbers.
-const POWER_TRADEOFF: &str = if cfg!(target_os = "macos") {
-    "Up to about 8 workers a scan finishes sooner: a whole drive took a \
-     third less time with 8 than with Balanced. Past that it is no faster, \
-     but uses over twice the CPU and runs the fans at full speed."
-} else {
-    "More workers finish a scan sooner only up to a point. Past it they \
-     use more CPU for no gain, and can run the fans at full speed."
-};
-
-/// How hard a scan may work, as a signal gauge framed like Depth; the
-/// presets are in a menu built like the sibling menu, so the control costs
-/// the bar no more than one button. Like the other settings, focus returns
-/// to the treemap.
-fn power_efficiency(app: &Disktree, cx: &Context<'_, Disktree>) -> Div {
-    use crate::power::{self, PowerEfficiency};
-
-    let theme = cx.omarchy().clone();
-    let cpus = app.cpu_threads;
-    let threads = app.options.threads.max_threads.min(cpus);
-    let name = t!(cx, app.power_choice.map_or("Custom", PowerEfficiency::name));
-    let open = app.power_menu.is_some();
-    let trigger = div()
-        .id("power-efficiency")
-        .debug_selector(|| "power-efficiency".into())
-        .flex()
-        .flex_row()
-        .items_center()
-        .border_1()
-        .border_color(theme.control_border())
-        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            this.power_hover = *hovered;
-            cx.notify();
-        }))
-        .child(
-            button("power-toggle", "", ButtonVariant::Secondary, cx)
-                .accessibility_label(t!(cx, "Power Efficiency: {0}", name))
-                .selected(open)
-                .tab_stop(false)
-                .child(widgets::signal(
-                    PowerEfficiency::signal(threads, cpus),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_size(text::CAPTION)
-                        .text_color(theme.secondary)
-                        .child("\u{25be}"),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_power_menu(cx);
-                    window.focus(&this.focus, cx);
-                })),
-        );
-    // An open menu says it all; the tooltip would only cover it.
-    let trigger = if open {
-        trigger
-    } else {
-        with_tooltip(
-            trigger,
-            t!(
-                cx,
-                "Power Efficiency: {0} · {1} of {2} CPUs\n{3}\nUsed from the next scan, and remembered.",
-                name,
-                power::workers(threads, crate::i18n::language(cx)),
-                cpus,
-                t!(cx, POWER_TRADEOFF)
-            ),
-        )
-    };
-    let mut control = div().relative().child(trigger);
-    let Some(highlighted) = app.power_menu else {
-        return control;
-    };
-
-    let mut menu = div()
-        .id("power-menu")
-        .debug_selector(|| "power-menu".into())
-        .occlude()
-        .flex()
-        .flex_col()
-        .w(size::POWER_MENU)
-        .p(space::XS)
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.control_border())
-        .shadow_lg()
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-            if !this.power_hover {
-                this.power_menu = None;
-                cx.notify();
-            }
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .px(space::SM)
-                .py(space::XS)
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary.opacity(0.8))
-                .child(t!(cx, "Scan workers"))
-                .child(t!(cx, "{0} CPUs", cpus)),
-        );
-    for (index, preset) in PowerEfficiency::ALL.into_iter().enumerate() {
-        let offered = preset.available(cpus);
-        let current = app.power_choice == Some(preset);
-        let count = preset.threads(cpus);
-        let row = div()
-            .id(preset.key())
-            .debug_selector(move || preset.key().into())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(space::MD)
-            .px(space::SM)
-            .py(space::XS)
-            .when(index == highlighted && offered, |this| {
-                this.bg(theme.hover_fill())
-            })
-            // The saved preset keeps its check wherever the highlight goes;
-            // bold alone read as losing to the fill under the pointer.
-            .child(div().flex_shrink_0().w(icon::SM).when(current, |this| {
-                this.debug_selector(|| "power-check".into()).child(
-                    gpui_omarchy::icon(gpui_omarchy::IconName::Check)
-                        .size(icon::SM)
-                        .text_color(theme.accent),
-                )
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(text::BODY)
-                    .text_color(theme.bright)
-                    .when(current, |this| this.font_weight(FontWeight::BOLD))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(t!(cx, preset.name())),
-            )
-            .child(div().flex_shrink_0().w(size::ROW_BAR).child(widgets::bar(
-                count as f32 / cpus as f32,
-                theme.accent,
-                cx,
-            )))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(size::SIZE_LANE)
-                    .flex()
-                    .justify_end()
-                    .text_size(text::BODY)
-                    .text_color(theme.secondary)
-                    .child(power::workers(count, crate::i18n::language(cx))),
-            );
-        // A preset this machine cannot tell apart from the one below it is
-        // shown, so the scale stays the same everywhere, but not offered.
-        let row = if offered {
-            // The pointer moves the one highlight the arrows move, so two
-            // filled rows never compete with the check.
-            row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered && this.power_menu.is_some() {
-                    this.power_menu = Some(index);
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.set_power_efficiency(preset, cx);
-                window.focus(&this.focus, cx);
-            }))
-        } else {
-            let below = t!(cx, PowerEfficiency::ALL[index - 1].name());
-            with_tooltip(
-                row.opacity(0.45),
-                t!(cx, "Same as {0} with {1} CPUs", below, cpus),
-            )
-        };
-        menu = menu.child(row);
-    }
-    control = control.child(
-        div().absolute().top_full().right_0().child(
-            deferred(
-                // Hung from the gauge's right edge: the bar's last control,
-                // so the menu opens inward rather than off the window.
-                anchored()
-                    .anchor(gpui_kit::Anchor::TopRight)
-                    .snap_to_window_with_margin(px(8.))
-                    .offset(gpui_kit::point(px(0.), px(4.)))
-                    .child(menu),
-            )
-            .with_priority(2),
-        ),
-    );
-    control
 }
 
 // ── trail and legend ────────────────────────────────────────────────────
@@ -1453,7 +1834,7 @@ fn trail_and_legend(
         .px(space::LG)
         .py(space::SM)
         .child(scan_totals(app, theme, cx));
-    if app.find_open || !app.find.is_empty() {
+    if app.find.is_visible() {
         row = row.child(find_field(app, theme, cx));
     }
     row.child(div().flex_1()).child(legend(app, theme, cx))
@@ -1466,10 +1847,11 @@ fn scan_totals(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         return div()
             .text_size(text::CAPTION)
             .text_color(theme.secondary)
-            .child(t!(
-                cx,
+            .child(if app.is_refreshing() {
+                t!(cx, "Refreshing · showing the previous scan")
+            } else {
                 "Live overview · incomplete · top-level contributions"
-            ));
+            });
     }
     let tree = app.tree();
     let bytes = tree.map_or(app.progress.bytes, |node| node.bytes);
@@ -1498,6 +1880,13 @@ fn scan_totals(app: &Disktree, theme: &Theme, cx: &App) -> Div {
                 widgets::human_count(errors)
             )))
         })
+        .when(
+            matches!(
+                app.freshness,
+                Some(disktree_scanner::Freshness::Fresh { .. })
+            ),
+            |this| this.child("· cached"),
+        )
 }
 
 /// The key to the colours: the categories, or the age ramp in age mode.
@@ -1542,6 +1931,21 @@ fn legend(app: &Disktree, theme: &Theme, cx: &App) -> Div {
     }
     let ground = palette::category_fill(theme, Category::Other, 0);
     let hatch = cx.omarchy().bright.opacity(0.5);
+    let show_queued = app.is_refreshing();
+    let show_stale = matches!(
+        app.freshness,
+        Some(disktree_scanner::Freshness::Stale { .. })
+    );
+    let stale_swatch = div()
+        .flex_shrink_0()
+        .size(size::SWATCH)
+        .bg(palette::mix(ground, theme.inset, 0.28));
+    let queued_swatch = div()
+        .flex_shrink_0()
+        .size(size::SWATCH)
+        .bg(palette::mix(ground, theme.inset, 0.42))
+        .border_1()
+        .border_color(theme.control_border());
     div()
         .flex()
         .flex_row()
@@ -1553,6 +1957,10 @@ fn legend(app: &Disktree, theme: &Theme, cx: &App) -> Div {
             widgets::hatch_swatch(hatch, ground),
             t!(cx, "Reclaimable"),
         ))
+        .when(show_stale, |row| {
+            row.child(item(stale_swatch, t!(cx, "Stale")))
+        })
+        .when(show_queued, |row| row.child(item(queued_swatch, "Queued")))
         .child(lane)
 }
 
@@ -1598,9 +2006,11 @@ fn side_panel(
         .border_color(theme.divider())
         .bg(theme.surface)
         .child(handle)
-        .child(if app.is_indexing() {
+        .child(if app.tree().is_none() && app.is_indexing() {
             indexing_progress(app, theme, cx)
-        } else { selection_section(app, theme, cx) })
+        } else {
+            selection_section(app, theme, cx)
+        })
         .child(rule())
         // The lists scroll; the selection above and the disk below stay put,
         // so the two numbers that matter never leave the screen.
@@ -1617,81 +2027,244 @@ fn side_panel(
                 .child(rule())
                 .child(marked_section(app, theme, cx)),
         )
+        .when(app.tree().is_some() && app.is_indexing(), |panel| {
+            panel.child(indexing_progress(app, theme, cx))
+        })
         .children(notice_line(app, theme, cx))
         .children(privacy_line(app, theme, cx))
         .children(administrator_line(app, theme, cx))
         .child(disk_section(app, theme, cx))
 }
 
-/// What the keys act on: its name and place, its size set large with its
-/// share of the scan, when it was last written, what git says, and the two
-/// things to do with it.
+/// What the keys act on: compact, static-height summary with Open, Mark and
+/// Refresh icon controls in the top right so the lists below never jump.
 fn selection_section(
     app: &Disktree,
     theme: &Theme,
     cx: &Context<'_, Disktree>,
 ) -> Div {
+    let target = app.action_target().unwrap_or_else(|| app.crumbs.clone());
+    let node = app.node_at(&target);
+    let path = app.path_at(&target);
+    let marked = path.as_deref().is_some_and(|path| app.marks.contains(path));
+    let covered_by = marks_ancestor(app, path.as_deref());
+    let is_current_root = target == app.crumbs;
+    let can_open = node.is_some_and(|n| n.is_dir() && !is_current_root);
+    let can_mark = node.is_some() && !is_current_root;
+    let highlight = palette::highlight(theme);
+
+    let open_crumbs = target.clone();
+    let open_btn = with_tooltip(
+        button("open", "", ButtonVariant::Outline, cx)
+            .accessibility_label("Open directory")
+            .debug_selector(|| "selection-open".into())
+            .tab_stop(false)
+            .px(space::XS)
+            .py(space::XS)
+            .disabled(!can_open)
+            .child(
+                gpui_omarchy::icon(gpui_omarchy::IconName::FolderOpen)
+                    .size(icon::SM)
+                    .text_color(if can_open {
+                        theme.foreground
+                    } else {
+                        theme.secondary
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.go_to(open_crumbs.clone(), cx);
+                window.focus(&this.focus, cx);
+            })),
+        t!(cx, "Open directory · Enter"),
+    );
+
+    let ancestor = path.as_deref().and_then(|path| app.marked_ancestor(path));
+    let mark_crumbs = target.clone();
+    let unmark_mode = marked || covered_by.is_some();
+    let mark_tip = match &ancestor {
+        Some(ancestor) if !marked => {
+            t!(
+                cx,
+                "Unmark {0} · Space",
+                short_name(ancestor, app.path_style())
+            )
+        }
+        _ if marked => t!(cx, "Unmark · Space").to_owned(),
+        _ => t!(cx, "Mark for removal · Space").to_owned(),
+    };
+    let mark_glyph = if unmark_mode {
+        gpui_omarchy::IconName::Close
+    } else {
+        gpui_omarchy::IconName::Delete
+    };
+    let mark_icon_color = if !can_mark {
+        theme.secondary
+    } else if unmark_mode {
+        theme.danger
+    } else {
+        theme.foreground
+    };
+    let mark_btn_inner = button(
+        "mark",
+        "",
+        if unmark_mode && can_mark {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Outline
+        },
+        cx,
+    )
+    .accessibility_label(mark_tip.clone())
+    .debug_selector(|| "selection-mark".into())
+    .tab_stop(false)
+    .px(space::XS)
+    .py(space::XS)
+    .disabled(!can_mark)
+    .child(
+        gpui_omarchy::icon(mark_glyph)
+            .size(icon::SM)
+            .text_color(mark_icon_color),
+    )
+    .on_click(cx.listener(move |this, _, window, cx| {
+        if let Some(ancestor) = ancestor.as_deref().filter(|_| !marked) {
+            this.unmark(ancestor, cx);
+        } else {
+            this.toggle_mark(&mark_crumbs.clone(), cx);
+        }
+        window.focus(&this.focus, cx);
+    }));
+    let mark_btn_inner = if unmark_mode && can_mark {
+        mark_btn_inner.border_color(theme.danger)
+    } else {
+        mark_btn_inner
+    };
+    let mark_btn = with_tooltip(mark_btn_inner, mark_tip);
+
+    let refresh_btn = with_tooltip(
+        button("refresh-scan", "", ButtonVariant::Outline, cx)
+            .accessibility_label("Refresh scan")
+            .debug_selector(|| "refresh-scan".into())
+            .tab_stop(false)
+            .px(space::XS)
+            .py(space::XS)
+            .disabled(app.is_indexing())
+            .child(
+                gpui_omarchy::icon(gpui_omarchy::IconName::RotateCw)
+                    .size(icon::SM)
+                    .text_color(theme.foreground),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.refresh_scan(cx);
+                window.focus(&this.focus, cx);
+            })),
+        "Refresh scan · r",
+    );
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(space::SM)
+        .child(widgets::eyebrow("Selection", cx))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::XS)
+                .child(refresh_btn)
+                .child(open_btn)
+                .child(mark_btn),
+        );
+
     let section = div()
+        .debug_selector(|| "selection-section".into())
         .flex()
         .flex_col()
-        .gap(space::MD)
-        .child(widgets::eyebrow(t!(cx, "Selection"), cx));
-    let target = app.action_target().unwrap_or_else(|| app.crumbs.clone());
-    let Some(node) = app.node_at(&target) else {
+        .gap(space::SM)
+        .h(size::SELECTION_HEIGHT)
+        .flex_shrink_0()
+        .overflow_hidden()
+        .child(header);
+
+    let Some(node) = node else {
         return section.child(
             div()
                 .text_color(theme.secondary)
                 .child(t!(cx, "Point at a tile or select one with the arrows")),
         );
     };
-    let path = app.path_at(&target);
     let root_value = app.tree().map_or(0, |tree| tree.bytes);
-    let marked = path.as_deref().is_some_and(|path| app.marks.contains(path));
-    let covered_by = marks_ancestor(app, path.as_deref());
-    let is_current_root = target == app.crumbs;
-    let highlight = palette::highlight(theme);
 
-    let identity = div()
-        .flex()
-        .flex_col()
-        .gap(space::XS)
-        .min_w_0()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(space::SM)
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(space::XS)
-                        .h(text::HEADING)
-                        .bg(palette::category_accent(theme, node.category)),
-                )
-                .child(
-                    div()
-                        .text_size(text::HEADING)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.bright)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(node.name.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(path.as_deref().map_or_else(String::new, |path| {
-                    crate::marks::display_path(path, app.home.as_deref())
-                })),
-        );
+    let identity =
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::XXS)
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(space::SM)
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(space::XS)
+                            .h(text::HEADING)
+                            .bg(palette::category_accent(theme, node.category)),
+                    )
+                    .child(
+                        div()
+                            .text_size(text::HEADING)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.bright)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(node.name.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(path.as_deref().map_or_else(String::new, |path| {
+                        app.display_path(path)
+                    })),
+            );
+
+    let mut chips = Vec::new();
+    match app.tile_freshness(&target) {
+        treemap_view::TileFreshness::Fresh => {}
+        treemap_view::TileFreshness::Stale => {
+            chips.push(widgets::chip(t!(cx, "Stale"), theme.secondary, cx));
+        }
+        treemap_view::TileFreshness::Scheduled => {
+            chips.push(widgets::chip("Queued", theme.secondary, cx));
+        }
+        treemap_view::TileFreshness::Updating => {
+            chips.push(widgets::chip("Refreshing…", theme.foreground, cx));
+        }
+    }
+    if marked {
+        chips.push(widgets::chip("Marked", theme.danger, cx));
+    } else if let Some(ancestor) = &covered_by {
+        chips.push(widgets::chip(
+            format!("Goes with {ancestor}"),
+            theme.danger,
+            cx,
+        ));
+    }
+    if node.read_error {
+        chips.push(widgets::chip("Partly unreadable", theme.warning, cx));
+    }
 
     let (number, unit) = match app.options.metric {
         Metric::Bytes => widgets::split_size(&human_bytes(node.bytes)),
@@ -1703,14 +2276,33 @@ fn selection_section(
     let measure = div()
         .flex()
         .flex_col()
-        .gap(space::SM)
-        .child(widgets::measure(
-            number,
-            text::DISPLAY,
-            unit,
-            text::TITLE,
-            cx,
-        ))
+        .gap(space::XS)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_between()
+                .gap(space::SM)
+                .child(widgets::measure(
+                    number,
+                    text::FIGURE,
+                    unit,
+                    text::BODY,
+                    cx,
+                ))
+                .when(!chips.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(space::XS)
+                            .overflow_hidden()
+                            .children(chips),
+                    )
+                }),
+        )
         .child(widgets::bar(share, highlight, cx));
 
     let fourth = if app.remote.is_none()
@@ -1747,11 +2339,12 @@ fn selection_section(
     let grid = div()
         .flex()
         .flex_col()
-        .gap(space::MD)
+        .gap(space::SM)
         .child(
             div()
                 .flex()
                 .flex_row()
+                .gap(space::SM)
                 .child(div().flex_1().min_w_0().child(widgets::figure(
                     t!(cx, "Of scan"),
                     widgets::percent(node.bytes, root_value),
@@ -1769,6 +2362,7 @@ fn selection_section(
             div()
                 .flex()
                 .flex_row()
+                .gap(space::SM)
                 .child(div().flex_1().min_w_0().child(widgets::figure(
                     t!(cx, "Last write"),
                     widgets::ago(
@@ -1782,98 +2376,7 @@ fn selection_section(
                 .child(div().flex_1().min_w_0().child(fourth)),
         );
 
-    // Only states that change the decision earn a badge.
-    let mut chips = Vec::new();
-    if marked {
-        chips.push(widgets::chip(t!(cx, "Marked"), theme.danger, cx));
-    }
-    if let Some(ancestor) = &covered_by {
-        chips.push(widgets::chip(
-            t!(cx, "Goes with {0}", ancestor),
-            theme.danger,
-            cx,
-        ));
-    }
-    if node.read_error {
-        chips.push(widgets::chip(
-            t!(cx, "Partly unreadable"),
-            theme.warning,
-            cx,
-        ));
-    }
-    let badges = (!chips.is_empty()).then(|| {
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(space::XS)
-            .children(chips)
-    });
-
-    // Open is secondary: Enter already does it. Marking is the action this
-    // tool exists for, so it takes the highlight.
-    let mut actions = div().flex().flex_row().gap(space::SM);
-    if !is_current_root {
-        if node.is_dir() {
-            let crumbs = target.clone();
-            actions = actions.child(
-                button("open", t!(cx, "Open"), ButtonVariant::Outline, cx)
-                    .tab_stop(false)
-                    .flex_1()
-                    .justify_center()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.go_to(crumbs.clone(), cx);
-                        window.focus(&this.focus, cx);
-                    })),
-            );
-        }
-        // Inside a marked directory there is nothing to mark on its own: it
-        // goes with that directory, so the button offers to keep it by
-        // unmarking the directory instead.
-        let ancestor =
-            path.as_deref().and_then(|path| app.marked_ancestor(path));
-        let crumbs = target;
-        let label = match &ancestor {
-            Some(ancestor) if !marked => {
-                t!(cx, "Unmark {0}", short_name(ancestor))
-            }
-            _ if marked => t!(cx, "Unmark").to_string(),
-            _ => t!(cx, "Mark for removal").to_string(),
-        };
-        let mark = button("mark", label, ButtonVariant::Primary, cx)
-            .tab_stop(false)
-            .flex_1()
-            .justify_center()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(ancestor) = ancestor.as_deref().filter(|_| !marked)
-                {
-                    this.unmark(ancestor, cx);
-                } else {
-                    this.toggle_mark(&crumbs.clone(), cx);
-                }
-                window.focus(&this.focus, cx);
-            }));
-        let filled = !marked && covered_by.is_none();
-        actions = actions.child(if filled {
-            let on = palette::on_highlight(theme);
-            mark.bg(highlight)
-                .border_color(highlight)
-                .text_color(on)
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(move |style| {
-                    style.bg(highlight.opacity(0.85)).border_color(highlight)
-                })
-        } else {
-            mark
-        });
-    }
-
-    section
-        .child(identity)
-        .child(measure)
-        .child(grid)
-        .children(badges)
-        .child(actions)
+    section.child(identity).child(measure).child(grid)
 }
 
 /// The biggest things that could plausibly go, with their total.
@@ -2107,10 +2610,7 @@ fn marked_section(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(crate::marks::display_path(
-                            &item.path,
-                            app.home.as_deref(),
-                        )),
+                        .child(app.display_path(&item.path)),
                 )
                 .child(
                     div()
@@ -2347,7 +2847,7 @@ fn disk_section(
         )
         .child(div().flex_1())
         .child(
-            button("volumes", t!(cx, "Source…"), ButtonVariant::Secondary, cx)
+            button("volumes", t!(cx, "Switch…"), ButtonVariant::Outline, cx)
                 .tab_stop(false)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_volumes(cx);
@@ -2582,7 +3082,7 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
                 .child(format!("{:.1}\u{00d7}", app.view.scale)),
         );
     }
-    let scan = if app.scan.is_some() || app.remote_scan.is_some() {
+    let scan = if app.is_indexing() {
         t!(cx, "Indexing · incomplete").to_string()
     } else if app.progress.cancelled {
         t!(
@@ -2713,101 +3213,197 @@ fn indexing_compact(
 
 /// Progress has one owner. Stable rows and mono values prevent digit,
 // unit and path changes from pushing the rest of the screen around.
+/// Dense, unified scan status card used for both initial cold indexing and
+/// background cache refreshes. Every row uses fixed heights and equal flex
+/// columns so live counters and long paths never shift the sidebar layout.
 fn indexing_progress(
     app: &Disktree,
     theme: &Theme,
     cx: &Context<'_, Disktree>,
 ) -> Div {
     let elapsed = app.scan_started.map_or(0, |at| at.elapsed().as_secs());
-    let row = |label: &'static str, value: String, id: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(size::PROGRESS_ROW)
-            .child(div().text_color(theme.secondary).child(label))
-            .child(
-                div()
-                    .debug_selector(move || id.into())
-                    .w(size::PROGRESS_VALUE)
-                    .text_right()
-                    .font_family(theme.mono_font.clone())
-                    .child(value),
-            )
+    let (heading, why) = app.scan_activity_summary(cx).unwrap_or_else(|| {
+        (
+            if app.is_refreshing() {
+                t!(cx, "Refreshing").into()
+            } else {
+                t!(cx, "Scanning").into()
+            },
+            if app.remote.is_some() {
+                t!(cx, app.remote_progress.stage.label()).to_owned()
+            } else {
+                t!(cx, "Reading this computer").into()
+            },
+        )
+    });
+    let meta_badge = if app.progress.errors > 0 {
+        format!(
+            "{elapsed} s · {} err",
+            widgets::human_count(app.progress.errors)
+        )
+    } else {
+        format!("{elapsed} s")
     };
     let path = if app.remote.is_some() {
-        app.remote_progress.directory.as_ref()
+        app.remote_progress.directory.as_deref()
     } else {
-        app.scan_preview
-            .as_ref()
-            .and_then(|preview| preview.directory.as_ref())
+        app.active_scan_path.as_deref().or_else(|| {
+            app.scan_preview
+                .as_ref()
+                .and_then(|preview| preview.directory.as_deref())
+        })
     };
     let full_path = path.map_or_else(
-        || t!(cx, "Directory not reported yet").into(),
+        || t!(cx, "Waiting for first directory…").into(),
         |path| path.display().to_string(),
     );
-    let mut parts = path
-        .map(|path| {
-            path.components()
-                .rev()
-                .take(3)
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    parts.reverse();
-    let short_path = if path.is_some_and(|path| path.components().count() > 3) {
-        format!("…/{}", parts.join("/"))
+    // Split by the scanned machine's rules: a Unix host's `a\b` is one name.
+    let names = path.map(|path| app.path_style().names(path));
+    let names = names.as_deref().unwrap_or_default();
+    let short_path = if names.len() > 3 {
+        format!("…/{}", names[names.len() - 3..].join("/"))
     } else {
         full_path.clone()
     };
+
+    let stat = |label: &'static str, value: String, id: &'static str| {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .debug_selector(move || id.into())
+                    .h(size::PROGRESS_ROW)
+                    .truncate()
+                    .font_family(theme.mono_font.clone())
+                    .text_size(text::BODY)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.bright)
+                    .child(value),
+            )
+            .child(
+                div()
+                    .h(size::PROGRESS_ROW)
+                    .truncate()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .child(label),
+            )
+    };
+
     div()
         .debug_selector(|| "indexing-progress".into())
         .flex()
         .flex_col()
         .min_w_0()
         .gap(space::XS)
-        .text_size(text::BODY)
-        .text_color(theme.foreground)
-        .child(widgets::eyebrow(t!(cx, "Indexing"), cx))
-        .child(div().h(size::PROGRESS_ROW).truncate().child(
-            if app.remote.is_some() {
-                t!(cx, app.remote_progress.stage.label())
-            } else {
-                t!(cx, "Reading this computer")
-            },
-        ))
-        .child(row(
-            t!(cx, "Files"),
-            widgets::human_count(app.progress.files),
-            "indexing-files",
-        ))
-        .child(row(
-            t!(cx, "Directories"),
-            widgets::human_count(app.progress.dirs),
-            "indexing-dirs",
-        ))
-        .child(row(
-            t!(cx, "Measured"),
-            human_bytes(app.progress.bytes),
-            "indexing-bytes",
-        ))
-        .child(row(
-            t!(cx, "Read errors"),
-            widgets::human_count(app.progress.errors),
-            "indexing-errors",
-        ))
-        .child(row(
-            t!(cx, "Elapsed"),
-            format!("{elapsed} s"),
-            "indexing-elapsed",
-        ))
+        .p(space::MD)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.divider())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(space::SM)
+                .h(size::PROGRESS_ROW)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(space::XS)
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            gpui_omarchy::icon(
+                                gpui_omarchy::IconName::RotateCw,
+                            )
+                            .size(icon::SM)
+                            .text_color(theme.accent)
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(widgets::eyebrow(heading, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(theme.mono_font.clone())
+                                .text_size(text::CAPTION)
+                                .text_color(theme.secondary)
+                                .child(format!("· {meta_badge}")),
+                        ),
+                )
+                .child(with_tooltip(
+                    button(
+                        "cancel-scan",
+                        t!(cx, "Stop"),
+                        ButtonVariant::Outline,
+                        cx,
+                    )
+                    .tab_stop(false)
+                    .px(space::XS)
+                    .py(space::XXS)
+                    .on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.cancel_scan(cx);
+                            window.focus(&this.focus, cx);
+                        },
+                    )),
+                    t!(cx, "Stop scan · Esc"),
+                )),
+        )
         .child(
             div()
                 .h(size::PROGRESS_ROW)
+                .min_w_0()
+                .truncate()
                 .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .child(t!(cx, "Recent directory")),
+                .text_color(theme.foreground)
+                .child(why),
+        )
+        .when_some(app.auth_url.clone(), |panel, url| {
+            panel.child(
+                button(
+                    "indexing-auth-link",
+                    t!(cx, "Open login link"),
+                    ButtonVariant::Outline,
+                    cx,
+                )
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&url);
+                }),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(space::SM)
+                .pt(space::XXS)
+                .child(stat(
+                    t!(cx, "Measured"),
+                    human_bytes(app.progress.bytes),
+                    "indexing-bytes",
+                ))
+                .child(stat(
+                    t!(cx, "Files"),
+                    widgets::human_count(app.progress.files),
+                    "indexing-files",
+                ))
+                .child(stat(
+                    t!(cx, "Dirs"),
+                    widgets::human_count(app.progress.dirs),
+                    "indexing-dirs",
+                )),
         )
         .child(with_tooltip(
             div()
@@ -2817,34 +3413,21 @@ fn indexing_progress(
                 .min_w_0()
                 .truncate()
                 .font_family(theme.mono_font.clone())
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
                 .child(short_path),
             full_path,
         ))
-        .child(
-            div()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .child(t!(cx, "Preview only · provisional totals")),
-        )
-        .child(
-            button(
-                "cancel-scan",
-                t!(cx, "Stop indexing"),
-                ButtonVariant::Outline,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.cancel_scan(cx);
-                window.focus(&this.focus, cx);
-            })),
-        )
 }
 
 fn find_field(app: &Disktree, theme: &Theme, cx: &App) -> Div {
+    let applied = app.find.is_applied();
+    let editing = app.find.is_editing();
+    let query = app.find.query();
     // What the text matches, said beside it as it is typed, and what Enter
     // and Escape will do with it.
-    let (summary, hint) = match app.matches.as_deref() {
-        _ if app.finding && app.matches.is_none() => {
+    let (summary, hint) = match app.find.matches() {
+        None if app.find.is_searching() => {
             (t!(cx, "searching…").to_string(), "")
         }
         None => (String::new(), t!(cx, "type to filter")),
@@ -2865,7 +3448,7 @@ fn find_field(app: &Disktree, theme: &Theme, cx: &App) -> Div {
                 },
                 human_bytes(matches.bytes)
             ),
-            if app.filter_applied {
+            if applied {
                 t!(cx, "esc clears")
             } else {
                 t!(cx, "enter shows only these")
@@ -2882,9 +3465,9 @@ fn find_field(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         .py(space::XS)
         .min_w_0()
         .border_1()
-        .border_color(if app.find_open {
+        .border_color(if editing {
             theme.accent
-        } else if app.filter_applied {
+        } else if applied {
             highlight
         } else {
             theme.control_border()
@@ -2894,24 +3477,20 @@ fn find_field(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         .child(
             gpui_omarchy::icon(gpui_omarchy::IconName::Search)
                 .size(icon::SM)
-                .text_color(if app.filter_applied {
-                    highlight
-                } else {
-                    theme.secondary
-                }),
+                .text_color(if applied { highlight } else { theme.secondary }),
         )
-        .child(if app.find.is_empty() {
+        .child(if query.is_empty() {
             div()
                 .text_color(theme.secondary.opacity(0.7))
                 .child(t!(cx, "Filter by name"))
         } else {
-            div().text_color(theme.bright).child(app.find.clone())
+            div().text_color(theme.bright).child(query.to_owned())
         })
         .when(!summary.is_empty(), |this| {
             this.child(
                 div()
                     .text_size(text::CAPTION)
-                    .text_color(if app.filter_applied {
+                    .text_color(if applied {
                         highlight
                     } else {
                         theme.secondary
@@ -2929,8 +3508,8 @@ fn find_field(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         )
 }
 
-fn short_name(path: &std::path::Path) -> String {
-    path.file_name().map_or_else(
+fn short_name(path: &std::path::Path, style: PathStyle) -> String {
+    style.file_name(path).map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
@@ -2945,8 +3524,8 @@ fn marks_ancestor(
     app.marks
         .items()
         .iter()
-        .filter(|item| item.path != path && path.starts_with(&item.path))
-        .map(|item| short_name(&item.path))
+        .filter(|item| app.path_style().is_below(path, &item.path))
+        .map(|item| short_name(&item.path, app.path_style()))
         .next()
 }
 
@@ -3052,7 +3631,7 @@ fn mark_row(
     cx: &Context<'_, Disktree>,
 ) -> Div {
     let root_value = app.tree().map_or(0, |tree| tree.bytes);
-    let path_text = crate::marks::display_path(&item.path, app.home.as_deref());
+    let path_text = app.display_path(&item.path);
     let color = if blocked.is_some() || covered {
         theme.secondary
     } else {
@@ -3088,7 +3667,7 @@ fn mark_row(
                     div()
                         .min_w_0()
                         .text_color(color)
-                        .child(short_name(&item.path)),
+                        .child(short_name(&item.path, app.path_style())),
                 )
                 .child(
                     div()
@@ -3278,7 +3857,7 @@ fn review_summary(
                     .text_color(theme.warning)
                     .child(format!(
                         "{}: {}",
-                        short_name(&item.path),
+                        short_name(&item.path, app.path_style()),
                         t!(cx, &item.reason)
                     )),
             );
@@ -3518,7 +4097,7 @@ fn running(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
                         } else {
                             theme.danger
                         })
-                        .child(short_name(path)),
+                        .child(short_name(path, app.path_style())),
                 )
                 .children(outcome.as_ref().err().map(|error| {
                     div()
@@ -3615,7 +4194,11 @@ fn done(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
                 .flex_row()
                 .gap(space::SM)
                 .text_size(text::CAPTION)
-                .child(div().text_color(theme.danger).child(short_name(path)))
+                .child(
+                    div()
+                        .text_color(theme.danger)
+                        .child(short_name(path, app.path_style())),
+                )
                 .child(div().text_color(theme.secondary).child(
                     outcome.as_ref().err().cloned().unwrap_or_default(),
                 )),
@@ -3674,7 +4257,7 @@ fn done(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
     if let Some(space) = app.space {
         body = body.child(widgets::space_meter(space, 0, cx));
     }
-    if app.scan.is_some() {
+    if app.is_indexing() {
         body = body.child(widgets::meter_row(
             t!(cx, "re-scanning"),
             t!(cx, "{0} files", widgets::human_count(app.progress.files)),
@@ -3829,7 +4412,7 @@ fn card_surface(cx: &gpui_kit::App) -> Div {
         .border_color(theme.control_border())
         .bg(theme.background.opacity(0.93))
         .text_color(theme.foreground)
-        .font_family(theme.font.clone())
+        .font_family(appearance::font(theme))
         .text_size(text::CAPTION)
 }
 
@@ -3884,85 +4467,109 @@ fn node_card(
     let hidden = node.name.starts_with('.');
     let covered = marks_ancestor(app, path.as_deref());
 
-    let mut tip = div()
-        .flex()
-        .flex_col()
-        .gap(space::XS)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(space::XS)
-                .child(
-                    gpui_omarchy::icon(if node.is_dir() {
-                        gpui_omarchy::IconName::FolderOpen
-                    } else {
-                        gpui_omarchy::IconName::File
-                    })
-                    .size(icon::SM)
-                    .text_color(theme.secondary),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.bright)
-                        .child(node.name.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .child(path.as_deref().map_or_else(String::new, |path| {
-                    crate::marks::display_path(path, app.home.as_deref())
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(space::SM)
-                .child(
-                    div()
-                        .text_size(text::TITLE)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.bright)
-                        .child(human_bytes(node.bytes)),
-                )
-                .child(widgets::glyph_bar(
-                    node.bytes,
-                    parent_value.max(1),
-                    10,
-                    theme.secondary,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_size(text::CAPTION)
-                        .text_color(theme.secondary)
-                        .child(widgets::percent(node.bytes, parent_value)),
-                ),
-        )
-        .child(
-            div()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .child(t!(
-                    cx,
-                    "{0} files · {1} dirs · {2} direct",
-                    widgets::human_count(node.files),
-                    widgets::human_count(
-                        u64::from(node.dirs)
-                            .saturating_sub(u64::from(node.is_dir()))
+    let mut tip =
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::XS)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(space::XS)
+                    .child(
+                        gpui_omarchy::icon(if node.is_dir() {
+                            gpui_omarchy::IconName::FolderOpen
+                        } else {
+                            gpui_omarchy::IconName::File
+                        })
+                        .size(icon::SM)
+                        .text_color(theme.secondary),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.bright)
+                            .child(node.name.to_string()),
                     ),
-                    human_bytes(node.own_bytes())
-                )),
-        );
+            )
+            .child(
+                div()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .child(path.as_deref().map_or_else(String::new, |path| {
+                        app.display_path(path)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(space::SM)
+                    .child(
+                        div()
+                            .text_size(text::TITLE)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.bright)
+                            .child(human_bytes(node.bytes)),
+                    )
+                    .child(widgets::glyph_bar(
+                        node.bytes,
+                        parent_value.max(1),
+                        10,
+                        theme.secondary,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(text::CAPTION)
+                            .text_color(theme.secondary)
+                            .child(widgets::percent(node.bytes, parent_value)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .child(format!(
+                        "{} files · {} dirs · {} direct",
+                        widgets::human_count(node.files),
+                        widgets::human_count(
+                            u64::from(node.dirs)
+                                .saturating_sub(u64::from(node.is_dir()))
+                        ),
+                        human_bytes(node.own_bytes())
+                    )),
+            );
 
     let mut badges = div().flex().flex_row().gap(space::XS).flex_wrap();
+    match app.tile_freshness(crumbs) {
+        treemap_view::TileFreshness::Fresh => {}
+        treemap_view::TileFreshness::Stale => {
+            badges = badges.child(widgets::chip(
+                t!(cx, "Stale"),
+                theme.secondary,
+                cx,
+            ));
+        }
+        treemap_view::TileFreshness::Scheduled => {
+            badges = badges.child(widgets::chip(
+                "Queued for refresh",
+                theme.secondary,
+                cx,
+            ));
+        }
+        treemap_view::TileFreshness::Updating => {
+            badges = badges.child(widgets::chip(
+                "Refreshing…",
+                theme.foreground,
+                cx,
+            ));
+        }
+    }
     if hidden {
         badges =
             badges.child(widgets::chip(t!(cx, "Hidden"), theme.secondary, cx));
@@ -4010,8 +4617,12 @@ const MODIFIER_OPEN: &str = if cfg!(target_os = "macos") {
     "ctrl-o"
 };
 
-fn help_overlay(app: &Disktree, cx: &gpui_kit::App) -> Div {
-    let theme = cx.omarchy();
+fn help_overlay(app: &Disktree, cx: &Context<'_, Disktree>) -> Stateful<Div> {
+    let theme = cx.omarchy().clone();
+    let close: fn(&mut Disktree, &mut Context<'_, Disktree>) = |this, cx| {
+        this.show_help = false;
+        cx.notify();
+    };
     // Sentence case, and the tile a key acts on is always the one under the
     // pointer if the pointer moved last, else the keyboard selection.
     let rows = [
@@ -4108,55 +4719,32 @@ fn help_overlay(app: &Disktree, cx: &gpui_kit::App) -> Div {
         );
     }
 
-    div()
-        .absolute()
-        .inset_0()
+    let card = div()
         .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme.background.opacity(0.86))
+        .flex_col()
+        .gap(space::MD)
+        .w(size::HELP)
+        .p(space::XL)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .child(page_header(
+            "help-close",
+            gpui_omarchy::IconName::Keyboard,
+            "Keyboard and mouse",
+            close,
+            cx,
+        ))
+        .child(keys)
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(space::MD)
-                .w(size::HELP)
-                .p(space::XL)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(space::SM)
-                        .child(
-                            gpui_omarchy::icon(
-                                gpui_omarchy::IconName::Keyboard,
-                            )
-                            .size(icon::MD)
-                            .text_color(theme.accent),
-                        )
-                        .child(
-                            div()
-                                .text_size(text::TITLE)
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.bright)
-                                .child(t!(cx, "Keyboard and mouse")),
-                        ),
-                )
-                .child(keys)
-                .child(
-                    div()
-                        .text_size(text::CAPTION)
-                        .text_color(theme.secondary)
-                        .child(t!(
-                            cx,
-                            "? or esc closes · {0} · {1}",
-                            app.root_path.display(),
-                            t!(cx, app.options.metric.label())
-                        )),
-                ),
-        )
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .child(format!(
+                    "?, esc or a click outside closes \u{00b7} {} \u{00b7} {}",
+                    app.root_path.display(),
+                    app.options.metric.label()
+                )),
+        );
+    modal("help", &theme, card, close, cx)
 }

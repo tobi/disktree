@@ -23,8 +23,39 @@ use gpui_omarchy::{ActiveTheme, Theme};
 
 use disktree_core::classify::Category;
 
+use crate::appearance;
 use crate::palette;
 use crate::state::{Disktree, Filtered, Label, View};
+
+/// Freshness & refresh-queue state of a tile, communicated through subtle
+/// fades toward the inset surface so category hues stay calm and intact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TileFreshness {
+    /// Freshly scanned or within the cache TTL.
+    #[default]
+    Fresh,
+    /// Cached older than TTL and idle: gently faded toward `inset`.
+    Stale,
+    /// Queued for refresh in an active pass: stepped back slightly further
+    /// until it refreshes back into full colour.
+    Scheduled,
+    /// Actively being scanned right now: nearly full colour with a subtle
+    /// neutral hairline outline.
+    Updating,
+}
+
+impl TileFreshness {
+    /// Target fade toward `inset` for this freshness state (`0.0` = full colour).
+    #[must_use]
+    pub const fn fade_amount(self) -> f32 {
+        match self {
+            Self::Fresh => 0.0,
+            Self::Updating => 0.14,
+            Self::Stale => 0.28,
+            Self::Scheduled => 0.42,
+        }
+    }
+}
 
 /// How one tile should be drawn, resolved before the paint callback runs so
 /// that painting never has to look anything up.
@@ -42,6 +73,11 @@ pub struct TileDeco {
     pub reclaimable: bool,
     /// How it stands against the find text.
     pub filtered: Filtered,
+    /// Cache freshness / background refresh queue state.
+    pub freshness: TileFreshness,
+    /// Animated fade factor toward `inset` (`0.0..=0.42`) so freshness
+    /// transitions glide smoothly into colour over ~200 ms instead of popping.
+    pub freshness_fade: f32,
     /// Part of it could not be read: flagged in its corner.
     pub unreadable: bool,
     pub marked: bool,
@@ -119,6 +155,8 @@ pub fn preview(
             age_bucket: None,
             reclaimable: false,
             filtered: Filtered::Shown,
+            freshness: TileFreshness::Fresh,
+            freshness_fade: 0.0,
             unreadable: false,
             marked: false,
             covered: false,
@@ -142,7 +180,7 @@ fn mosaic_inner(
     let measured = Rc::clone(&app.treemap_size);
 
     let colors = Colors::new(&theme);
-    let font = theme.font.clone();
+    let font = appearance::font(&theme);
     let name_size = rem_px(0.75, rem);
     let size_size = rem_px(0.6875, rem);
 
@@ -217,6 +255,7 @@ struct Colors {
     selected_border: Hsla,
     marked_border: Hsla,
     marked_label: Hsla,
+    updating_border: Hsla,
     warning: Hsla,
     hatch: Hsla,
     /// Fills per category, then per depth.
@@ -268,6 +307,7 @@ impl Colors {
             selected_border: palette::highlight(theme),
             marked_border: theme.danger,
             marked_label: theme.danger,
+            updating_border: theme.foreground.opacity(0.24),
             warning: theme.warning,
             hatch: palette::hatch(theme),
             fill: CATEGORIES
@@ -301,6 +341,14 @@ impl Colors {
         let fill = match tile.age_bucket {
             Some(bucket) => self.age[bucket.min(self.age.len() - 1)][depth],
             None => self.fill[category_index(tile.category)][depth],
+        };
+        // Freshness uses subtle fades toward `inset` so category hues stay
+        // calm; `freshness_fade` interpolates smoothly over 200 ms when a
+        // square finishes scanning instead of snapping into colour.
+        let fill = if tile.freshness_fade > 0.001 {
+            palette::mix(fill, self.inset, tile.freshness_fade)
+        } else {
+            fill
         };
         // Only what matches keeps its colour; a directory holding matches
         // steps back less, so the way to them stays readable.
@@ -368,7 +416,8 @@ fn paint_tiles(
         }
 
         // A top-level directory carries a thin strip of its colour, so the
-        // first level of structure reads before any detail.
+        // first level of structure reads before any detail. Stale and queued
+        // directories dim their strip softly without changing hue.
         if tile.depth == 0
             && tile.age_bucket.is_none()
             && tile.filtered != Filtered::Out
@@ -380,10 +429,16 @@ fn paint_tiles(
                     px(2.0_f32.min(quad_bounds.size.height.as_f32())),
                 ),
             );
+            let base = colors.strip[category_index(tile.category)];
+            let strip_color = match tile.freshness {
+                TileFreshness::Fresh | TileFreshness::Updating => base,
+                TileFreshness::Stale => base.opacity(0.55),
+                TileFreshness::Scheduled => base.opacity(0.38),
+            };
             window.paint_quad(quad(
                 strip,
                 Corners::default(),
-                colors.strip[category_index(tile.category)],
+                strip_color,
                 none,
                 colors.hover_border,
                 solid,
@@ -416,6 +471,12 @@ fn paint_tiles(
             Some((2, 1.0, colors.hover_border))
         } else if tile.marked {
             Some((1, 2.0, colors.marked_border))
+        } else if tile.freshness == TileFreshness::Updating
+            && tile.depth <= 1
+            && rect.w > 14.0
+            && rect.h > 12.0
+        {
+            Some((0, 1.0, colors.updating_border))
         } else {
             None
         };

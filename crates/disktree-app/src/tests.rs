@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use disktree_core::path_style::PathStyle;
 use disktree_core::removal::RemovalMode;
 use disktree_core::scan::{ScanOptions, scan};
 use disktree_core::space::{SpaceInfo, Volume};
@@ -15,9 +16,20 @@ use gpui_kit::{
     Bounds, Context, Entity, Pixels, Point, TestAppContext, VisualTestContext,
     px,
 };
-use gpui_omarchy::Theme;
+use gpui_omarchy::{ActiveTheme, Theme};
 
-use crate::state::{Disktree, Screen};
+use crate::appearance;
+use crate::state::{
+    ActiveScan, Disktree, ScanIntent, Screen, discovery_machine,
+};
+
+/// Initialize gpui-omarchy for headless window tests and immediately stop its
+/// background `notify-rs` theme watcher so parallel tests touching `$HOME`
+/// never wake GPUI's `TestScheduler` from a non-test OS thread.
+fn init_theme(cx: &mut gpui_kit::App) {
+    gpui_omarchy::init(cx);
+    Theme::tokyo_night().apply(cx);
+}
 
 /// A small tree on disk: two directories, a nested file, and a hidden one.
 ///
@@ -65,6 +77,29 @@ fn view_over<'a>(
     (view, cx)
 }
 
+/// The fixture as an SSH session holds it. Remote paths are POSIX on every
+/// client, so the root must be `/`-rooted: the temporary directory itself on
+/// Unix, which keeps "nothing on disk changed" checks meaningful, and a Unix
+/// path on Windows, whose temporary directory is `C:\…`.
+fn remote_view_over<'a>(
+    temp: &Path,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Disktree>, &'a mut Window, PathBuf) {
+    let root = if cfg!(unix) {
+        temp.to_path_buf()
+    } else {
+        PathBuf::from("/srv/fixture")
+    };
+    let tree = scan(temp, options()).expect("scan the fixture");
+    let root_path = root.clone();
+    let (view, cx) = cx.add_window_view(move |_, cx| {
+        Disktree::with_tree(root_path.clone(), tree, options(), 3, cx)
+    });
+    let focus = view.read_with(cx, |app, _| app.focus.clone());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    (view, cx, root)
+}
+
 fn draw(cx: &mut Window) {
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -79,7 +114,7 @@ fn press(cx: &mut Window, keys: &str) {
 #[gpui_kit::test]
 fn language_switch_saves_and_keeps_the_scan_and_marks(cx: &mut TestAppContext) {
     use crate::i18n::{self, Language};
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let config = tempfile::tempdir().expect("config");
     let path = config.path().join("language");
@@ -90,8 +125,22 @@ fn language_switch_saves_and_keeps_the_scan_and_marks(cx: &mut TestAppContext) {
         let junk = app
             .crumbs_for_path(&temp.path().join("junk"))
             .expect("junk");
+        app.select(Some(junk.clone()), cx);
         app.toggle_mark(&junk, cx);
+        // The test owns this handle rather than spawning the UI poller, so
+        // every keyboard and pointer assertion runs with a refresh in flight.
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                temp.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Refresh {
+                forced: true,
+                metric: app.options.metric,
+            },
+        });
     });
+    let selection = read(&view, cx, |app| app.selected.clone());
     let epoch = read(&view, cx, |app| app.scan_epoch);
     let root = read(&view, cx, |app| app.root_path.clone());
     press(cx, "f2");
@@ -106,8 +155,6 @@ fn language_switch_saves_and_keeps_the_scan_and_marks(cx: &mut TestAppContext) {
     draw(cx);
     let language = cx.debug_bounds("language").expect("language control");
     assert!(language.left() >= px(0.) && language.right() <= px(900.));
-    let power = cx.debug_bounds("power-efficiency").expect("power control");
-    assert!(power.left() >= px(0.) && power.right() <= px(900.));
     assert_eq!(
         i18n::load(&path).expect("saved"),
         Language::SimplifiedChinese
@@ -116,6 +163,8 @@ fn language_switch_saves_and_keeps_the_scan_and_marks(cx: &mut TestAppContext) {
         assert_eq!(i18n::text(cx, "Delete permanently"), "永久删除");
         assert_eq!(app.scan_epoch, epoch);
         assert_eq!(app.root_path, root);
+        assert_eq!(app.selected, selection);
+        assert!(app.active_scan.is_some());
         assert_eq!(app.marks.len(), 1);
         assert!(app.tree.is_some());
         assert!(!app.language_open);
@@ -162,7 +211,7 @@ fn language_dialog_returns_to_picker_and_reports_save_failures(
     cx: &mut TestAppContext,
 ) {
     use crate::i18n::Language;
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, cx| {
@@ -208,16 +257,19 @@ fn read<R>(
 fn remote_indexing_draws_live_activity_and_the_sampled_directory(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, _| {
         app.tree = None;
         app.remote = Some("fixture-only".into());
-        app.scan = Some(disktree_core::scan::ScanHandle::spawn(
-            temp.path().into(),
-            options(),
-        ));
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                temp.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Initial,
+        });
         app.scan_started = Some(std::time::Instant::now());
         app.progress.files = 1234;
         app.progress.bytes = 123_456;
@@ -238,15 +290,18 @@ fn remote_indexing_draws_live_activity_and_the_sampled_directory(
 
 #[gpui_kit::test]
 fn loading_values_and_paths_do_not_move_the_sidebar(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, _| {
         app.tree = None;
-        app.scan = Some(disktree_core::scan::ScanHandle::spawn(
-            temp.path().into(),
-            options(),
-        ));
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                temp.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Initial,
+        });
         app.scan_preview =
             Some(std::sync::Arc::new(disktree_core::scan_preview::Preview {
                 entries: vec![disktree_core::scan_preview::Entry {
@@ -293,15 +348,18 @@ fn loading_values_and_paths_do_not_move_the_sidebar(cx: &mut TestAppContext) {
 fn narrow_indexing_keeps_a_preview_and_compact_progress_in_bounds(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, _| {
         app.tree = None;
-        app.scan = Some(disktree_core::scan::ScanHandle::spawn(
-            temp.path().into(),
-            options(),
-        ));
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                temp.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Initial,
+        });
         app.scan_preview =
             Some(std::sync::Arc::new(disktree_core::scan_preview::Preview {
                 entries: vec![disktree_core::scan_preview::Entry {
@@ -328,29 +386,31 @@ fn narrow_indexing_keeps_a_preview_and_compact_progress_in_bounds(
 fn startup_chooser_never_scans_before_explicit_acceptance(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let (view, cx) =
         cx.add_window_view(|_, cx| Disktree::choose(options(), 3, None, cx));
     cx.run_until_parked();
     draw(cx);
     assert!(cx.debug_bounds("choose-root-idle").is_some());
-    assert!(cx.debug_bounds("source-host").is_some());
+    assert!(cx.debug_bounds("source-tabs").is_some());
+    assert!(cx.debug_bounds("source-path").is_some());
+    assert!(cx.debug_bounds("source-browse").is_some());
     read(&view, cx, |app| {
         assert!(app.awaiting_root);
         assert_eq!(app.scan_epoch, 0);
-        assert!(app.scan.is_none() && app.remote_scan.is_none());
+        assert!(!app.is_indexing());
     });
     press(cx, "escape");
     assert!(!read(&view, cx, |app| app.volumes_open));
     press(cx, "r");
     assert!(read(&view, cx, |app| app.volumes_open
         && app.awaiting_root
-        && app.scan.is_none()));
+        && !app.is_indexing()));
 }
 
 #[gpui_kit::test]
 fn entering_a_directory_scans_only_that_explicit_root(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let selected = fixture();
     let other = fixture();
     let (view, cx) =
@@ -362,7 +422,7 @@ fn entering_a_directory_scans_only_that_explicit_root(cx: &mut TestAppContext) {
             device: None,
             space: None,
         }];
-        app.volumes_loading = false;
+        app.discovery.phase = discovery_machine::Phase::Ready;
     });
     draw(cx);
     let input = cx.debug_bounds("source-path").expect("path editor");
@@ -391,19 +451,23 @@ fn entering_a_directory_scans_only_that_explicit_root(cx: &mut TestAppContext) {
 fn invalid_ssh_input_does_not_start_a_scan_or_change_the_source(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let (view, cx) =
         cx.add_window_view(|_, cx| Disktree::choose(options(), 3, None, cx));
     cx.run_until_parked();
+    update(&view, cx, |app, cx| {
+        app.picker_remote_tab = true;
+        cx.notify();
+    });
     draw(cx);
     let input = cx.debug_bounds("source-host").expect("host editor");
     cx.simulate_click(input.center(), gpui_kit::Modifiers::none());
     cx.simulate_input("invalid host");
     press(cx, "enter");
     read(&view, cx, |app| {
-        assert!(app.volumes_error.is_some());
+        assert!(app.discovery.error().is_some());
         assert!(app.remote.is_none());
-        assert!(app.scan.is_none() && app.remote_scan.is_none());
+        assert!(!app.is_indexing());
         assert_eq!(app.scan_epoch, 0);
     });
     press(cx, "escape");
@@ -414,17 +478,18 @@ fn invalid_ssh_input_does_not_start_a_scan_or_change_the_source(
 fn switching_from_remote_to_local_clears_machine_specific_marks(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let target = fixture();
-    let (view, cx) = view_over(temp.path(), cx);
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    let junk = PathStyle::Posix.join(&root, "junk");
     update(&view, cx, |app, cx| {
         app.remote = Some("old-source".into());
         app.remote_identity = Some(disktree_core::identity::HostIdentity {
             hostname: "old-source".into(),
             machine_id: None,
         });
-        let crumbs = app.crumbs_for_path(&temp.path().join("junk")).unwrap();
+        let crumbs = app.crumbs_for_path(&junk).unwrap();
         app.select(Some(crumbs), cx);
         app.toggle_mark_selected(cx);
         assert!(!app.marks.is_empty());
@@ -442,7 +507,7 @@ fn switching_from_remote_to_local_clears_machine_specific_marks(
 fn chooser_fits_a_small_window_at_large_interface_zoom(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let (_, cx) =
         cx.add_window_view(|_, cx| Disktree::choose(options(), 3, None, cx));
     cx.run_until_parked();
@@ -467,11 +532,15 @@ fn chooser_fits_a_small_window_at_large_interface_zoom(
 
 #[gpui_kit::test]
 fn editing_a_host_never_retargets_an_existing_scan(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, Disktree::open_volumes);
     cx.run_until_parked();
+    update(&view, cx, |app, cx| {
+        app.picker_remote_tab = true;
+        cx.notify();
+    });
     draw(cx);
     let before = read(&view, cx, |app| app.scan_epoch);
     let input = cx.debug_bounds("source-host").unwrap();
@@ -492,7 +561,7 @@ fn editing_a_host_never_retargets_an_existing_scan(cx: &mut TestAppContext) {
 fn a_directory_error_can_be_corrected_without_reconnecting(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) =
         cx.add_window_view(|_, cx| Disktree::choose(options(), 3, None, cx));
@@ -512,7 +581,7 @@ fn a_directory_error_can_be_corrected_without_reconnecting(
 fn stale_local_discovery_cannot_overwrite_a_new_source_error(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let (view, cx) =
         cx.add_window_view(|_, cx| Disktree::choose(options(), 3, None, cx));
     // The old discovery is still queued. The new host fails validation
@@ -524,7 +593,7 @@ fn stale_local_discovery_cannot_overwrite_a_new_source_error(
     draw(cx);
     read(&view, cx, |app| {
         assert_eq!(app.volumes_source.as_deref(), Some("-invalid"));
-        assert!(app.volumes_error.is_some());
+        assert!(app.discovery.error().is_some());
         assert!(app.volumes.is_empty());
         assert!(app.remote.is_none());
     });
@@ -538,7 +607,7 @@ fn stale_local_discovery_cannot_overwrite_a_new_source_error(
 fn remote_root_acceptance_never_stats_the_path_locally(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, cx| {
@@ -567,11 +636,7 @@ fn remote_root_acceptance_never_stats_the_path_locally(
         assert_eq!(app.remote.as_deref(), Some("-test-fixture"));
         assert_eq!(app.root_path, PathBuf::from("/only-on-the-remote-host"));
         assert!(app.marks.is_empty() && app.remote_identity.is_none());
-        assert!(
-            app.tree.is_none()
-                && app.scan.is_none()
-                && app.remote_scan.is_none()
-        );
+        assert!(app.tree.is_none() && !app.is_indexing());
         assert!(
             app.scan_error
                 .as_ref()
@@ -584,9 +649,10 @@ fn remote_root_acceptance_never_stats_the_path_locally(
 fn repointing_an_ssh_alias_never_reuses_old_machine_marks(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let (view, cx) = view_over(temp.path(), cx);
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    let junk = PathStyle::Posix.join(&root, "junk");
     update(&view, cx, |app, cx| {
         let old = disktree_core::identity::HostIdentity {
             hostname: "same-name".into(),
@@ -594,7 +660,7 @@ fn repointing_an_ssh_alias_never_reuses_old_machine_marks(
         };
         app.remote = Some("stable-alias".into());
         app.update_remote_identity(Some(old.clone()), cx);
-        let crumbs = app.crumbs_for_path(&temp.path().join("junk")).unwrap();
+        let crumbs = app.crumbs_for_path(&junk).unwrap();
         app.select(Some(crumbs), cx);
         app.toggle_mark_selected(cx);
         app.update_remote_identity(Some(old.clone()), cx);
@@ -618,12 +684,13 @@ fn repointing_an_ssh_alias_never_reuses_old_machine_marks(
 fn remote_review_never_deletes_even_through_direct_actions(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let (view, cx) = view_over(temp.path(), cx);
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    let junk = PathStyle::Posix.join(&root, "junk");
     update(&view, cx, |app, cx| {
         app.remote = Some("dev".into());
-        let crumbs = app.crumbs_for_path(&temp.path().join("junk")).unwrap();
+        let crumbs = app.crumbs_for_path(&junk).unwrap();
         app.select(Some(crumbs), cx);
         app.toggle_mark_selected(cx);
         app.screen = Screen::Review;
@@ -659,12 +726,12 @@ fn remote_review_never_deletes_even_through_direct_actions(
 fn a_failed_remote_scan_stops_showing_the_reading_screen(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, _| {
         app.tree = None;
-        app.scan = None;
+        app.active_scan = None;
         app.remote = Some("dev".into());
         app.scan_error =
             Some("SSH dev: Permission denied (publickey,password).".into());
@@ -676,7 +743,7 @@ fn a_failed_remote_scan_stops_showing_the_reading_screen(
 
 #[gpui_kit::test]
 fn the_window_draws_a_treemap_with_tiles(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -700,7 +767,7 @@ fn the_window_draws_a_treemap_with_tiles(cx: &mut TestAppContext) {
 fn the_first_scan_shows_what_it_is_doing_then_the_treemap(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let root = temp.path().to_path_buf();
     // Through the real constructor, so this is the path every first run takes.
@@ -735,7 +802,7 @@ fn the_first_scan_shows_what_it_is_doing_then_the_treemap(
 
 #[gpui_kit::test]
 fn keys_walk_the_tree_and_mark_what_is_selected(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -775,7 +842,7 @@ fn keys_walk_the_tree_and_mark_what_is_selected(cx: &mut TestAppContext) {
 fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -857,7 +924,7 @@ fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
 fn a_parents_name_gets_its_own_band_above_its_children(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -907,7 +974,7 @@ fn a_parents_name_gets_its_own_band_above_its_children(
 
 #[gpui_kit::test]
 fn hovering_reports_the_tile_under_the_pointer(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -955,7 +1022,7 @@ fn hovering_reports_the_tile_under_the_pointer(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1019,7 +1086,7 @@ fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
 fn typing_filters_live_and_enter_shows_only_the_matches(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1041,7 +1108,7 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
     draw(cx);
     // Live: two matches, nothing hidden yet, the rest only dimmed.
     let (count, applied, keep_filtered) = read(&view, cx, |app| {
-        let matches = app.matches.as_deref().expect("matching as it is typed");
+        let matches = app.find.matches().expect("matching as it is typed");
         let keep = app.tree().and_then(|tree| {
             tree.children
                 .iter()
@@ -1049,7 +1116,7 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
         });
         (
             matches.count,
-            app.filter_applied,
+            app.find.is_applied(),
             keep.is_some_and(|index| matches.keep(&[index]).is_none()),
         )
     });
@@ -1062,7 +1129,7 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
     // Enter: only the matches, and the largest selected for marking.
     press(cx, "enter");
     let drawn = names_drawn(&view, cx);
-    assert!(read(&view, cx, |app| app.filter_applied));
+    assert!(read(&view, cx, |app| app.find.is_applied()));
     assert!(
         !drawn.iter().any(|name| name == "keep" || name == "deeper"),
         "{drawn:?}"
@@ -1081,14 +1148,14 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
 
     // Escape gives everything back.
     press(cx, "escape");
-    assert!(read(&view, cx, |app| app.matches.is_none()
-        && !app.filter_applied));
+    assert!(read(&view, cx, |app| app.find.matches().is_none()
+        && !app.find.is_applied()));
     assert!(names_drawn(&view, cx).contains(&"deeper".to_string()));
 }
 
 #[gpui_kit::test]
 fn the_help_overlay_opens_and_closes(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1100,8 +1167,53 @@ fn the_help_overlay_opens_and_closes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_help_overlay_closes_by_button_and_from_outside_it(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let drawn =
+        read(&view, cx, |app| (app.crumbs.clone(), app.selected.clone()));
+
+    press(cx, "?");
+    draw(cx);
+    assert!(read(&view, cx, |app| app.show_help));
+    // A press on the card is the card's own.
+    let card = cx.debug_bounds("help-card").expect("the key list");
+    cx.simulate_click(card.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.show_help));
+    // One beside it closes the page, and the keys are the treemap's again.
+    let page = cx.debug_bounds("help").expect("the page");
+    let outside = Point::new(page.origin.x + px(4.), page.origin.y + px(4.));
+    cx.simulate_click(outside, gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.show_help));
+    // Neither press reached the screen behind: the same directory is drawn.
+    assert_eq!(
+        read(&view, cx, |app| (app.crumbs.clone(), app.selected.clone())),
+        drawn
+    );
+
+    // The way out is a button as well as a key.
+    press(cx, "?");
+    draw(cx);
+    assert!(read(&view, cx, |app| app.show_help));
+    let close = cx.debug_bounds("help-close").expect("Close");
+    cx.simulate_click(close.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.show_help));
+    press(cx, "?");
+    assert!(read(&view, cx, |app| app.show_help));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.show_help));
+}
+
+#[gpui_kit::test]
 fn the_volume_picker_opens_moves_and_closes(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1125,9 +1237,12 @@ fn the_volume_picker_opens_moves_and_closes(cx: &mut TestAppContext) {
 fn enter_in_the_focused_volume_picker_scans_the_selected_root(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let target = temp.path().join("junk");
+    // Accepting a local root canonicalizes it, and the temporary directory
+    // is behind a link on macOS (/var -> /private/var) and a short 8.3 name
+    // on Windows runners, so compare against the resolved path.
+    let target = dunce::canonicalize(temp.path().join("junk")).unwrap();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, _| {
         app.volumes = vec![disktree_core::space::Volume {
@@ -1153,7 +1268,7 @@ fn enter_in_the_focused_volume_picker_scans_the_selected_root(
 fn the_volume_picker_is_centred_and_still_dismisses_from_outside(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     // Fixed rows, so this is about where the popup lands and not about which
@@ -1207,7 +1322,7 @@ fn the_volume_picker_is_centred_and_still_dismisses_from_outside(
 
 #[gpui_kit::test]
 fn showing_a_tile_that_is_gone_says_so_instead(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1222,7 +1337,7 @@ fn showing_a_tile_that_is_gone_says_so_instead(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn command_chords_are_not_read_as_plain_letters(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1239,7 +1354,7 @@ fn command_chords_are_not_read_as_plain_letters(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_treemap_zooms_with_the_wheel_and_resets(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1262,7 +1377,7 @@ fn the_treemap_zooms_with_the_wheel_and_resets(cx: &mut TestAppContext) {
 /// theme, so a light theme is a real second configuration.
 #[gpui_kit::test]
 fn both_appearances_draw(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     for theme in [Theme::tokyo_night(), Theme::flexoki_light()] {
@@ -1275,11 +1390,38 @@ fn both_appearances_draw(cx: &mut TestAppContext) {
     }
 }
 
+/// gpui-omarchy's own controls read `Theme::font`, and a theme reload resets
+/// it: the desktop face must be set at startup and survive the reload, or
+/// buttons and checkboxes fall back to the system face.
+#[gpui_kit::test]
+fn the_desktop_face_survives_a_theme_reload(cx: &TestAppContext) {
+    cx.update(init_theme);
+    cx.update(|cx| {
+        let mut theme = Theme::tokyo_night();
+        theme.font = "System UI".into();
+        theme.mono_font = "Stale Mono".into();
+        theme.apply(cx);
+        appearance::follow_face(cx, true);
+    });
+    cx.update(|cx| {
+        assert_eq!(cx.omarchy().font, cx.omarchy().mono_font);
+        assert_ne!(cx.omarchy().font.as_ref(), "System UI");
+    });
+
+    // Reloading the theme is what `Theme::apply` does, and it puts both
+    // fields back to their startup values; the observer has to win.
+    cx.update(|cx| Theme::flexoki_light().apply(cx));
+    cx.update(|cx| {
+        assert_eq!(cx.omarchy().font, cx.omarchy().mono_font);
+        assert_ne!(cx.omarchy().font.as_ref(), "System UI");
+    });
+}
+
 /// A view built without a scan keeps working: the screens must not assume a
 /// walk is in flight.
 #[gpui_kit::test]
 fn a_view_without_flags_or_marks_still_draws(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, cx| {
@@ -1307,7 +1449,7 @@ fn a_view_without_flags_or_marks_still_draws(cx: &mut TestAppContext) {
 /// button both have to reach the same state.
 #[gpui_kit::test]
 fn the_review_screen_switches_removal_mode(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, cx| {
@@ -1339,7 +1481,7 @@ fn the_review_screen_switches_removal_mode(cx: &mut TestAppContext) {
 fn the_review_screen_copies_the_list_as_an_agent_prompt(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let junk = temp.path().join("junk");
     let (view, cx) = view_over(temp.path(), cx);
@@ -1377,9 +1519,10 @@ fn the_review_screen_copies_the_list_as_an_agent_prompt(
 fn remote_review_copies_host_guarded_script_and_prompt(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let (view, cx) = view_over(temp.path(), cx);
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    let junk = PathStyle::Posix.join(&root, "junk");
     update(&view, cx, |app, cx| {
         app.remote = Some("dev-alias".into());
         app.remote_identity = Some(disktree_core::identity::HostIdentity {
@@ -1387,7 +1530,7 @@ fn remote_review_copies_host_guarded_script_and_prompt(
             machine_id: Some("abcdefabcdefabcdefabcdefabcdefab".into()),
         });
         app.marks.toggle(disktree_core::removal::Target {
-            path: temp.path().join("junk"),
+            path: junk.clone(),
             bytes: 300_000,
             is_dir: true,
             hidden: false,
@@ -1417,11 +1560,71 @@ fn remote_review_copies_host_guarded_script_and_prompt(
     assert!(temp.path().join("junk/blob.bin").exists());
 }
 
+/// A Unix host's paths are POSIX on every client. A Windows client must not
+/// join them with `\`, split a name such as `logs\old` or `a:b`, or export a
+/// delete script that names a different file on the host.
+#[gpui_kit::test]
+fn remote_paths_keep_the_hosts_separators_on_every_client(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::tree::{Metric, Node, NodeKind, aggregate};
+
+    cx.update(init_theme);
+    let mut root = Node::directory("data");
+    let mut logs = Node::directory(r"logs\old");
+    logs.children
+        .push(Node::entry("a:b", NodeKind::File, 4_000));
+    root.children.push(logs);
+    root.children
+        .push(Node::entry("notes", NodeKind::File, 1_000));
+    aggregate(&mut root, Metric::Bytes);
+    let root_path = PathBuf::from("/srv/data");
+    let (view, cx) = cx.add_window_view(move |_, cx| {
+        let mut app =
+            Disktree::with_tree(root_path.clone(), root, options(), 3, cx);
+        app.remote = Some("dev".into());
+        app
+    });
+    let focus = read(&view, cx, |app| app.focus.clone());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    draw(cx);
+    update(&view, cx, |app, cx| {
+        let file = Path::new(r"/srv/data/logs\old/a:b");
+        let crumbs = app.crumbs_for_path(file).expect("one name, not two");
+        assert_eq!(app.path_at(&crumbs).as_deref(), Some(file));
+        assert!(
+            app.crumbs_for_path(Path::new("/srv/data/logs/old"))
+                .is_none()
+        );
+        app.select(Some(crumbs), cx);
+        app.toggle_mark_selected(cx);
+        assert!(app.marks.contains(file));
+        let labels: Vec<_> = app
+            .breadcrumbs()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(labels, ["/", "srv", "data"]);
+        app.home = Some(PathBuf::from("/srv"));
+        assert_eq!(app.display_path(file), r"~/data/logs\old/a:b");
+        app.screen = Screen::Review;
+        cx.notify();
+    });
+    draw(cx);
+    press(cx, "y");
+    let script = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("script on clipboard");
+    assert!(script.contains(r"'/srv/data/logs\old/a:b'"), "{script}");
+    assert!(!script.contains(r"data\logs"), "{script}");
+}
+
 /// Escape in the alert dialog cancels: the dialog closes, the review screen
 /// stays, and nothing on disk changes.
 #[gpui_kit::test]
 fn escape_in_the_delete_dialog_cancels(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     update(&view, cx, |app, cx| {
@@ -1454,7 +1657,7 @@ fn escape_in_the_delete_dialog_cancels(cx: &mut TestAppContext) {
 /// commits without a dialog; the permanent one is a deliberate choice.
 #[gpui_kit::test]
 fn the_trash_is_the_default_when_there_is_one(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     let (mode, available) = read(&view, cx, |app| {
@@ -1471,7 +1674,7 @@ fn the_trash_is_the_default_when_there_is_one(cx: &mut TestAppContext) {
 /// in the app is expressed in, and the mosaic's header band follows it.
 #[gpui_kit::test]
 fn interface_zoom_scales_the_rem_and_the_header_band(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1520,7 +1723,7 @@ fn child_crumbs(app: &Disktree, parent: &[usize], name: &str) -> Vec<usize> {
 /// after the descent was never the area that was zoomed into.
 #[gpui_kit::test]
 fn the_wheel_goes_into_the_directory_it_zoomed_into(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1561,7 +1764,7 @@ fn the_wheel_goes_into_the_directory_it_zoomed_into(cx: &mut TestAppContext) {
 /// directory, and on a file enters the directory holding it.
 #[gpui_kit::test]
 fn enter_opens_the_selected_directory_at_any_depth(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1599,7 +1802,7 @@ fn enter_opens_the_selected_directory_at_any_depth(cx: &mut TestAppContext) {
 fn the_mark_key_follows_the_pointer_until_the_keyboard_moves(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1653,7 +1856,7 @@ fn the_mark_key_follows_the_pointer_until_the_keyboard_moves(
 fn after_descending_every_tile_is_inside_the_directory_drawn(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1716,6 +1919,111 @@ fn after_descending_every_tile_is_inside_the_directory_drawn(
     assert_eq!(hatched, 1, "exactly the marked tile is hatched");
 }
 
+#[gpui_kit::test]
+fn refresh_button_rescans_and_keeps_the_view_and_marks_by_path(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Modifiers;
+
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let junk = temp.path().join("junk");
+    let blob = junk.join("blob.bin");
+    update(&view, cx, |app, cx| {
+        let directory = app.crumbs_for_path(&junk).unwrap();
+        app.go_to(directory, cx);
+        let selected = app.crumbs_for_path(&blob).unwrap();
+        app.select(Some(selected), cx);
+        app.toggle_mark_selected(cx);
+    });
+    std::fs::write(&blob, vec![b'x'; 400_000]).unwrap();
+    std::fs::write(junk.join("new.bin"), vec![b'x'; 500_000]).unwrap();
+    std::fs::write(temp.path().join("keep/new.bin"), b"outside view").unwrap();
+    draw(cx);
+    let button = cx.debug_bounds("refresh-scan").expect("refresh button");
+    cx.simulate_click(button.center(), Modifiers::none());
+    read(&view, cx, |app| {
+        assert!(app.is_indexing());
+        assert!(app.is_refreshing());
+        assert!(app.tree().is_some(), "the previous tree stays visible");
+        assert_eq!(app.current_path(), junk);
+    });
+    finish_scan(&view, cx);
+    read(&view, cx, |app| {
+        assert_eq!(app.current_path(), junk);
+        let selected = app.selected.as_deref().and_then(|c| app.path_at(c));
+        assert_eq!(selected.as_deref(), Some(blob.as_path()));
+        assert_eq!(app.marks.items()[0].path, blob);
+        assert_eq!(app.marks.items()[0].bytes, 400_000);
+        assert!(app.crumbs_for_path(&junk.join("new.bin")).is_some());
+        assert!(
+            app.crumbs_for_path(&temp.path().join("keep/new.bin"))
+                .is_some(),
+            "refresh rescans the whole root, not just the visible directory"
+        );
+        assert!(!app.is_refreshing());
+    });
+}
+
+#[gpui_kit::test]
+fn toggling_hidden_and_apparent_reprojects_arena_without_rescanning(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let epoch = read(&view, cx, |app| app.scan_epoch);
+    assert!(read(&view, cx, |app| app
+        .tree()
+        .unwrap()
+        .child_named(".cache")
+        .is_some()));
+
+    update(&view, cx, Disktree::toggle_hidden);
+    read(&view, cx, |app| {
+        assert!(!app.options.include_hidden);
+        assert_eq!(app.scan_epoch, epoch, "no rescan triggered");
+        assert!(!app.is_indexing());
+        assert!(app.tree().unwrap().child_named(".cache").is_none());
+    });
+
+    update(&view, cx, Disktree::toggle_hidden);
+    read(&view, cx, |app| {
+        assert!(app.options.include_hidden);
+        assert_eq!(app.scan_epoch, epoch, "still no rescan");
+        assert!(app.tree().unwrap().child_named(".cache").is_some());
+    });
+
+    update(&view, cx, Disktree::toggle_apparent_size);
+    read(&view, cx, |app| {
+        assert!(!app.options.apparent_size);
+        assert_eq!(app.scan_epoch, epoch, "apparent toggle needs no rescan");
+        assert!(!app.is_indexing());
+    });
+}
+
+#[gpui_kit::test]
+fn cancelling_a_refresh_keeps_the_previous_complete_tree(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let before = read(&view, cx, |app| app.tree().unwrap().bytes);
+    std::fs::write(temp.path().join("new.bin"), b"new").unwrap();
+    update(&view, cx, |app, cx| {
+        app.refresh_scan(cx);
+        assert!(app.is_indexing());
+        app.cancel_scan(cx);
+        assert!(!app.is_refreshing());
+    });
+    read(&view, cx, |app| {
+        assert_eq!(app.tree().unwrap().bytes, before);
+        assert!(app.crumbs_for_path(&temp.path().join("new.bin")).is_none());
+    });
+}
+
 /// Drive the scan the view started until its outcome has been applied.
 ///
 /// The scan is what is waited on, not the tree: widening keeps the old tree
@@ -1724,10 +2032,7 @@ fn after_descending_every_tile_is_inside_the_directory_drawn(
 fn finish_scan(view: &Entity<Disktree>, cx: &mut Window) {
     // Without a scan in flight the poller reports "stopped" at once, and the
     // wait would pass without having waited for anything.
-    assert!(
-        read(view, cx, |app| app.scan.is_some()),
-        "no scan to finish"
-    );
+    assert!(read(view, cx, Disktree::is_indexing), "no scan to finish");
     let epoch = read(view, cx, |app| app.scan_epoch);
     for _ in 0..600 {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1751,7 +2056,7 @@ fn dragging_the_panel_edge_resizes_it_within_its_limits(
     use crate::state::{PANEL_MAX_REMS, PANEL_MIN_REMS, panel_width};
     use gpui_kit::{Modifiers, MouseButton};
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
@@ -1801,7 +2106,7 @@ fn widening_reuses_the_tree_it_has_and_reads_only_the_rest(
 ) {
     use crate::state::Crumb;
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let inner = temp.path().join("junk");
     let (view, cx) = view_over(&inner, cx);
@@ -1859,7 +2164,7 @@ fn widening_reuses_the_tree_it_has_and_reads_only_the_rest(
 fn enter_before_the_search_lands_applies_it_when_it_does(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -1871,9 +2176,9 @@ fn enter_before_the_search_lands_applies_it_when_it_does(
     draw(cx);
     let (applied, count, open) = read(&view, cx, |app| {
         (
-            app.filter_applied,
-            app.matches.as_deref().map(|matches| matches.count),
-            app.find_open,
+            app.find.is_applied(),
+            app.find.matches().map(|matches| matches.count),
+            app.find.is_editing(),
         )
     });
     assert!(applied, "Enter was not lost to a search in flight");
@@ -1885,7 +2190,7 @@ fn enter_before_the_search_lands_applies_it_when_it_does(
 fn a_crumb_lists_its_siblings_and_jumps_sideways(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
@@ -1979,7 +2284,7 @@ fn names_at(names: &[String], index: usize) -> String {
 
 #[gpui_kit::test]
 fn marking_a_directory_marks_everything_inside_it(cx: &mut TestAppContext) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     draw(cx);
@@ -2047,7 +2352,7 @@ fn marking_a_directory_marks_everything_inside_it(cx: &mut TestAppContext) {
 fn back_and_forward_retrace_where_you_have_been(cx: &mut TestAppContext) {
     use gpui_kit::Modifiers;
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
@@ -2132,7 +2437,7 @@ fn back_and_forward_retrace_where_you_have_been(cx: &mut TestAppContext) {
 fn switching_the_metric_keeps_the_directory_and_the_selection(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = tempfile::TempDir::new().expect("tempdir");
     let root = temp.path();
     // Largest by size, but fewest files: the two swap places.
@@ -2181,7 +2486,7 @@ fn switching_the_metric_keeps_the_directory_and_the_selection(
 fn escape_cancels_the_first_scan_and_r_starts_it_again(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let root = temp.path().to_path_buf();
     let (view, cx) =
@@ -2192,9 +2497,8 @@ fn escape_cancels_the_first_scan_and_r_starts_it_again(
     let epoch = read(&view, cx, |app| app.scan_epoch);
 
     press(cx, "escape");
-    let (scanning, cancelled) = read(&view, cx, |app| {
-        (app.scan.is_some(), app.progress.cancelled)
-    });
+    let (scanning, cancelled) =
+        read(&view, cx, |app| (app.is_indexing(), app.progress.cancelled));
     assert!(!scanning, "the walk was dropped");
     assert!(cancelled, "the panel can say it stopped");
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2213,7 +2517,7 @@ fn escape_cancels_the_first_scan_and_r_starts_it_again(
 fn escape_cancels_widening_and_keeps_the_tree_on_screen(
     cx: &mut TestAppContext,
 ) {
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let inner = temp.path().join("junk");
     let (view, cx) = view_over(&inner, cx);
@@ -2223,19 +2527,19 @@ fn escape_cancels_widening_and_keeps_the_tree_on_screen(
     let before = read(&view, cx, |app| app.tree().map(|tree| tree.files));
 
     press(cx, "g");
-    assert!(read(&view, cx, |app| app.scan.is_some()));
+    assert!(read(&view, cx, Disktree::is_indexing));
     press(cx, "escape");
-    let (scanning, root, scan_root, files) = read(&view, cx, |app| {
+    let (scanning, root, widening, files) = read(&view, cx, |app| {
         (
-            app.scan.is_some(),
+            app.is_indexing(),
             app.root_path.clone(),
-            app.scan_root.clone(),
+            app.widening_target().map(Path::to_path_buf),
             app.tree().map(|tree| tree.files),
         )
     });
     assert!(!scanning);
     assert_eq!(root, inner);
-    assert_eq!(scan_root, inner, "the trail stops showing a widening");
+    assert_eq!(widening, None, "the trail stops showing a widening");
     assert_eq!(files, before, "the tree on screen is unchanged");
 }
 
@@ -2245,7 +2549,7 @@ fn escape_cancels_widening_and_keeps_the_tree_on_screen(
 fn mouse_side_buttons_go_back_and_forward(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, NavigationDirection};
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
@@ -2302,12 +2606,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         include_hidden: false,
         one_filesystem: false,
         metric: Metric::Files,
-        threads: disktree_core::scan_threads::ScanThreads {
-            max_threads: 8,
-            adaptive: true,
-            retained_throughput: 0.85,
-            system_cpu_limit: Some(0.70),
-        },
+        threads: Some(8),
         ..ScanOptions::default()
     };
     for (options, depth) in [(changed, 5), (ScanOptions::default(), 1)] {
@@ -2316,18 +2615,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         assert_eq!(parsed.root, root);
         assert_eq!(parsed.depth, depth);
         let got = &parsed.options;
-        assert_eq!(got.threads.max_threads, options.threads.max_threads);
-        assert_eq!(got.threads.adaptive, options.threads.adaptive);
-        assert!(
-            (got.threads.retained_throughput
-                - options.threads.retained_throughput)
-                .abs()
-                < f64::EPSILON
-        );
-        assert_eq!(
-            got.threads.system_cpu_limit,
-            options.threads.system_cpu_limit
-        );
+        assert_eq!(got.threads, options.threads);
         assert_eq!(
             (
                 got.apparent_size,
@@ -2348,125 +2636,143 @@ fn restart_arguments_parse_back_to_the_same_scan() {
 }
 
 #[gpui_kit::test]
-fn power_efficiency_menu_saves_without_discarding_the_tree(
+fn selection_section_keeps_static_height_across_hover_and_marks(
     cx: &mut TestAppContext,
 ) {
-    use crate::power::{self, PowerEfficiency as Power};
-    use gpui_kit::Modifiers;
-
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let config = tempfile::tempdir().expect("config");
-    let path = config.path().join("power-efficiency");
     let (view, cx) = view_over(temp.path(), cx);
-    cx.simulate_resize(gpui_kit::size(px(900.), px(600.)));
-    update(&view, cx, |app, _| {
-        app.power_settings_path = Some(path.clone());
-        // Enough CPUs that every preset is offered, whatever runs the test.
-        app.cpu_threads = 18;
-    });
-    let epoch = read(&view, cx, |app| app.scan_epoch);
-    for preset in Power::ALL {
-        draw(cx);
-        let button = cx.debug_bounds("power-efficiency").expect("control");
-        cx.simulate_click(button.center(), Modifiers::none());
-        draw(cx);
-        let choice = cx.debug_bounds(preset.key()).expect("preset");
-        cx.simulate_click(choice.center(), Modifiers::none());
-        draw(cx);
-        assert_eq!(power::load(&path).expect("saved"), preset);
-        read(&view, cx, |app| {
-            assert_eq!(app.power_choice, Some(preset));
-            assert_eq!(
-                app.options.threads.max_threads,
-                preset.threads(app.cpu_threads)
-            );
-            assert!(!app.options.threads.adaptive);
-            assert!(app.power_menu.is_none());
-            assert_eq!(app.scan_epoch, epoch);
-            assert!(app.tree.is_some());
-        });
-    }
-    // Persistence failure must not masquerade as a saved preference.
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+
+    // 1. No tile selected (shows current root).
+    update(&view, cx, |app, cx| app.select(None, cx));
+    draw(cx);
+    let root_bounds = cx
+        .debug_bounds("selection-section")
+        .expect("selection card at root");
+    assert!(cx.debug_bounds("selection-open").is_some());
+    assert!(cx.debug_bounds("selection-mark").is_some());
+    assert!(cx.debug_bounds("refresh-scan").is_some());
+
+    // 2. Selecting a directory.
+    let junk = temp.path().join("junk");
     update(&view, cx, |app, cx| {
-        app.power_settings_path = Some(config.path().to_owned());
-        app.set_power_efficiency(Power::Miser, cx);
+        let crumbs = app.crumbs_for_path(&junk).unwrap();
+        app.select(Some(crumbs), cx);
     });
-    assert!(read(&view, cx, |app| app.notice.as_ref().is_some_and(
-        |(message, _)| message.contains("could not be saved")
-    )));
-    update(&view, cx, Disktree::start_scan);
-    assert_eq!(read(&view, cx, |app| app.scan_epoch), epoch + 1);
+    draw(cx);
+    let dir_bounds = cx
+        .debug_bounds("selection-section")
+        .expect("selection card for dir");
+    assert_eq!(dir_bounds, root_bounds, "height must not jump on select");
+
+    // 3. Marking that directory (adds the Marked chip inline).
+    update(&view, cx, Disktree::toggle_mark_selected);
+    draw(cx);
+    let marked_bounds = cx
+        .debug_bounds("selection-section")
+        .expect("selection card when marked");
+    assert_eq!(
+        marked_bounds, root_bounds,
+        "height must not jump when marked"
+    );
+
+    // 4. Selecting a nested file covered by the marked directory.
+    let blob = junk.join("blob.bin");
+    update(&view, cx, |app, cx| {
+        let crumbs = app.crumbs_for_path(&blob).unwrap();
+        app.select(Some(crumbs), cx);
+    });
+    draw(cx);
+    let file_bounds = cx
+        .debug_bounds("selection-section")
+        .expect("selection card for covered file");
+    assert_eq!(
+        file_bounds, root_bounds,
+        "height must not jump on covered file"
+    );
 }
 
 #[gpui_kit::test]
-fn the_power_menu_offers_only_what_the_cpus_can_tell_apart(
+fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
     cx: &mut TestAppContext,
 ) {
-    use crate::power::PowerEfficiency as Power;
-    use gpui_kit::Modifiers;
+    use crate::treemap_view::TileFreshness;
+    use disktree_scanner::SubtreeStatus;
 
-    cx.update(gpui_omarchy::init);
+    cx.update(init_theme);
     let temp = fixture();
-    let config = tempfile::tempdir().expect("config");
     let (view, cx) = view_over(temp.path(), cx);
-    cx.simulate_resize(gpui_kit::size(px(900.), px(600.)));
+    let junk = temp.path().join("junk");
+    let keep = temp.path().join("keep");
+    let (junk_crumbs, keep_crumbs) = read(&view, cx, |app| {
+        (
+            app.crumbs_for_path(&junk).unwrap(),
+            app.crumbs_for_path(&keep).unwrap(),
+        )
+    });
+
+    // 1. Mark `junk` stale in the arena while `keep` stays fresh.
     update(&view, cx, |app, _| {
-        app.power_settings_path = Some(config.path().join("power"));
-        // Aggressive and Drain My Battery would both run four workers.
-        app.cpu_threads = 4;
-        app.power_choice = Some(Power::Balanced);
+        let mut arena = (**app.arena.as_ref().unwrap()).clone();
+        let now = disktree_scanner::unix_now();
+        let junk_id = arena.find_relative(["junk"]).unwrap();
+        arena
+            .node_mut(junk_id)
+            .set_status(SubtreeStatus::Stale { scanned_at: 100 });
+        let keep_id = arena.find_relative(["keep"]).unwrap();
+        arena
+            .node_mut(keep_id)
+            .set_status(SubtreeStatus::Fresh { scanned_at: now });
+        app.arena = Some(std::sync::Arc::new(arena));
+        app.freshness = Some(disktree_scanner::Freshness::Stale {
+            oldest_at: 100,
+            newest_at: now,
+            stale_dirs: 1,
+        });
     });
-    draw(cx);
-    let toggle = cx.debug_bounds("power-efficiency").expect("control");
-    cx.simulate_mouse_move(toggle.center(), None, Modifiers::none());
-    cx.simulate_click(toggle.center(), Modifiers::none());
-    draw(cx);
-    assert_eq!(read(&view, cx, |app| app.power_menu), Some(1));
-
-    // The pointer takes the highlight, and the check stays on what is saved.
-    let miser = cx.debug_bounds(Power::Miser.key()).expect("row");
-    cx.simulate_mouse_move(miser.center(), None, Modifiers::none());
-    draw(cx);
-    assert_eq!(read(&view, cx, |app| app.power_menu), Some(0));
-    let balanced = cx.debug_bounds(Power::Balanced.key()).expect("row");
-    let check = cx.debug_bounds("power-check").expect("check");
-    assert!(balanced.contains(&check.center()), "check on {check:?}");
-
-    // A disabled row ignores the click and leaves the menu to be dismissed.
-    let drain = cx.debug_bounds(Power::DrainMyBattery.key()).expect("row");
-    cx.simulate_click(drain.center(), Modifiers::none());
     draw(cx);
     read(&view, cx, |app| {
-        assert_eq!(app.power_choice, Some(Power::Balanced));
-        assert!(app.notice.is_none());
+        assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Stale);
+        assert_eq!(app.tile_freshness(&keep_crumbs), TileFreshness::Fresh);
     });
 
-    // The arrows step over what is not offered, and Enter chooses.
-    update(&view, cx, |app, cx| {
-        app.power_menu = None;
-        app.toggle_power_menu(cx);
+    // 2. Start an SWR background refresh: stale `junk` becomes Scheduled while
+    //    fresh `keep` stays Fresh; active `updating_paths` flips to Updating.
+    let dummy_scan = tempfile::tempdir().expect("dummy scan dir");
+    update(&view, cx, |app, _| {
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                dummy_scan.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Refresh {
+                metric: app.options.metric,
+                forced: false,
+            },
+        });
     });
-    press(cx, "down");
-    assert_eq!(read(&view, cx, |app| app.power_menu), Some(1));
-    press(cx, "up");
-    assert_eq!(read(&view, cx, |app| app.power_menu), Some(0));
-    press(cx, "enter");
+    draw(cx);
     read(&view, cx, |app| {
-        assert_eq!(app.power_choice, Some(Power::Miser));
-        assert_eq!(app.options.threads.max_threads, 2);
-        assert!(app.power_menu.is_none());
+        assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Scheduled);
+        assert_eq!(app.tile_freshness(&keep_crumbs), TileFreshness::Fresh);
     });
 
-    // The button closes what it opened, rather than the press outside the
-    // menu closing it only for the click to open it again.
+    update(&view, cx, |app, _| {
+        app.updating_paths.insert(junk.clone());
+    });
     draw(cx);
-    let toggle = cx.debug_bounds("power-efficiency").expect("control");
-    cx.simulate_mouse_move(toggle.center(), None, Modifiers::none());
-    cx.simulate_click(toggle.center(), Modifiers::none());
+    read(&view, cx, |app| {
+        assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Updating);
+    });
+
+    // 3. Once `junk` finishes refreshing, it returns to Fresh immediately.
+    update(&view, cx, |app, _| {
+        app.updating_paths.remove(&junk);
+        app.refreshed_paths.insert(junk.clone());
+    });
     draw(cx);
-    assert!(read(&view, cx, |app| app.power_menu.is_some()));
-    cx.simulate_click(toggle.center(), Modifiers::none());
-    draw(cx);
-    assert!(read(&view, cx, |app| app.power_menu.is_none()));
+    read(&view, cx, |app| {
+        assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Fresh);
+    });
 }
