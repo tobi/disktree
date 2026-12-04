@@ -140,13 +140,23 @@ impl StringPool {
     /// Append `value` directly without build-time hash deduplication (used by
     /// the hot zero-alloc walker; on-disk shards still front-code and deduplicate).
     pub fn push_raw(&mut self, value: &str) -> NameId {
-        // Invalidates any previously built lookup table so a later `intern()`
-        // stays consistent.
-        self.index = None;
-        self.collisions.clear();
-        let id = NameId(self.len() as u32);
-        self.data.push_str(value);
-        self.offsets.push(self.data.len() as u32);
+        let id = self.push_raw_indexed(value);
+        // Keep a built lookup table current rather than dropping it: the
+        // arena build adds directories raw and files through `intern()`, so
+        // dropping it here made every file after a directory rebuild the
+        // whole table, quadratic in the names scanned. A pool filled only
+        // raw never builds one, so the hot walker still never hashes.
+        if let Some(index) = self.index.as_mut() {
+            let hash = Self::hash_str(value);
+            match index.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    self.collisions.push((hash, id));
+                }
+            }
+        }
         id
     }
 
@@ -370,6 +380,66 @@ fn read_varint(bytes: &[u8], cursor: &mut usize) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mixing raw pushes and interning, as the arena build does (a
+    /// directory raw, then its files interned), must never throw away a
+    /// built lookup table: rebuilding it per file made a scan quadratic in
+    /// the names it held.
+    #[test]
+    fn push_raw_keeps_a_built_index() {
+        let mut pool = StringPool::new();
+        pool.intern("Cargo.toml");
+        for i in 0..1_000 {
+            pool.push_raw(&format!("dir{i}"));
+            assert!(pool.index.is_some(), "push_raw dropped the index");
+            pool.intern(&format!("file{i}.rs"));
+        }
+    }
+
+    /// A pool filled only raw never pays for hashing.
+    #[test]
+    fn push_raw_alone_builds_no_index() {
+        let mut pool = StringPool::new();
+        for i in 0..100 {
+            pool.push_raw(&format!("dir{i}"));
+        }
+        assert!(pool.index.is_none());
+    }
+
+    /// Model: any interleaving of `push_raw` and `intern` agrees with a
+    /// plain map. `intern` returns an id holding its value, and never adds
+    /// a value the pool already holds, whichever way it went in.
+    #[test]
+    fn mixed_push_raw_and_intern_match_a_map_model() {
+        // A small fixed-seed LCG: no extra dev-dependency, same cases each run.
+        let mut seed: u64 = 0x5eed_d15c_7ee5;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        for _ in 0..50 {
+            let mut pool = StringPool::new();
+            let mut held = std::collections::HashSet::new();
+            for _ in 0..400 {
+                // Few distinct values, so repeats and collisions are common.
+                let value = format!("n{}", next() % 64);
+                if next() % 2 == 0 {
+                    let id = pool.push_raw(&value);
+                    assert_eq!(pool.get(id), value);
+                } else {
+                    let before = pool.len();
+                    let id = pool.intern(&value);
+                    assert_eq!(pool.get(id), value);
+                    if held.contains(&value) {
+                        assert_eq!(pool.len(), before, "re-added {value}");
+                    }
+                }
+                held.insert(value);
+            }
+        }
+    }
 
     #[test]
     fn interning_deduplicates_and_preserves_order() {
