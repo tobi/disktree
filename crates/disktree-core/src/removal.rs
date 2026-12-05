@@ -1905,7 +1905,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Not on macOS: APFS and HFS+ refuse a name that is not valid UTF-8
+    // (`EILSEQ`), so the lossy entry this guards against cannot exist there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_name_cannot_remove_literal_replacement_sibling() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -1960,7 +1962,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Not on macOS: APFS and HFS+ refuse a name that is not valid UTF-8
+    // (`EILSEQ`), so the lossy entry this guards against cannot exist there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_directory_cannot_remove_literal_replacement_child() {
         use std::os::unix::ffi::OsStringExt as _;

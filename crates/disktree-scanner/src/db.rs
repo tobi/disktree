@@ -11,7 +11,7 @@
 //!   space, or corrupt DB files.
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
 #[cfg(feature = "cache-db")]
 use redb::{
@@ -720,10 +720,13 @@ impl CacheDb {
     ) -> Result<SubtreeCatalog, FallbackReason> {
         let host_key = host.as_db_key();
         let normalized_root = normalize_path(root_path);
-        let prefix = if normalized_root == "/" {
-            "/".to_owned()
+        // Keys are native paths, so the separator is the platform's: `\` on
+        // Windows, where a `/` here would match no cached descendant. A root
+        // (`/`, `\\?\C:\`) already ends in one.
+        let prefix = if normalized_root.ends_with(MAIN_SEPARATOR) {
+            normalized_root
         } else {
-            format!("{normalized_root}/")
+            format!("{normalized_root}{MAIN_SEPARATOR}")
         };
 
         let txn = self
@@ -1724,17 +1727,19 @@ fn normalize_path_lexical(path: &Path) -> String {
     }
 }
 
+/// The parent of a normalized key, or `None` at a root.
+///
+/// Keys are native path strings, so this goes through `std::path` instead of
+/// splitting on `/`: on Windows a key is `\\?\C:\Users\me`, which holds no
+/// `/` at all, and a `/`-only split found no parent, so `invalidate` never
+/// reached the shard that held a path and dirtied nothing.
 #[cfg(feature = "cache-db")]
 fn parent_normalized_path(path: &str) -> Option<String> {
-    if path == "/" || path.is_empty() {
+    let parent = Path::new(path).parent()?;
+    if parent.as_os_str().is_empty() {
         return None;
     }
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) => Some("/".to_owned()),
-        Some(idx) => Some(trimmed[..idx].to_owned()),
-        None => None,
-    }
+    Some(parent.to_string_lossy().into_owned())
 }
 
 #[cfg(feature = "cache-db")]
@@ -1751,10 +1756,12 @@ fn ancestor_paths(path: &str) -> Vec<String> {
 
 #[cfg(feature = "cache-db")]
 fn leaf_name(path: &str) -> &str {
-    if path == "/" {
-        return "/";
-    }
-    path.rsplit('/').next().unwrap_or(path)
+    // A root has no file name and is its own label; see
+    // `parent_normalized_path` for why this is not a split on `/`.
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 /// Classify a `std::io::Error` into a [`FallbackReason`].
@@ -2011,6 +2018,31 @@ mod tests {
             )
             .expect("after");
         assert!(after.is_none());
+    }
+
+    #[test]
+    fn key_helpers_follow_the_platform_separator() {
+        // Built with `join`, so the keys carry `\` on Windows and `/`
+        // elsewhere: the shape `normalize_path` stores.
+        let root = if cfg!(windows) {
+            PathBuf::from(r"\\?\C:\")
+        } else {
+            PathBuf::from("/")
+        };
+        let users = root.join("Users");
+        let me = users.join("me");
+        let key = |path: &Path| path.to_string_lossy().into_owned();
+
+        assert_eq!(parent_normalized_path(&key(&me)), Some(key(&users)));
+        assert_eq!(parent_normalized_path(&key(&users)), Some(key(&root)));
+        assert_eq!(parent_normalized_path(&key(&root)), None);
+        assert_eq!(parent_normalized_path("relative"), None);
+        assert_eq!(leaf_name(&key(&me)), "me");
+        assert_eq!(leaf_name(&key(&root)), key(&root));
+        assert_eq!(
+            ancestor_paths(&key(&me)),
+            [key(&root), key(&users), key(&me)]
+        );
     }
 
     #[test]
