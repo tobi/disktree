@@ -22,7 +22,7 @@ use disktree_core::scan::{
     Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate, stamp_arena_at,
 };
 use disktree_core::space::{
-    SpaceInfo, device_for, space_info, volume_root_for,
+    SpaceInfo, capacity_info, device_for, volume_root_for,
 };
 use disktree_core::tree::{Metric, Node, Tree, path_of};
 use disktree_core::treemap::{
@@ -1219,9 +1219,8 @@ pub struct Disktree {
     pub run_summary: RunSummary,
     pub run_log: Vec<(PathBuf, Result<(), String>)>,
     pub space: Option<SpaceInfo>,
-    /// Free space before the removal, for the honest "what did it actually
-    /// free" number rather than the sum of what was marked.
-    pub space_baseline: Option<SpaceInfo>,
+    /// Raw free-space change measured by the worker for the completed run.
+    pub measured_change: Option<i128>,
     pub notice: Option<(String, Status)>,
 
     pub find: find_machine::State,
@@ -1324,7 +1323,7 @@ impl Disktree {
         let local = remote.is_none();
         let home = if local { std::env::home_dir() } else { None };
         let space = if local && start {
-            space_info(&root_path).ok()
+            capacity_info(&root_path, false).ok()
         } else {
             None
         };
@@ -1417,7 +1416,7 @@ impl Disktree {
             run_summary: RunSummary::default(),
             run_log: Vec::new(),
             space,
-            space_baseline: None,
+            measured_change: None,
             notice: None,
             find: find_machine::State::default(),
             filter_epoch: 0,
@@ -1515,7 +1514,7 @@ impl Disktree {
             self.start_scan(cx);
             return;
         }
-        self.space = space_info(&root).ok();
+        self.space = capacity_info(&root, false).ok();
         self.device = device_for(&root);
         // "Whole disk" means the disk of what is on screen, which a new root
         // can change: an external drive has its own.
@@ -2020,7 +2019,7 @@ impl Disktree {
         self.git.clear();
         self.git_pending.clear();
         self.space = None;
-        self.space_baseline = None;
+        self.measured_change = None;
         self.disk_root = None;
         self.device = None;
         self.full_disk_access = None;
@@ -2865,7 +2864,7 @@ impl Disktree {
         if let Some(target) = widened_to {
             self.clear_filter();
             self.root_path = target;
-            self.space = space_info(&self.root_path).ok();
+            self.space = capacity_info(&self.root_path, false).ok();
             self.device = device_for(&self.root_path);
             self.file_table = file_table_readable(&self.root_path);
         }
@@ -3048,40 +3047,36 @@ impl Disktree {
                     })
                     .unwrap_or(Duration::from_millis(1200));
                 cx.background_executor().timer(interval).await;
-                let Ok(path) = this.update(cx, |this, _| {
-                    if this.remote.is_some()
-                        || this.awaiting_root
-                        || this.tree.is_none()
-                    {
-                        None
-                    } else {
-                        Some(this.root_path.clone())
-                    }
+                let Ok(request) = this.update(cx, |this, _| {
+                    (this.remote.is_none()
+                        && !this.awaiting_root
+                        && !this.root_path.as_os_str().is_empty())
+                    .then(|| {
+                        (
+                            this.root_path.clone(),
+                            this.scan_epoch,
+                            this.screen != Screen::Running && !cfg!(test),
+                        )
+                    })
                 }) else {
                     break;
                 };
-                let Some(path) = path else {
+                let Some((path, epoch, refresh)) = request else {
                     continue;
                 };
-                // Asked off the UI thread: a network share or a drive
-                // spinning up can take seconds to answer, and the window,
-                // Escape included, must not wait with it.
                 let asked = path.clone();
                 let fresh = cx
                     .background_executor()
-                    .spawn(async move { space_info(&asked).ok() })
+                    .spawn(async move { capacity_info(&asked, refresh).ok() })
                     .await;
                 let ok = this
                     .update(cx, |this, cx| {
-                        if this.remote.is_some()
-                            || this.awaiting_root
-                            || this.tree.is_none()
+                        if this.remote.is_none()
+                            && !this.awaiting_root
+                            && this.root_path == path
+                            && this.scan_epoch == epoch
+                            && this.space != fresh
                         {
-                            return;
-                        }
-                        // A root chosen while the old one answered has
-                        // been measured already; this is not its number.
-                        if this.root_path == path && fresh != this.space {
                             this.space = fresh;
                             cx.notify();
                         }
@@ -3885,7 +3880,6 @@ impl Disktree {
         let path = target.path.clone();
         let style = self.path_style();
         if self.marks.toggle(target) {
-            self.space_baseline = self.space_baseline.or(self.space);
             let inside: Vec<PathBuf> = self
                 .marks
                 .items()
@@ -4626,7 +4620,7 @@ impl Disktree {
             cx.notify();
             return;
         }
-        self.space_baseline = self.space.or(self.space_baseline);
+        self.measured_change = None;
         self.run_epoch += 1;
         let epoch = self.run_epoch;
         self.run_summary = RunSummary {
@@ -4690,10 +4684,12 @@ impl Disktree {
                     self.run_log.push((path, outcome));
                 }
                 RemovalEvent::Done {
+                    measured_change,
                     removed,
                     bytes,
                     failed,
                 } => {
+                    self.measured_change = measured_change;
                     self.run_summary.removed = removed;
                     self.run_summary.bytes = bytes;
                     self.run_summary.failed = failed;
@@ -4705,6 +4701,7 @@ impl Disktree {
             self.run = None;
             self.marks.clear();
             self.screen = Screen::Done;
+            self.space = capacity_info(&self.root_path, false).ok();
             // Invalidate every removed path in the cache DB so the follow-up
             // scan refreshes them immediately while keeping untouched siblings
             // fast.

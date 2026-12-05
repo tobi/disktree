@@ -1,13 +1,11 @@
 //! End-to-end tests invoking the compiled `disktree-cli` binary.
 
 use std::fs;
-use std::process::Command;
 
 use serde_json::Value;
 
-fn cli_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
-}
+mod common;
+use common::cli_bin;
 
 #[test]
 fn json_mode_caches_within_15m_and_invalidate_refreshes() {
