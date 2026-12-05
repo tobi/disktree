@@ -629,12 +629,14 @@ impl App {
 
     fn draw_space_bar(&self, frame: &mut Frame<'_>, area: Rect) {
         if let Some(space) = self.space {
-            let ratio = f64::from(space.used_fraction()).clamp(0.0, 1.0);
+            let retained = space.used().saturating_sub(space.purgeable());
+            let ratio =
+                (retained as f64 / space.total.max(1) as f64).clamp(0.0, 1.0);
             let label = format!(
                 "Volume: {} used / {} total ({} available)",
                 human_bytes(space.used()),
                 human_bytes(space.total),
-                human_bytes(space.available),
+                human_bytes(space.headline().0),
             );
             let color = if ratio > 0.90 {
                 Color::Red
@@ -989,6 +991,7 @@ mod tests {
             ActiveStorageMode::Persistent,
             None,
             Some(SpaceInfo {
+                important_available: None,
                 total: 1_000_000,
                 free: 400_000,
                 available: 350_000,

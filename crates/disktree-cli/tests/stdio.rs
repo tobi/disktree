@@ -1,6 +1,8 @@
 //! Exercise the shipped executable, not just its protocol functions.
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+mod common;
+use common::cli_bin;
 
 #[cfg(unix)]
 use disktree_core::remote::{Request, read_snapshot};
@@ -14,7 +16,7 @@ fn executable_returns_a_read_only_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data");
     std::fs::write(&file, b"hello").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+    let mut child = cli_bin()
         .arg("--stdio-v1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -54,7 +56,7 @@ impl Drop for Helper {
 
 fn supervised_helper() -> Helper {
     Helper(
-        Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+        cli_bin()
             .arg("--stdio-v1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -276,9 +278,10 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
     std::fs::write(dir.path().join("first.bin"), [0_u8; 100]).unwrap();
 
     let run = |force_refresh: bool| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+        let mut child = cli_bin()
             .arg("--stdio-v1")
             .env("XDG_CACHE_HOME", cache_home.path())
+            .env("HOME", cache_home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -309,8 +312,13 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
     // 1. Cold scan populates the remote host's cache DB.
     let first = run(false);
     assert_eq!(first.tree.bytes, 100);
+    let cache_dir = if cfg!(target_os = "macos") {
+        cache_home.path().join("Library/Caches")
+    } else {
+        cache_home.path().to_path_buf()
+    };
     assert!(
-        cache_home.path().join("disktree/scan-cache.redb").exists(),
+        cache_dir.join("disktree/scan-cache.redb").exists(),
         "remote helper should persist its redb cache DB"
     );
 
@@ -340,9 +348,10 @@ fn connected_full_duplex_accepts_prioritize_over_stdin_and_reports_version() {
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("data.bin"), [0_u8; 128]).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+    let mut child = cli_bin()
         .arg("--connected")
         .env("XDG_CACHE_HOME", cache_home.path())
+        .env("HOME", cache_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -402,9 +411,10 @@ fn connected_full_duplex_expands_focused_deep_subtree_on_demand() {
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::write(deep.join("payload.bin"), [0_u8; 512]).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
+    let mut child = cli_bin()
         .arg("--connected")
         .env("XDG_CACHE_HOME", cache_home.path())
+        .env("HOME", cache_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

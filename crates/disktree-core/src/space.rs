@@ -8,10 +8,39 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use disktree_scanner::SpaceInfo;
+pub use disktree_scanner::mounts::capacity_info;
+
+/// The two removal checkpoints must refer to the same volume and use only
+/// its raw, user-available block count.
+#[derive(Debug)]
+pub(crate) struct RemovalReading {
+    #[cfg(target_os = "macos")]
+    volume: [u8; 16],
+    #[cfg(not(target_os = "macos"))]
+    volume: String,
+    available: u64,
+}
+
+impl RemovalReading {
+    pub fn at(path: &Path) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        let identify = disktree_scanner::mounts::volume_uuid;
+        #[cfg(not(target_os = "macos"))]
+        let identify = device_for;
+        let volume = identify(path)?;
+        let available = space_info(path).ok()?.available;
+        (identify(path)? == volume).then_some(Self { volume, available })
+    }
+
+    pub fn change(&self, after: &Self) -> Option<i128> {
+        (self.volume == after.volume)
+            .then(|| i128::from(after.available) - i128::from(self.available))
+    }
+}
 
 /// Read the space on the volume containing `path`.
 pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
-    disktree_scanner::space_info(path)
+    disktree_scanner::mounts::raw_space_info(path)
 }
 
 /// The volume a path is on, as Windows names it: `C:\`, a share, or the
@@ -985,6 +1014,19 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         paths
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removal_delta_uses_raw_checkpoints_on_the_same_uuid() {
+        let raw = |disk, available| RemovalReading {
+            volume: [disk; 16],
+            available,
+        };
+        let before = raw(1, 30);
+        assert_eq!(before.change(&raw(1, 45)), Some(15));
+        assert_eq!(before.change(&raw(1, 20)), Some(-10));
+        assert_eq!(before.change(&raw(2, 45)), None);
+    }
+
     #[test]
     fn subvolumes_are_not_repeats_but_a_second_mount_of_a_disk_is() {
         assert_eq!(repeated(MOUNTINFO, "/"), [PathBuf::from("/mnt/data")]);
@@ -1098,6 +1140,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             point: PathBuf::from(name),
             device: None,
             space: available.map(|available| SpaceInfo {
+                important_available: None,
                 total: 100,
                 free: available,
                 available,
@@ -1519,6 +1562,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
     #[test]
     fn projecting_removal_cannot_exceed_the_volume() {
         let space = SpaceInfo {
+            important_available: None,
             total: 1000,
             free: 100,
             available: 100,

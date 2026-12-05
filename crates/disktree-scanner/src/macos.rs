@@ -12,6 +12,8 @@
               says why it is sound"
 )]
 
+pub(crate) mod capacity;
+
 use std::cell::RefCell;
 use std::ffi::{OsStr, c_int, c_void};
 use std::io;
