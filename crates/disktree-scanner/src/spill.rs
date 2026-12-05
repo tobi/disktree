@@ -31,8 +31,6 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use rayon::prelude::*;
-
 use crate::mounts::space_info;
 use crate::types::SpaceInfo;
 
@@ -1302,18 +1300,9 @@ impl ChunkSpillWriter {
     }
 }
 
-/// Copy a `Copy` slice into a fresh `Vec`, parallelizing large copies.
+/// Copy a `Copy` slice into a fresh `Vec` in a single pass.
 pub(crate) fn copied<T: Copy + Send + Sync>(slice: &[T]) -> Vec<T> {
-    const CHUNK: usize = 64 * 1024;
-    if std::mem::size_of_val(slice) < 4 * 1024 * 1024 {
-        return slice.to_vec();
-    }
-    let mut out = Vec::with_capacity(slice.len());
-    out.resize(slice.len(), slice[0]);
-    out.par_chunks_mut(CHUNK)
-        .zip(slice.par_chunks(CHUNK))
-        .for_each(|(dst, src)| dst.copy_from_slice(src));
-    out
+    slice.to_vec()
 }
 
 /// A buffer that lives in RAM or in a read-only spill/snapshot mapping.

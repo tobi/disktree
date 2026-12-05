@@ -112,6 +112,11 @@ impl CompactBytes {
         }
     }
 
+    #[inline]
+    pub(crate) const fn is_valid(self, overflow_len: usize) -> bool {
+        self.tag() != Self::OVERFLOW || (self.payload() as usize) < overflow_len
+    }
+
     const fn tag(self) -> u32 {
         self.0 >> Self::TAG_SHIFT
     }
@@ -347,7 +352,7 @@ impl ChunkedBytes {
         let len = u32::try_from(block.len()).expect("block fits in u32");
         let (hdr, hdr_len) = encode_len_varint(len);
         let total = hdr_len.saturating_add(block.len());
-        if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
+        if total > CHUNK_SIZE {
             return self.push_overflow(block);
         }
         let need_new = match self.chunks.last() {
@@ -394,6 +399,35 @@ impl ChunkedBytes {
         assert!(index < (OVERFLOW_BIT as usize), "too many overflow blocks");
         self.overflow.push(block.to_vec().into_boxed_slice());
         BlockLoc::overflow(index)
+    }
+
+    /// Validate that `loc` addresses a complete varint-framed block inside this
+    /// buffer without panicking. Returns the payload byte slice if valid.
+    pub(crate) fn validate_loc(&self, loc: BlockLoc) -> Option<&[u8]> {
+        if loc.is_overflow() {
+            return self.overflow.get(loc.overflow_index()).map(Box::as_ref);
+        }
+        let chunk = self.chunks.get(loc.chunk())?.as_slice();
+        let mut pos = loc.offset();
+        if pos >= chunk.len() {
+            return None;
+        }
+        let mut len = 0_u32;
+        let mut shift = 0_u32;
+        loop {
+            let byte = *chunk.get(pos)?;
+            pos += 1;
+            if shift >= 32 {
+                return None;
+            }
+            len |= u32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let end = pos.checked_add(len as usize)?;
+        chunk.get(pos..end)
     }
 
     /// The contiguous bytes of the block at `loc`.
@@ -565,6 +599,48 @@ impl ChunkedStrings {
         &self.overflow
     }
 
+    /// Whether pushing `text` will fit into the inline chunk pool (without
+    /// setting `OVERFLOW_BIT`).
+    pub(crate) fn can_push_inline(&self, text: &str) -> bool {
+        if text.len() > MAX_NAME_BYTES {
+            return false;
+        }
+        let Ok(len_u32) = u32::try_from(text.len()) else {
+            return false;
+        };
+        let Some(prefix) = char::from_u32(len_u32) else {
+            return false;
+        };
+        let total = prefix.len_utf8() + text.len();
+        if total > CHUNK_SIZE {
+            return false;
+        }
+        let need_new = match self.chunks.last() {
+            Some(StrChunk::Ram(chunk)) => chunk.len() + total > CHUNK_SIZE,
+            None | Some(StrChunk::Spilled(_)) => true,
+        };
+        !need_new || self.chunks.len() < MAX_CHUNKS
+    }
+
+    /// Validate that `loc` addresses a valid length-prefixed UTF-8 slice in
+    /// this string store.
+    pub(crate) fn validate_loc(&self, loc: u32) -> Option<&str> {
+        if loc & OVERFLOW_BIT != 0 {
+            return self
+                .overflow
+                .get((loc & !OVERFLOW_BIT) as usize)
+                .map(Box::as_ref);
+        }
+        let chunk = self.chunks.get((loc >> CHUNK_SHIFT) as usize)?.as_str();
+        let offset = (loc & CHUNK_MASK) as usize;
+        let rest = chunk.get(offset..)?;
+        let prefix = rest.chars().next()?;
+        let len = prefix as usize;
+        let start = prefix.len_utf8();
+        let end = start.checked_add(len)?;
+        rest.get(start..end)
+    }
+
     pub(crate) fn push(&mut self, text: &str) -> u32 {
         assert!(
             text.len() <= MAX_NAME_BYTES,
@@ -576,7 +652,7 @@ impl ChunkedStrings {
         )
         .expect("name length below surrogates");
         let total = prefix.len_utf8() + text.len();
-        if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
+        if total > CHUNK_SIZE {
             return self.push_overflow(text);
         }
         let need_new = match self.chunks.last() {

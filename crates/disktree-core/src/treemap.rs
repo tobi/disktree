@@ -223,16 +223,15 @@ fn place_children(
                 break;
             }
         }
-        if values.is_empty() {
+        if positive_seen == 0 {
             return;
         }
         let total = node.value(metric);
         let tail_val = total.saturating_sub(kept_sum);
-        let total_children = node.child_count();
         let tail_count = if positive_seen > options.max_children {
-            // Count positive tail entries accurately only when small; for huge
-            // dirs `total_children - values.len()` is a fast exact upper bound
-            // when all files are non-empty, or count accurately when small.
+            // Only query total child count when there is actually a tail; when
+            // `include_hidden == false`, `child_count()` scans all leaves.
+            let total_children = node.child_count();
             if total_children <= 4096 {
                 node.children()
                     .skip(values.len())
@@ -770,5 +769,17 @@ mod tests {
         };
         let ratio = area_of("src") / area_of("unit_test.txt");
         assert!((ratio - 3.0).abs() < 0.05, "ratio {ratio}");
+    }
+
+    #[test]
+    fn max_children_zero_emits_others_tile_on_fast_path() {
+        let root = tree(dir("root", vec![file("a", 100), file("b", 200)]));
+        let options = LayoutOptions {
+            max_children: 0,
+            ..LayoutOptions::default()
+        };
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
+        assert_eq!(tiles.len(), 1);
+        assert!(matches!(tiles[0].kind, TileKind::Others { count: 2, .. }));
     }
 }

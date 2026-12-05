@@ -537,6 +537,19 @@ pub fn walk_parallel(
         TreeArena::new(PathBuf::new(), ""),
     );
 
+    if cancelled {
+        // Drop partial arena immediately (releasing any unlinked Stage 1
+        // scratch files) and skip aggregation, sorting, and Stage 2 sealing.
+        drop(arena);
+        let stats = ctx.progress.snapshot(started.elapsed().as_millis() as u64);
+        return Ok(WalkOutcome {
+            arena: TreeArena::new(root_pending.path.clone(), &root_name),
+            stats,
+            scanned_at,
+            cancelled: true,
+        });
+    }
+
     arena.finish_building();
     arena.aggregate(
         config.options.dedup_hardlinks,
@@ -701,7 +714,9 @@ fn run_deferred_stale(ctx: &Arc<WalkContext>, sub: &Arc<PendingDir>) {
                 sub.lossy_name,
             );
         }
-        complete_one(ctx, sub);
+        if let Some(parent) = &sub.parent {
+            complete_one(ctx, parent);
+        }
         return;
     }
     rayon::scope(|inner| {
@@ -1653,19 +1668,12 @@ fn scan_dir_linux(
         },
     );
 
-    if let Err(error) = read_res {
+    let read_err = if let Err(error) = read_res {
         ctx.progress.record_error(&dir.path, &error);
-        let _ = commit_dir_batch(
-            ctx,
-            dir,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
-        );
-        complete_one(ctx, dir);
-        return;
-    }
+        true
+    } else {
+        false
+    };
 
     if local_files > 0 || local_alloc > 0 || local_apparent > 0 {
         ctx.progress.files.fetch_add(local_files, Ordering::Relaxed);
@@ -1686,7 +1694,7 @@ fn scan_dir_linux(
         local_leaves,
         subdir_specs,
         local_grafts,
-        false,
+        read_err,
     );
 
     if !subdirs.is_empty() {
@@ -2068,6 +2076,7 @@ fn complete_one(ctx: &WalkContext, start: &Arc<PendingDir>) {
             }
             if !incomplete
                 && !ctx.cancel.load(Ordering::Relaxed)
+                && matches!(ctx.options.spill, crate::spill::SpillPolicy::Off)
                 && let Some(hook) = &ctx.on_dir_complete
                 && matches!(current.depth, 1 | 2)
             {

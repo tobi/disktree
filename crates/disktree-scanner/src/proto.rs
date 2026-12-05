@@ -438,6 +438,19 @@ pub fn decode_subtree_chunk(
             sum.max(0) as u64
         };
 
+        if idx == 0 && !is_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subtree chunk root must be a directory",
+            ));
+        }
+        if !is_dir && (is_external || chunk.child_counts[idx] > 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-directory node cannot have children or external shard ref",
+            ));
+        }
+
         let id = if idx == 0 {
             let root = arena.root();
             arena.set_dir_modified(root, cur_mtime);
@@ -661,5 +674,35 @@ mod tests {
         assert_eq!(decoded.external_links.len(), 1);
         assert_eq!(decoded.external_links[0].1, 999);
         assert_eq!(decoded.arena.name(decoded.external_links[0].0), "big");
+    }
+
+    #[test]
+    fn decode_subtree_chunk_rejects_non_dir_parents_and_roots() {
+        let mut arena = TreeArena::new(PathBuf::from("/root"), "root");
+        arena.add_child(
+            arena.root(),
+            "leaf.txt",
+            NodeKind::File,
+            4096,
+            10,
+            100,
+            NodeFlags::new(NodeKind::File),
+        );
+        let ext = FxHashMap::default();
+        let mut chunk =
+            encode_subtree_chunk(&arena, arena.root(), 1, 1, 5000, &ext);
+        // Corrupt root node kind from Directory (0) to File (1).
+        chunk.flags[0] = (chunk.flags[0] & !0b11) | NodeKind::File.to_bits();
+        let err = decode_subtree_chunk(&chunk, PathBuf::from("/root"))
+            .expect_err("non-dir root must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Restore root kind, corrupt leaf to claim child_count = 1.
+        chunk.flags[0] =
+            (chunk.flags[0] & !0b11) | NodeKind::Directory.to_bits();
+        chunk.child_counts[1] = 1;
+        let err = decode_subtree_chunk(&chunk, PathBuf::from("/root"))
+            .expect_err("leaf with children must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -493,8 +493,10 @@ impl TreeArena {
         overflow_bytes: Vec<u64>,
         overflow_files: FxHashMap<u32, u64>,
         overflow_times: FxHashMap<u32, i64>,
+        leaf_file_overrides: FxHashMap<NodeId, u64>,
         base_scanned_at: u64,
         scanned_at_overrides: FxHashMap<u32, u64>,
+        last_aggregate: Option<(bool, bool)>,
         sorted_metric: Option<Metric>,
     ) -> Self {
         Self {
@@ -511,10 +513,10 @@ impl TreeArena {
             overflow_bytes,
             overflow_files,
             overflow_times,
-            leaf_file_overrides: FxHashMap::default(),
+            leaf_file_overrides,
             base_scanned_at,
             scanned_at_overrides,
-            last_aggregate: Some((true, true)),
+            last_aggregate,
             sorted_metric,
             spill: SpillState::default(),
         }
@@ -572,7 +574,36 @@ impl TreeArena {
     /// Override the file count of a synthetic summary leaf (e.g. remote
     /// depth-pruned `(deeper files)` or scan-preview buckets).
     pub fn set_leaf_files(&mut self, leaf: NodeId, files: u64) {
-        if !leaf.is_dir() && files != 1 {
+        if leaf.is_dir() {
+            return;
+        }
+        let dir_idx = leaf.dir_index();
+        let leaf_idx = leaf.leaf_index();
+        let Some(slot) = self.dirs.get(dir_idx as usize) else {
+            return;
+        };
+        let kind = if leaf_idx < slot.leaf_count {
+            let block = self.leaves.get_maybe_staged(slot.leaf_block);
+            let Some(rec) =
+                LeafCursor::decode_at(&block, slot.leaf_count, leaf_idx)
+            else {
+                return;
+            };
+            rec.kind()
+        } else if let Some(pending) = self.pending_leaves.get(&dir_idx)
+            && let Some(p) = pending.get((leaf_idx - slot.leaf_count) as usize)
+        {
+            p.flags.kind()
+        } else {
+            return;
+        };
+        let default = u64::from(kind == NodeKind::File);
+        if files == default {
+            if self.leaf_file_overrides.remove(&leaf).is_some() {
+                self.last_aggregate = None;
+                self.sorted_metric = None;
+            }
+        } else {
             self.leaf_file_overrides.insert(leaf, files);
             self.last_aggregate = None;
             self.sorted_metric = None;
@@ -652,6 +683,10 @@ impl TreeArena {
 
     pub(crate) const fn scanned_at_overrides(&self) -> &FxHashMap<u32, u64> {
         &self.scanned_at_overrides
+    }
+
+    pub(crate) const fn leaf_file_overrides(&self) -> &FxHashMap<NodeId, u64> {
+        &self.leaf_file_overrides
     }
 
     pub(crate) fn is_finalized(&self) -> bool {
@@ -864,6 +899,7 @@ impl TreeArena {
             slot.modified = CompactTime::from_raw(CompactTime::OVERFLOW);
             self.overflow_times.insert(idx, modified);
         }
+        self.last_aggregate = None;
     }
 
     /// Set or clear a persistent flag bit on a directory.
@@ -874,6 +910,10 @@ impl TreeArena {
         let mut flags = NodeFlags(slot.flags);
         flags.set(bit, value);
         slot.flags = flags.0;
+        if bit == NodeFlags::HIDDEN {
+            self.last_aggregate = None;
+            self.sorted_metric = None;
+        }
     }
 
     /// Set a directory's derived totals directly (used by deserializers before
@@ -909,6 +949,8 @@ impl TreeArena {
             self.overflow_files.insert(idx, files);
         }
         slot.dirs = dirs;
+        self.last_aggregate = None;
+        self.sorted_metric = None;
     }
 
     /// Switch back to linked-list directory-child storage if mutations happen
@@ -1125,6 +1167,8 @@ impl TreeArena {
         slot.leaf_block = loc;
         slot.leaf_count = raw_leaves.len() as u32;
         self.total_leaves += raw_leaves.len();
+        self.last_aggregate = None;
+        self.sorted_metric = None;
     }
 
     /// Bulk-commit a directory's direct leaves from borrowed slices with zero
@@ -1204,6 +1248,8 @@ impl TreeArena {
         slot.leaf_block = loc;
         slot.leaf_count = count as u32;
         self.total_leaves += count;
+        self.last_aggregate = None;
+        self.sorted_metric = None;
     }
 
     /// Add a child entry (directory or leaf) under `parent` and return its
@@ -1236,6 +1282,7 @@ impl TreeArena {
             flags,
         });
         self.total_leaves += 1;
+        self.last_aggregate = None;
         self.sorted_metric = None;
         NodeId::leaf(dir_idx, leaf_idx)
     }
@@ -1283,7 +1330,8 @@ impl TreeArena {
                 // Unpack existing block, flip HAS_HARDLINK on `leaf_idx`, and
                 // replace block. Rare path (only if called after packing).
                 let slot = self.dirs[dir_idx as usize];
-                let block = self.leaves.get(slot.leaf_block).to_vec();
+                let block =
+                    self.leaves.get_maybe_staged(slot.leaf_block).into_owned();
                 let header = BlockHeader::parse(&block);
                 let mut recs = Vec::with_capacity(slot.leaf_count as usize);
                 let mut cursor = LeafCursor::new(&block, slot.leaf_count);
@@ -1301,6 +1349,8 @@ impl TreeArena {
             }
         }
         self.hardlinks.push(HardlinkEntry { node, dev, ino });
+        self.last_aggregate = None;
+        self.sorted_metric = None;
     }
 
     /// Pack all staged `pending_leaves` into `ChunkedBytes`.
@@ -1400,6 +1450,7 @@ impl TreeArena {
         debug_assert!(root.is_dir());
         self.flush_pending_leaves();
         if !self.dir_children_finalized || root != NodeId::ROOT {
+            self.ensure_unfinalized();
             self.finalize_bfs_dirs_from(root.dir_index());
         }
         self.leaves.finish_stage1(&mut self.spill);
@@ -1470,6 +1521,8 @@ impl TreeArena {
         // entries (e.g. replaced subtrees).
         self.remap_side_tables(&old_to_new);
 
+        self.total_leaves =
+            new_dirs.iter().map(|s| s.leaf_count as usize).sum();
         self.dirs = Buf::from(new_dirs);
         self.last_child_dir.clear();
         self.last_child_dir.shrink_to_fit();
@@ -1830,7 +1883,9 @@ impl TreeArena {
         target: NodeId,
         replacement: &Self,
     ) {
-        debug_assert!(target.is_dir());
+        if !target.is_dir() {
+            return;
+        }
         self.ensure_unfinalized();
         let target_idx = target.dir_index();
 
@@ -1860,6 +1915,8 @@ impl TreeArena {
             .retain(|h| !old_dirs_set.contains(&h.node.dir_index()));
         self.deduped_links
             .retain(|id| !old_dirs_set.contains(&id.dir_index()));
+        self.leaf_file_overrides
+            .retain(|id, _| !old_dirs_set.contains(&id.dir_index()));
 
         let src_root = replacement.root();
         let src_node = replacement.node(src_root);
@@ -1890,7 +1947,7 @@ impl TreeArena {
         src: &Self,
         src_root: NodeId,
     ) {
-        // Index source hardlinks by `(src_dir_idx, leaf_idx)` only if present.
+        // Index source hardlinks and leaf file overrides by `src_dir_idx` once.
         let mut src_links: FxHashMap<u32, Vec<(u32, u64, u64)>> =
             FxHashMap::default();
         for link in &src.hardlinks {
@@ -1900,6 +1957,16 @@ impl TreeArena {
                     link.dev,
                     link.ino,
                 ));
+            }
+        }
+        let mut src_overrides: FxHashMap<u32, Vec<(u32, u64)>> =
+            FxHashMap::default();
+        for (&id, &count) in &src.leaf_file_overrides {
+            if !id.is_dir() {
+                src_overrides
+                    .entry(id.dir_index())
+                    .or_default()
+                    .push((id.leaf_index(), count));
             }
         }
 
@@ -1944,6 +2011,16 @@ impl TreeArena {
                         dev,
                         ino,
                     });
+                }
+                if let Some(overrides) = src_overrides.get(&src_dir_idx) {
+                    for &(leaf_idx, count) in overrides {
+                        if (leaf_idx as usize) < raw_leaves.len() {
+                            self.leaf_file_overrides.insert(
+                                NodeId::leaf(dst_dir_idx, leaf_idx),
+                                count,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -2031,6 +2108,16 @@ impl TreeArena {
                 ));
             }
         }
+        let mut src_overrides: FxHashMap<u32, Vec<(u32, u64)>> =
+            FxHashMap::default();
+        for (&id, &count) in &self.leaf_file_overrides {
+            if !id.is_dir() {
+                src_overrides
+                    .entry(id.dir_index())
+                    .or_default()
+                    .push((id.leaf_index(), count));
+            }
+        }
         let mut scratch = Vec::new();
         let mut stack: Vec<(NodeId, NodeId)> = vec![(sub_root, out_root)];
         while let Some((src_dir, dst_dir)) = stack.pop() {
@@ -2086,6 +2173,16 @@ impl TreeArena {
                         dev,
                         ino,
                     });
+                }
+                if let Some(overrides) = src_overrides.get(&src_dir_idx) {
+                    for &(leaf_idx, count) in overrides {
+                        if (leaf_idx as usize) < raw_leaves.len() {
+                            out.leaf_file_overrides.insert(
+                                NodeId::leaf(dst_dir_idx, leaf_idx),
+                                count,
+                            );
+                        }
+                    }
                 }
             }
             let child_dirs: Vec<NodeId> = self.child_dirs(src_dir).collect();
@@ -2460,7 +2557,16 @@ impl TreeArena {
                     .push(idx);
             }
         }
-        let mut dedup_changed = false;
+        let mut overrides_by_dir: FxHashMap<u32, Vec<(u32, u64)>> =
+            FxHashMap::default();
+        for (&id, &count) in &self.leaf_file_overrides {
+            if !id.is_dir() {
+                overrides_by_dir
+                    .entry(id.dir_index())
+                    .or_default()
+                    .push((id.leaf_index(), count));
+            }
+        }
         let mut scratch = Vec::new();
 
         for dir_idx in 0..n as u32 {
@@ -2471,7 +2577,7 @@ impl TreeArena {
             let block = self.leaves.get(slot.leaf_block);
             let hdr = BlockHeader::parse(block);
             let has_hardlinks = hdr.flags & BLOCK_HAS_HARDLINKS != 0;
-            let has_file_overrides = !self.leaf_file_overrides.is_empty();
+            let has_file_overrides = overrides_by_dir.contains_key(&dir_idx);
             if hdr.flags & needed_flag != 0
                 && !has_hardlinks
                 && !has_file_overrides
@@ -2531,7 +2637,7 @@ impl TreeArena {
 
             if leaf_order_changed {
                 let need_remap = links_by_dir.contains_key(&dir_idx)
-                    || !self.leaf_file_overrides.is_empty();
+                    || overrides_by_dir.contains_key(&dir_idx);
                 if need_remap {
                     let mut leaf_remap = vec![0u32; slot.leaf_count as usize];
                     for (new_i, &(old_i, _, _)) in items.iter().enumerate() {
@@ -2547,47 +2653,63 @@ impl TreeArena {
                             );
                         }
                         if !self.deduped_links.is_empty() {
-                            for id in &mut self.deduped_links {
-                                if !id.is_dir() && id.dir_index() == dir_idx {
-                                    *id = NodeId::leaf(
-                                        dir_idx,
-                                        leaf_remap[id.leaf_index() as usize],
-                                    );
-                                    dedup_changed = true;
-                                }
+                            let start =
+                                self.deduped_links.partition_point(|&id| {
+                                    id < NodeId::leaf(dir_idx, 0)
+                                });
+                            let mut end = start;
+                            while end < self.deduped_links.len()
+                                && !self.deduped_links[end].is_dir()
+                                && self.deduped_links[end].dir_index()
+                                    == dir_idx
+                            {
+                                let old_leaf =
+                                    self.deduped_links[end].leaf_index();
+                                self.deduped_links[end] = NodeId::leaf(
+                                    dir_idx,
+                                    leaf_remap[old_leaf as usize],
+                                );
+                                end += 1;
+                            }
+                            if end > start {
+                                self.deduped_links[start..end].sort_unstable();
                             }
                         }
                     }
-                    if !self.leaf_file_overrides.is_empty() {
-                        let moved: Vec<(u32, u64)> = self
-                            .leaf_file_overrides
-                            .iter()
-                            .filter(|(id, _)| {
-                                !id.is_dir() && id.dir_index() == dir_idx
-                            })
-                            .map(|(id, &count)| {
-                                (leaf_remap[id.leaf_index() as usize], count)
-                            })
-                            .collect();
-                        if !moved.is_empty() {
-                            self.leaf_file_overrides.retain(|id, _| {
-                                id.is_dir() || id.dir_index() != dir_idx
-                            });
-                            for (new_leaf, count) in moved {
-                                self.leaf_file_overrides.insert(
-                                    NodeId::leaf(dir_idx, new_leaf),
-                                    count,
-                                );
-                            }
+                    if let Some(ov_list) = overrides_by_dir.get(&dir_idx) {
+                        for &(old_leaf, _) in ov_list {
+                            self.leaf_file_overrides
+                                .remove(&NodeId::leaf(dir_idx, old_leaf));
+                        }
+                        for &(old_leaf, count) in ov_list {
+                            self.leaf_file_overrides.insert(
+                                NodeId::leaf(
+                                    dir_idx,
+                                    leaf_remap[old_leaf as usize],
+                                ),
+                                count,
+                            );
                         }
                     }
                 }
             }
         }
-        if dedup_changed {
-            self.deduped_links.sort_unstable();
-        }
         self.sorted_metric = Some(metric);
+    }
+
+    /// Stamp every directory in the arena as `Fresh { scanned_at }` (used for
+    /// freshly completed remote SSH scans whose streamed records carry no
+    /// per-directory timestamps).
+    pub fn stamp_all_fresh(&mut self, scanned_at: u64) {
+        self.base_scanned_at = scanned_at;
+        self.scanned_at_overrides.clear();
+        let fresh_tag = SubtreeStatus::Fresh { scanned_at }.tag();
+        for slot in self.dirs.make_mut_slice() {
+            let mut flags = NodeFlags(slot.flags);
+            flags.set_status_tag(fresh_tag);
+            flags.set(NodeFlags::SCANNED_AT_OVERRIDE, false);
+            slot.flags = flags.0;
+        }
     }
 
     /// Apply a status tag to every directory in the arena based on `now` and
@@ -2616,7 +2738,7 @@ impl TreeArena {
     pub(crate) fn dir_subtree_counts(&self) -> Vec<u32> {
         let n = self.dirs.len();
         let mut counts = vec![0u32; n];
-        if self.dir_children_finalized {
+        if self.is_finalized() {
             for i in (0..n).rev() {
                 let slot = &self.dirs[i];
                 let mut total = 1u32.saturating_add(slot.leaf_count);
@@ -2842,7 +2964,7 @@ impl<'a> Iterator for DirectLeavesIter<'a> {
                 parent: Some(NodeId::dir(self.dir_idx)),
                 allocated_bytes: p.allocated_bytes,
                 apparent_bytes: p.apparent_bytes,
-                files: u64::from(flags.kind() == NodeKind::File),
+                files: self.arena.leaf_files(id, flags.kind()),
                 dirs: 0,
                 flags,
                 modified: p.modified,

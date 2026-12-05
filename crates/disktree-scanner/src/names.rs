@@ -56,11 +56,11 @@ impl DirNameRef {
         Self(DIR_INLINE_BIT | loc)
     }
 
-    const fn is_inline(self) -> bool {
+    pub(crate) const fn is_inline(self) -> bool {
         self.0 & DIR_INLINE_BIT != 0
     }
 
-    const fn payload(self) -> u32 {
+    pub(crate) const fn payload(self) -> u32 {
         self.0 & !DIR_INLINE_BIT
     }
 }
@@ -207,12 +207,17 @@ impl NameDict {
         if let Some(id) = self.lookup_or_promote(name, hash) {
             return DirNameRef::dict(id);
         }
-        let loc = self.dir_inline.push(name);
-        if loc & DIR_INLINE_BIT == 0 {
+        if self.dir_inline.can_push_inline(name) {
+            let loc = self.dir_inline.push(name);
+            debug_assert_eq!(loc & DIR_INLINE_BIT, 0);
             DirNameRef::inline(loc)
         } else {
             let loc = self.strings.push(name);
             let id = u32::try_from(self.ids.len()).expect("dict id fits");
+            assert!(
+                id < DIR_INLINE_BIT,
+                "name dictionary exceeded 2^31 entries"
+            );
             self.ids.push(loc);
             DirNameRef::dict(id)
         }
@@ -252,7 +257,10 @@ impl NameDict {
         let Some(intern) = self.intern.as_mut() else {
             return;
         };
-        let new_len = intern.table.len() * 2;
+        let min_len = self.ids.len().saturating_mul(2).saturating_add(1);
+        let new_len = min_len
+            .next_power_of_two()
+            .max(intern.table.len().saturating_mul(2));
         let mask = new_len - 1;
         let mut new_table = vec![EMPTY; new_len];
         for (id, &loc) in self.ids.iter().enumerate() {

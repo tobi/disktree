@@ -11,9 +11,10 @@
 //! deserialization copies, sub-second warm startup, and zero `ENOSPC` crashes.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufWriter, Read as _, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message as _;
 use rustc_hash::FxHashMap;
@@ -21,13 +22,14 @@ use sha2::{Digest as _, Sha256};
 
 use crate::compact::{ChunkedBytes, ChunkedStrings};
 use crate::db::{CachedSubtree, classify_io_error, normalize_path};
+use crate::leaves::{BlockHeader, SKIP_STRIDE};
 use crate::mounts::check_cache_headroom;
 use crate::names::NameDict;
 use crate::spill::{
     Buf, ByteChunk, MappedSlice, MappedStrSlice, ReadMapping, SpillPod,
     StrChunk,
 };
-use crate::tree::{DirSlot, HardlinkEntry, NodeId, TreeArena};
+use crate::tree::{DirSlot, HardlinkEntry, NO_DIR, NodeId, TreeArena};
 use crate::types::{
     CachePolicy, CacheStats, FallbackReason, Freshness, HostKey, Metric,
     ScanOptions,
@@ -35,6 +37,9 @@ use crate::types::{
 
 /// File magic identifying a flat compact snapshot.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DTSNAP01";
+/// Prefix identifying a small unmapped generation pointer file (used on
+/// Windows so SWR refreshes never rename over an actively mapped `.dtsnap`).
+const POINTER_PREFIX: &[u8] = b"DTSNAPPTR1\n";
 /// Current on-disk snapshot format version.
 const SNAPSHOT_VERSION: u32 = 1;
 /// Header length in bytes: 8B magic + 4B version + 4B flags.
@@ -43,6 +48,10 @@ const HEADER_LEN: usize = 16;
 const TRAILER_LEN: usize = 48;
 /// Alignment for mapped sections (64 bytes >= `align_of::<DirSlot>()`).
 const SECTION_ALIGN: u64 = 64;
+
+/// Monotonic sequence counter guaranteeing unique sibling temp/generation names
+/// even across back-to-back calls or coarse clocks.
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const FLAG_BIG_ENDIAN: u32 = 1 << 0;
 
@@ -76,6 +85,14 @@ struct U32I64Pair {
     key: u32,
     #[prost(sint64, tag = "2")]
     value: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+struct U64U64Pair {
+    #[prost(uint64, tag = "1")]
+    key: u64,
+    #[prost(uint64, tag = "2")]
+    value: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -143,6 +160,15 @@ struct SnapshotMeta {
     overflow_times: Vec<U32I64Pair>,
     #[prost(message, repeated, tag = "27")]
     scanned_at_overrides: Vec<U32U64Pair>,
+
+    #[prost(bool, tag = "28")]
+    has_aggregate: bool,
+    #[prost(bool, tag = "29")]
+    aggregated_dedup_hardlinks: bool,
+    #[prost(bool, tag = "30")]
+    aggregated_include_hidden: bool,
+    #[prost(message, repeated, tag = "31")]
+    leaf_file_overrides: Vec<U64U64Pair>,
 }
 
 /// Loaded compact snapshot returned by [`load_snapshot`].
@@ -226,19 +252,27 @@ impl SnapshotStore {
         if !self.path.exists() {
             return Ok(None);
         }
-        let snap = load_snapshot(&self.path).map_err(|err| {
-            FallbackReason::DatabaseUnavailable {
-                detail: format!("invalid compact snapshot: {err}"),
+        let snap = match load_snapshot(&self.path) {
+            Ok(snap) => snap,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
             }
-        })?;
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                // Corrupt, truncated, or schema-mismatched snapshot: remove
+                // best-effort and treat as a cache miss so the live scan
+                // self-heals instead of permanently downgrading storage.
+                let _ = remove_snapshot_files(&self.path);
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(FallbackReason::DatabaseUnavailable {
+                    detail: format!("failed to read compact snapshot: {err}"),
+                });
+            }
+        };
 
         if snap.host_key != host.as_db_key()
             || snap.options_mask != options.cache_topology_mask()
-        {
-            return Ok(None);
-        }
-        if let Some(cached_depth) = snap.max_depth
-            && options.max_depth.is_none_or(|req| req > cached_depth)
         {
             return Ok(None);
         }
@@ -251,19 +285,41 @@ impl SnapshotStore {
 
         let want = normalize_path(root_path);
         let have = normalize_path(&snap.root_path);
-        let mut arena = if want == have {
-            snap.arena
-        } else if let Some(rel) = relative_components(&have, &want) {
+        let rel = if want == have {
+            None
+        } else {
+            let Some(rel) =
+                relative_components(Path::new(&have), Path::new(&want))
+            else {
+                return Ok(None);
+            };
+            Some(rel)
+        };
+        let rel_depth = rel.as_ref().map_or(0, Vec::len);
+        if let Some(cached_depth) = snap.max_depth {
+            let Some(effective_depth) = cached_depth.checked_sub(rel_depth)
+            else {
+                return Ok(None);
+            };
+            if options.max_depth.is_none_or(|req| req > effective_depth) {
+                return Ok(None);
+            }
+        }
+
+        let mut arena = if let Some(rel) = rel {
             let Some(target) =
                 snap.arena.find_relative(rel.iter().map(String::as_str))
             else {
                 return Ok(None);
             };
+            if !target.is_dir() {
+                return Ok(None);
+            }
             let mut sub = snap.arena.extract_subtree(target);
             sub.root_path = root_path.to_path_buf();
             sub
         } else {
-            return Ok(None);
+            snap.arena
         };
 
         let want_metric = options.byte_metric();
@@ -272,8 +328,8 @@ impl SnapshotStore {
         // mapped pages stay completely clean (zero CoW).
         let already_ready = want == have
             && arena.sorted_metric() == Some(want_metric)
-            && options.dedup_hardlinks
-            && options.include_hidden;
+            && arena.aggregated_state()
+                == Some((options.dedup_hardlinks, options.include_hidden));
         if !already_ready {
             arena.aggregate(options.dedup_hardlinks, options.include_hidden);
             arena.sort_children(want_metric);
@@ -307,22 +363,21 @@ impl SnapshotStore {
         if paths.is_empty() || !self.path.exists() {
             return false;
         }
-        let _ = fs::remove_file(&self.path);
+        let _ = remove_snapshot_files(&self.path);
         true
     }
 
     /// Delete the snapshot file if present.
     pub fn clear(&self) -> io::Result<()> {
-        match fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
+        remove_snapshot_files(&self.path)
     }
 
     /// Return basic file statistics for this snapshot.
     pub fn stats(&self) -> CacheStats {
-        let db_bytes = fs::metadata(&self.path).map_or(0, |m| m.len());
+        let data_path = resolve_snapshot_data_path(&self.path)
+            .ok()
+            .unwrap_or_else(|| self.path.clone());
+        let db_bytes = fs::metadata(&data_path).map_or(0, |m| m.len());
         CacheStats {
             db_path: Some(self.path.clone()),
             db_bytes,
@@ -364,23 +419,77 @@ pub fn save_snapshot(
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = temp_sibling_path(path);
-    let write_res =
-        write_snapshot_file(&tmp_path, host, arena, options, scanned_at);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    #[cfg(windows)]
+    {
+        // On Windows, NTFS refuses `fs::rename` over a file with an active
+        // `MapViewOfFile` section (such as a stale SWR snapshot still displayed
+        // by the UI). Write an immutable generation file and atomically swap a
+        // tiny unmapped pointer file at `path`, then best-effort prune older
+        // unmapped generations.
+        let gen_path = generation_sibling_path(path);
+        let write_res =
+            write_snapshot_file(&gen_path, host, arena, options, scanned_at);
+        if let Err(err) = write_res {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&gen_path);
+            }
+            return Err(err);
+        }
+        let gen_name = gen_path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing generation filename"))?
+            .to_string_lossy();
+        let ptr_tmp = temp_sibling_path(path);
+        let write_ptr = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&ptr_tmp)?;
+            file.write_all(POINTER_PREFIX)?;
+            file.write_all(gen_name.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_ptr {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&ptr_tmp);
+            }
+            let _ = fs::remove_file(&gen_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&ptr_tmp, path) {
+            let _ = fs::remove_file(&ptr_tmp);
+            let _ = fs::remove_file(&gen_path);
+            return Err(err);
+        }
+        prune_old_generations(path, &gen_path);
+        return Ok(());
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+
+    #[cfg(not(windows))]
+    {
+        let tmp_path = temp_sibling_path(path);
+        let write_res =
+            write_snapshot_file(&tmp_path, host, arena, options, scanned_at);
+        if let Err(err) = write_res {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Open, verify, and memory-map a `.dtsnap` file directly into a [`TreeArena`].
 pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
-    let file = File::open(path)?;
+    let data_path = resolve_snapshot_data_path(path)?;
+    let file = File::open(&data_path)?;
     let file_len_u64 = file.metadata()?.len();
     let min_len = (HEADER_LEN + TRAILER_LEN) as u64;
     if file_len_u64 < min_len {
@@ -596,6 +705,11 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
         .into_iter()
         .map(|p| (p.key, p.value))
         .collect();
+    let leaf_file_overrides: FxHashMap<NodeId, u64> = meta
+        .leaf_file_overrides
+        .into_iter()
+        .map(|p| (NodeId::from_raw(p.key), p.value))
+        .collect();
     let total_leaves = usize::try_from(meta.total_leaves).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "total_leaves overflow")
     })?;
@@ -605,18 +719,203 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
         3 => Some(Metric::Files),
         _ => None,
     };
+    let last_aggregate = meta.has_aggregate.then_some((
+        meta.aggregated_dedup_hardlinks,
+        meta.aggregated_include_hidden,
+    ));
 
-    // Sanity-check directory graph links so corrupt data cannot panic on access.
-    for slot in dirs_mapped.as_slice() {
+    // Validate full structural invariants before exposing the mapped arena so
+    // crafted or damaged snapshots cannot panic or loop on subsequent reads.
+    let dirs_slice = dirs_mapped.as_slice();
+    let dict_ids_slice = dict_ids.as_slice();
+    let overflow_len = meta.overflow_bytes.len();
+    if dirs_slice[0].parent != NO_DIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot root has non-empty parent",
+        ));
+    }
+    for &loc in dict_ids_slice {
+        if dict_strings.validate_loc(loc).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid dictionary string locator in snapshot",
+            ));
+        }
+    }
+    let mut visited = vec![false; dir_count];
+    visited[0] = true;
+    let mut counted_leaves = 0usize;
+    for (i, slot) in dirs_slice.iter().enumerate() {
+        if i > 0 && (slot.parent == NO_DIR || (slot.parent as usize) >= i) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BFS parent index in snapshot",
+            ));
+        }
+        if !slot.allocated_bytes.is_valid(overflow_len)
+            || !slot.apparent_bytes.is_valid(overflow_len)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compact byte overflow index out of bounds in snapshot",
+            ));
+        }
+        if slot.name.is_inline() {
+            if dir_inline.validate_loc(slot.name.payload()).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid inline directory name locator in snapshot",
+                ));
+            }
+        } else if (slot.name.payload() as usize) >= dict_ids_slice.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory name dictionary index out of bounds in snapshot",
+            ));
+        }
         if slot.child_dir_count > 0 {
             let start = slot.first_child_dir as usize;
             let count = slot.child_dir_count as usize;
-            if start.checked_add(count).is_none_or(|end| end > dir_count) {
+            let Some(end) = start.checked_add(count) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "directory child range out of bounds in snapshot",
+                    "directory child range overflow in snapshot",
+                ));
+            };
+            if start <= i || end > dir_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory child range out of bounds or cyclic in snapshot",
                 ));
             }
+            for (c, seen) in visited[start..end].iter_mut().enumerate() {
+                let child_idx = start + c;
+                if *seen || dirs_slice[child_idx].parent as usize != i {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "overlapping or misparented child directory in snapshot",
+                    ));
+                }
+                *seen = true;
+            }
+        }
+        if slot.leaf_count > 0 {
+            let Some(block) = leaves.validate_loc(slot.leaf_block) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "leaf block locator out of bounds in snapshot",
+                ));
+            };
+            if block.is_empty()
+                || (block[0] & crate::leaves::BLOCK_HAS_BASE_MOD != 0
+                    && block.len() < 5)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated leaf block header in snapshot",
+                ));
+            }
+            let hdr = BlockHeader::parse(block);
+            if slot.leaf_count > SKIP_STRIDE {
+                let num_cp = ((slot.leaf_count - 1) / SKIP_STRIDE) as usize;
+                let Some(table_bytes) = num_cp.checked_mul(4) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "leaf skip table overflow in snapshot",
+                    ));
+                };
+                if block.len() < hdr.data_start.saturating_add(table_bytes) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "leaf block shorter than skip table in snapshot",
+                    ));
+                }
+                let data_end = block.len() - table_bytes;
+                for cp in 0..num_cp {
+                    let off_pos = data_end + cp * 4;
+                    let off = u32::from_le_bytes(
+                        block[off_pos..off_pos + 4]
+                            .try_into()
+                            .expect("4B checkpoint"),
+                    ) as usize;
+                    if off < hdr.data_start || off >= data_end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "leaf skip checkpoint out of bounds in snapshot",
+                        ));
+                    }
+                }
+            }
+            counted_leaves = counted_leaves
+                .checked_add(slot.leaf_count as usize)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "counted leaves overflow",
+                    )
+                })?;
+        }
+    }
+    if visited.iter().any(|&v| !v) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unreachable directory slot in snapshot",
+        ));
+    }
+    if counted_leaves != total_leaves {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot total_leaves does not match directory leaf counts",
+        ));
+    }
+    let check_node_id = |id: NodeId| -> io::Result<()> {
+        let d = id.dir_index() as usize;
+        if d >= dir_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot NodeId dir_index out of bounds",
+            ));
+        }
+        if !id.is_dir() && id.leaf_index() >= dirs_slice[d].leaf_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot NodeId leaf_index out of bounds",
+            ));
+        }
+        Ok(())
+    };
+    for h in &hardlinks {
+        check_node_id(h.node)?;
+    }
+    for &id in &deduped_links {
+        check_node_id(id)?;
+    }
+    if !deduped_links.windows(2).all(|w| w[0] <= w[1]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsorted deduped_links table in snapshot",
+        ));
+    }
+    for &id in leaf_file_overrides.keys() {
+        if id.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory NodeId in leaf_file_overrides",
+            ));
+        }
+        check_node_id(id)?;
+    }
+    for &k in overflow_files
+        .keys()
+        .chain(overflow_times.keys())
+        .chain(scanned_at_overrides.keys())
+    {
+        if (k as usize) >= dir_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot directory side-table key out of bounds",
+            ));
         }
     }
 
@@ -633,8 +932,10 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
         meta.overflow_bytes,
         overflow_files,
         overflow_times,
+        leaf_file_overrides,
         meta.base_scanned_at,
         scanned_at_overrides,
+        last_aggregate,
         sorted_metric,
     );
 
@@ -857,6 +1158,21 @@ fn write_snapshot_file(
             .iter()
             .map(|(&key, &value)| U32U64Pair { key, value })
             .collect(),
+        has_aggregate: arena.aggregated_state().is_some(),
+        aggregated_dedup_hardlinks: arena
+            .aggregated_state()
+            .is_some_and(|(dedup, _)| dedup),
+        aggregated_include_hidden: arena
+            .aggregated_state()
+            .is_some_and(|(_, hidden)| hidden),
+        leaf_file_overrides: arena
+            .leaf_file_overrides()
+            .iter()
+            .map(|(&key, &value)| U64U64Pair {
+                key: key.to_raw(),
+                value,
+            })
+            .collect(),
     };
     let meta_bytes = meta.encode_to_vec();
     let meta_offset = writer.written;
@@ -881,11 +1197,98 @@ fn temp_sibling_path(path: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().map_or_else(
         || "snapshot".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}"))
+    path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"))
+}
+
+#[cfg(any(windows, test))]
+fn generation_sibling_path(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().map_or_else(
+        || "snapshot".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!(".{file_name}.gen.{pid}.{nanos}.{seq}"))
+}
+
+#[cfg(any(windows, test))]
+fn prune_old_generations(path: &Path, keep: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let file_name = path.file_name().map_or_else(
+        || "snapshot".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let prefix = format!(".{file_name}.gen.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if candidate == keep {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = fs::remove_file(candidate);
+        }
+    }
+}
+
+/// Resolve `path` to the underlying `.dtsnap` data file, transparently
+/// dereferencing a tiny unmapped `DTSNAPPTR1` pointer file when present.
+fn resolve_snapshot_data_path(path: &Path) -> io::Result<PathBuf> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head)?;
+    if !head[..n].starts_with(POINTER_PREFIX) {
+        return Ok(path.to_path_buf());
+    }
+    let rest =
+        std::str::from_utf8(&head[POINTER_PREFIX.len()..n]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 pointer")
+        })?;
+    let target_name = rest.lines().next().unwrap_or("").trim();
+    let mut comps = Path::new(target_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {
+            Ok(path.with_file_name(target_name))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot pointer target",
+        )),
+    }
+}
+
+fn remove_snapshot_files(path: &Path) -> io::Result<()> {
+    if let Ok(target) = resolve_snapshot_data_path(path)
+        && target != path
+    {
+        let _ = fs::remove_file(&target);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn span_offset(span: &SectionSpan) -> io::Result<usize> {
@@ -902,16 +1305,19 @@ fn span_bounds(span: &SectionSpan) -> io::Result<(usize, usize)> {
     Ok((off, len))
 }
 
-fn relative_components(base: &str, target: &str) -> Option<Vec<String>> {
-    let suffix = if base == "/" {
-        target.strip_prefix('/')?
-    } else {
-        target.strip_prefix(base)?.strip_prefix('/')?
-    };
-    if suffix.is_empty() {
-        return None;
+fn relative_components(base: &Path, target: &Path) -> Option<Vec<String>> {
+    let rel = target.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
     }
-    Some(suffix.split('/').map(str::to_owned).collect())
+    (!parts.is_empty()).then_some(parts)
 }
 
 #[cfg(test)]
@@ -1044,5 +1450,63 @@ mod tests {
         // Truncated file -> rejected cleanly.
         fs::write(&snap_path, &bytes[..10]).expect("truncate");
         assert!(load_snapshot(&snap_path).is_err());
+    }
+
+    #[test]
+    fn load_snapshot_rejects_cyclic_dirs_with_valid_sha256_and_handles_pointers()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ptr_path = dir.path().join("test.dtsnap");
+        let gen_old = generation_sibling_path(&ptr_path);
+        let gen_path = generation_sibling_path(&ptr_path);
+        assert_ne!(gen_old, gen_path);
+        let arena = sample_arena();
+        let opts = ScanOptions::default();
+
+        // Pointer file transparently resolves sibling generation snapshot and
+        // pruning removes stale generations while keeping the active one.
+        save_snapshot(&gen_old, &HostKey::Local, &arena, &opts, 900)
+            .expect("save old gen");
+        save_snapshot(&gen_path, &HostKey::Local, &arena, &opts, 1_000)
+            .expect("save gen");
+        let gen_name = gen_path
+            .file_name()
+            .expect("gen filename")
+            .to_string_lossy();
+        fs::write(&ptr_path, format!("DTSNAPPTR1\n{gen_name}\n"))
+            .expect("write pointer");
+        prune_old_generations(&ptr_path, &gen_path);
+        assert!(!gen_old.exists());
+        assert!(gen_path.exists());
+        let loaded = load_snapshot(&ptr_path).expect("load via pointer");
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).allocated_bytes,
+            8192
+        );
+
+        // Path-traversal pointer is rejected.
+        let bad_ptr = dir.path().join("escape.dtsnap");
+        fs::write(&bad_ptr, b"DTSNAPPTR1\n../escape\n").expect("write bad ptr");
+        assert_eq!(
+            load_snapshot(&bad_ptr).expect_err("escape rejected").kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Re-sign a snapshot whose root DirSlot has a self-cycle
+        // (`first_child_dir = 0, child_dir_count = 1`) with a valid SHA-256.
+        let mut raw = fs::read(&gen_path).expect("read valid");
+        let dirs_off = SECTION_ALIGN as usize;
+        // DirSlot layout: name (0..4), parent (4..8), first_child_dir (8..12),
+        // child_dir_count (12..16).
+        raw[dirs_off + 8..dirs_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        raw[dirs_off + 12..dirs_off + 16].copy_from_slice(&1u32.to_le_bytes());
+        let digest_pos = raw.len() - 32;
+        let digest = Sha256::digest(&raw[..digest_pos]);
+        raw[digest_pos..].copy_from_slice(&digest);
+        let cyclic_path = dir.path().join("cyclic.dtsnap");
+        fs::write(&cyclic_path, &raw).expect("write cyclic");
+        let err = load_snapshot(&cyclic_path)
+            .expect_err("cyclic dirs must be rejected even with valid SHA-256");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

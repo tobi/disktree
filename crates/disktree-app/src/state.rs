@@ -2805,6 +2805,7 @@ impl Disktree {
                                 .collect();
                             if let Some(target_id) = next
                                 .find_relative(parts.iter().map(String::as_str))
+                                && target_id.is_dir()
                             {
                                 next.replace_node_contents(target_id, &sub);
                                 changed = true;
@@ -2930,6 +2931,7 @@ impl Disktree {
             );
         }
         self.clear_filter();
+        self.crumb_menu = None;
         self.cache = None;
         self.transition = None;
         self.forget_hover();
@@ -2992,6 +2994,7 @@ impl Disktree {
         );
         discard(self.tree.replace(Arc::new(tree)));
         self.clear_filter();
+        self.crumb_menu = None;
         self.cache = None;
         self.transition = None;
         self.forget_hover();
@@ -3537,6 +3540,7 @@ impl Disktree {
                     applied = true;
                 } else if let Some(target_id) =
                     next.find_relative(parts.iter().map(String::as_str))
+                    && target_id.is_dir()
                 {
                     next.replace_node_contents(target_id, patch.tree.arena());
                     applied = true;

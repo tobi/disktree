@@ -312,6 +312,7 @@ impl CacheDb {
             .collect();
 
         let mut written_bytes = 0u64;
+        let mut purged_bytes = 0u64;
 
         let txn = self
             .db
@@ -369,7 +370,7 @@ impl CacheDb {
 
                 // Remove old descendants and old chunk(s) under `root_dir_id`
                 // so deleted directories never linger as ghost shards.
-                purge_descendants(
+                let (_, purged) = purge_descendants(
                     &host_key,
                     root_dir_id,
                     &mut path_to_dir,
@@ -377,6 +378,7 @@ impl CacheDb {
                     &mut dir_children,
                     &mut chunks,
                 )?;
+                purged_bytes = purged_bytes.saturating_add(purged);
 
                 // Allocate deterministic dir_ids and chunk_ids for every shard
                 // root in this arena.
@@ -447,15 +449,20 @@ impl CacheDb {
                     let chunk_bytes = encode_framed(&chunk);
                     written_bytes =
                         written_bytes.saturating_add(chunk_bytes.len() as u64);
-                    if self.max_db_bytes > 0
-                        && existing_db_bytes.saturating_add(written_bytes)
-                            > self.max_db_bytes
-                    {
-                        return Err(FallbackReason::LowDiskSpace {
-                            available: self.max_db_bytes,
-                            required: existing_db_bytes
-                                .saturating_add(written_bytes),
-                        });
+                    if self.max_db_bytes > 0 {
+                        // Account for chunk bytes freed by `purge_descendants`
+                        // inside this transaction so SWR overwrites do not
+                        // double-count pre-purge DB size against `max_db_bytes`.
+                        let net_growth =
+                            written_bytes.saturating_sub(purged_bytes);
+                        let projected =
+                            existing_db_bytes.saturating_add(net_growth);
+                        if projected > self.max_db_bytes {
+                            return Err(FallbackReason::LowDiskSpace {
+                                available: self.max_db_bytes,
+                                required: projected,
+                            });
+                        }
                     }
                     chunks
                         .insert(
@@ -962,7 +969,7 @@ impl CacheDb {
                     .is_some();
 
                 if exact_match {
-                    let removed = purge_descendants(
+                    let (removed, _) = purge_descendants(
                         &host_key,
                         dir_id,
                         &mut path_to_dir,
@@ -1497,14 +1504,17 @@ fn purge_descendants(
     dir_index: &mut redb::Table<'_, (&str, u64), &[u8]>,
     dir_children: &mut redb::Table<'_, (&str, u64, u64), ()>,
     chunks: &mut redb::Table<'_, (&str, u64), &[u8]>,
-) -> Result<u64, FallbackReason> {
+) -> Result<(u64, u64), FallbackReason> {
+    let mut purged_chunk_bytes = 0u64;
     // Also drop old chunk on `root_dir_id` itself before replacing it.
     if let Some(root_entry) = read_dir_entry(dir_index, host_key, root_dir_id)?
         && root_entry.chunk_id != 0
-    {
-        let _ = chunks
+        && let Some(prev) = chunks
             .remove((host_key, root_entry.chunk_id))
-            .map_err(|e| classify_redb_error(&e.into()))?;
+            .map_err(|e| classify_redb_error(&e.into()))?
+    {
+        purged_chunk_bytes =
+            purged_chunk_bytes.saturating_add(prev.value().len() as u64);
     }
 
     let mut stack = vec![root_dir_id];
@@ -1546,10 +1556,12 @@ fn purge_descendants(
     for cid in dirs_to_remove {
         if let Some(entry) = read_dir_entry(dir_index, host_key, cid)?
             && entry.chunk_id != 0
-        {
-            let _ = chunks
+            && let Some(prev) = chunks
                 .remove((host_key, entry.chunk_id))
-                .map_err(|e| classify_redb_error(&e.into()))?;
+                .map_err(|e| classify_redb_error(&e.into()))?
+        {
+            purged_chunk_bytes =
+                purged_chunk_bytes.saturating_add(prev.value().len() as u64);
         }
         let _ = dir_index
             .remove((host_key, cid))
@@ -1583,7 +1595,7 @@ fn purge_descendants(
         }
     }
 
-    Ok(removed_count)
+    Ok((removed_count, purged_chunk_bytes))
 }
 
 #[cfg(feature = "cache-db")]

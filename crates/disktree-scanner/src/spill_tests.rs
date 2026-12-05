@@ -334,15 +334,32 @@ fn full_two_stage_spill_supports_clone_sort_and_leaves_no_files_on_disk() {
         build_rich_arena(SpillPolicy::Bounded(budget), 60)
     });
 
-    // Unlinked ephemeral files leave zero directory entries in spill_dir even
-    // while the arena is still alive.
-    let leftover = std::fs::read_dir(spill_dir.path())
-        .expect("read spill_dir")
-        .count();
-    assert_eq!(leftover, 0, "ephemeral spill files must be unlinked");
-
     let stats = arena.spill_stats();
     assert_eq!(stats.fallback, None);
+    assert!(
+        stats.bytes_written > 0,
+        "expected non-zero spill bytes written"
+    );
+    assert!(
+        stats.nodes_spilled_bytes > 0,
+        "expected dirs/leaves to be spilled"
+    );
+    assert!(
+        stats.names_spilled_bytes > 0,
+        "expected name buffers to be spilled"
+    );
+
+    // Unlinked ephemeral files leave zero directory entries in spill_dir even
+    // while the arena is still alive on Unix; on Windows, DELETE_ON_CLOSE
+    // removes the directory entry when the final handle closes on drop.
+    #[cfg(not(windows))]
+    {
+        let leftover = std::fs::read_dir(spill_dir.path())
+            .expect("read spill_dir")
+            .count();
+        assert_eq!(leftover, 0, "ephemeral spill files must be unlinked");
+    }
+
     assert_arenas_equal(&arena, &oracle);
 
     // Cloning shares read-only mappings with zero extra writes while leaving
@@ -366,6 +383,69 @@ fn full_two_stage_spill_supports_clone_sort_and_leaves_no_files_on_disk() {
         assert_eq!(copy.spill_stats().bytes_written, stats.bytes_written);
         assert_arenas_equal(&copy, &oracle);
     }
+
+    drop(copy);
+    drop(arena);
+    let leftover_after_drop = std::fs::read_dir(spill_dir.path())
+        .expect("read spill_dir after drop")
+        .count();
+    assert_eq!(
+        leftover_after_drop, 0,
+        "all ephemeral spill files must be gone after drop"
+    );
+}
+
+#[test]
+fn record_hardlink_works_on_stage1_staged_chunk() {
+    let spill_dir = tempfile::tempdir().expect("spill dir");
+    let mut budget = permissive_budget(1, 64 * 1024 * 1024, false);
+    budget.dir = Some(spill_dir.path().to_path_buf());
+
+    fault::with(fault::Plan::space(ample_space()), || {
+        let mut arena = TreeArena::with_spill_policy(
+            PathBuf::from("/staged-hl"),
+            "staged-hl",
+            SpillPolicy::Bounded(budget),
+        );
+        let root = arena.root();
+        let mut scratch = Vec::new();
+        let mut first_dir = None;
+        // Write > 4 MiB of unique leaf blocks so chunk 0 stages to Stage 1.
+        for g in 0..160u32 {
+            let d = arena.add_dir(
+                root,
+                &format!("g{g:04}"),
+                1_700_000_000,
+                NodeFlags::new(NodeKind::Directory),
+                0,
+            );
+            if first_dir.is_none() {
+                first_dir = Some(d);
+            }
+            let leaves: Vec<RawLeaf> = (0..600)
+                .map(|i| RawLeaf {
+                    name: format!("uniq-{g:04}-{i:04}-payload-abcdef.bin"),
+                    allocated_bytes: 4096,
+                    apparent_bytes: 4096,
+                    modified: 1_700_000_000,
+                    flags: NodeFlags::new(NodeKind::File),
+                    hardlink: None,
+                })
+                .collect();
+            arena.commit_dir_leaves(d, &leaves, 0, &mut scratch);
+        }
+        let target_dir = first_dir.expect("first dir");
+        let leaf0 = NodeId::leaf(target_dir.dir_index(), 0);
+        let leaf1 = NodeId::leaf(target_dir.dir_index(), 1);
+        arena.record_hardlink(leaf0, 9, 42);
+        arena.record_hardlink(leaf1, 9, 42);
+        arena.finish_building();
+        arena.aggregate(true, true);
+        let with_dedup = arena.node(target_dir).allocated_bytes;
+        arena.aggregate(false, true);
+        let without_dedup = arena.node(target_dir).allocated_bytes;
+        assert_eq!(without_dedup - with_dedup, 4096);
+    });
 }
 
 #[derive(Clone, Debug)]

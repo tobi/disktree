@@ -1151,8 +1151,12 @@ fn run_background_walk(
     // in `scan-cache.redb` and skipped on the next resume.
     let (cp_tx, cp_rx) = mpsc::channel::<(PathBuf, usize, Arc<TreeArena>)>();
     // Only checkpoint completed subtrees during the walk when a cache DB is
-    // active (in-memory/one-shot runs avoid double-materializing depth-1 dirs).
-    let checkpoint_worker = if db_opt.is_some() {
+    // active and disk spill is off (when `--spill` is enabled, mid-walk
+    // checkpoint extraction would pull Stage 1 spilled leaf chunks back into
+    // unbounded RAM under the global arena mutex).
+    let checkpoint_worker = if db_opt.is_some()
+        && matches!(options.spill, crate::spill::SpillPolicy::Off)
+    {
         let storage = Arc::clone(storage);
         let host = host.clone();
         let options = options.clone();
@@ -1238,7 +1242,15 @@ fn run_background_walk(
         fallback_reason,
     }));
 
-    persist_arena(storage, host, &arena, options, outcome.scanned_at, event_tx);
+    persist_arena(
+        storage,
+        host,
+        &arena,
+        options,
+        outcome.scanned_at,
+        true,
+        event_tx,
+    );
     let _ = event_tx.send(ScanEvent::Finished);
 }
 
@@ -1302,6 +1314,7 @@ fn run_priority_loop(
                                 &arena,
                                 options,
                                 outcome.scanned_at,
+                                false,
                                 event_tx,
                             );
                             completed_immediate
@@ -1421,12 +1434,14 @@ fn run_checkpoint_writer(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "persistence context")]
 fn persist_arena(
     storage: &Arc<Mutex<StorageState>>,
     host: &HostKey,
     arena: &Arc<TreeArena>,
     options: &ScanOptions,
     scanned_at: u64,
+    is_full_root: bool,
     event_tx: &Sender<ScanEvent>,
 ) {
     let (db_opt, snap_opt) = {
@@ -1451,7 +1466,8 @@ fn persist_arena(
             to: ActiveStorageMode::InMemory,
             reason,
         });
-    } else if let Some(snap) = snap_opt
+    } else if is_full_root
+        && let Some(snap) = snap_opt
         && let Err(reason) = snap.save(host, arena, options, scanned_at)
     {
         let from = downgrade_storage(storage, reason.clone());

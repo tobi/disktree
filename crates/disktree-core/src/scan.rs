@@ -526,7 +526,7 @@ impl ScanHandle {
 pub fn stamp_arena_at(arena: &TreeArena, scanned_at: u64) -> TreeArena {
     let mut cloned = arena.clone();
     if scanned_at > 0 {
-        cloned.refresh_statuses(scanned_at, 1);
+        cloned.stamp_all_fresh(scanned_at);
     }
     cloned
 }
@@ -990,6 +990,19 @@ mod tests {
         );
 
         let stamped = Arc::new(stamp_arena_at(tree.arena(), 1_700_000_123));
+        assert_eq!(
+            stamped.node(stamped.root()).status(),
+            disktree_scanner::SubtreeStatus::Fresh {
+                scanned_at: 1_700_000_123
+            }
+        );
+        let cache_id = stamped.find_relative([".cache"]).expect(".cache");
+        assert_eq!(
+            stamped.node(cache_id).status(),
+            disktree_scanner::SubtreeStatus::Fresh {
+                scanned_at: 1_700_000_123
+            }
+        );
         let roundtrip = Tree::from_arena(
             Arc::clone(&stamped),
             false,

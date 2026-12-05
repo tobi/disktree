@@ -1002,6 +1002,14 @@ impl PostorderBuilder {
                 u32::try_from(self.staged_names.len()).map_err(|_| {
                     io::Error::other("remote directory leaf names exceed 4 GiB")
                 })?;
+            let _name_end = self
+                .staged_names
+                .len()
+                .checked_add(name.len())
+                .and_then(|end| u32::try_from(end).ok())
+                .ok_or_else(|| {
+                    io::Error::other("remote directory leaf names exceed 4 GiB")
+                })?;
             let name_len = u32::try_from(name.len())
                 .map_err(|_| io::Error::other("remote leaf name too long"))?;
             self.staged_names.push_str(name);
@@ -1050,15 +1058,15 @@ impl PostorderBuilder {
                 let la = &leaves[a as usize];
                 let lb = &leaves[b as usize];
                 let na = &names[la.name_start as usize
-                    ..(la.name_start + la.name_len) as usize];
+                    ..la.name_start as usize + la.name_len as usize];
                 let nb = &names[lb.name_start as usize
-                    ..(lb.name_start + lb.name_len) as usize];
+                    ..lb.name_start as usize + lb.name_len as usize];
                 lb.bytes.cmp(&la.bytes).then_with(|| na.cmp(nb))
             });
             let iter = self.dir_leaf_indices.iter().map(|&idx| {
                 let l = &leaves[idx as usize];
                 let leaf_name = &names[l.name_start as usize
-                    ..(l.name_start + l.name_len) as usize];
+                    ..l.name_start as usize + l.name_len as usize];
                 RawLeafRef {
                     name: leaf_name,
                     allocated_bytes: l.bytes,
