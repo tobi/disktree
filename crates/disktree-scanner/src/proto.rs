@@ -208,6 +208,97 @@ pub fn decode_framed<M: prost::Message + Default>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static HARDLINK_INDEX_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_hardlink_index_visits() {
+    HARDLINK_INDEX_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn hardlink_index_visits() -> usize {
+    HARDLINK_INDEX_VISITS.with(std::cell::Cell::get)
+}
+
+/// Pre-indexed view of an arena's sparse hardlink table, built once per arena
+/// so encoding many shards stays `O(nodes + hardlinks)` instead of
+/// `O(shards * hardlinks)`.
+#[derive(Debug, Default)]
+pub struct HardlinkIndex {
+    /// Primary `(dev, ino)` for a node. Every file node has at most one
+    /// hardlink identity in normal scans, so this avoids per-node `Vec`
+    /// allocations.
+    first: FxHashMap<NodeId, (u64, u64)>,
+    /// Rare overflow if the same `NodeId` has multiple recorded entries.
+    overflow: FxHashMap<NodeId, Vec<(u64, u64)>>,
+}
+
+impl HardlinkIndex {
+    /// Build a hardlink index for `arena` in a single pass over
+    /// `arena.hardlinks()`.
+    #[must_use]
+    pub fn from_arena(arena: &TreeArena) -> Self {
+        let links = arena.hardlinks();
+        if links.is_empty() {
+            return Self::default();
+        }
+        let mut first = FxHashMap::with_capacity_and_hasher(
+            links.len(),
+            rustc_hash::FxBuildHasher,
+        );
+        let mut overflow: FxHashMap<NodeId, Vec<(u64, u64)>> =
+            FxHashMap::default();
+        for link in links {
+            #[cfg(test)]
+            HARDLINK_INDEX_VISITS.with(|c| c.set(c.get() + 1));
+            match first.entry(link.node) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((link.dev, link.ino));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    overflow
+                        .entry(link.node)
+                        .or_default()
+                        .push((link.dev, link.ino));
+                }
+            }
+        }
+        Self { first, overflow }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first.is_empty()
+    }
+
+    fn push_for(
+        &self,
+        node_id: NodeId,
+        preorder_idx: u32,
+        node_idxs: &mut Vec<u32>,
+        devs: &mut Vec<u64>,
+        inos: &mut Vec<u64>,
+    ) {
+        if let Some(&(dev, ino)) = self.first.get(&node_id) {
+            node_idxs.push(preorder_idx);
+            devs.push(dev);
+            inos.push(ino);
+            if !self.overflow.is_empty()
+                && let Some(extras) = self.overflow.get(&node_id)
+            {
+                for &(dev, ino) in extras {
+                    node_idxs.push(preorder_idx);
+                    devs.push(dev);
+                    inos.push(ino);
+                }
+            }
+        }
+    }
+}
+
 /// Encode a subtree of `arena` rooted at `sub_root` into a columnar
 /// [`SubtreeChunk`], stopping at any descendant listed in `external_shards`.
 pub fn encode_subtree_chunk<S: BuildHasher>(
@@ -218,16 +309,34 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
     scanned_at_unix: u64,
     external_shards: &HashMap<NodeId, u64, S>,
 ) -> SubtreeChunk {
-    // Index hardlinks by node for O(1) lookup during preorder walk.
-    let mut hardlink_by_node: FxHashMap<NodeId, Vec<(u64, u64)>> =
-        FxHashMap::default();
-    for link in arena.hardlinks() {
-        hardlink_by_node
-            .entry(link.node)
-            .or_default()
-            .push((link.dev, link.ino));
-    }
+    let hardlinks = HardlinkIndex::from_arena(arena);
+    encode_subtree_chunk_with_hardlinks(
+        arena,
+        sub_root,
+        chunk_id,
+        root_dir_id,
+        scanned_at_unix,
+        external_shards,
+        &hardlinks,
+    )
+}
 
+/// Encode a subtree of `arena` rooted at `sub_root` using a pre-built
+/// [`HardlinkIndex`], avoiding `O(shards * hardlinks)` re-indexing when
+/// encoding many shards from the same arena.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors encode_subtree_chunk with a shared hardlink index"
+)]
+pub fn encode_subtree_chunk_with_hardlinks<S: BuildHasher>(
+    arena: &TreeArena,
+    sub_root: NodeId,
+    chunk_id: u64,
+    root_dir_id: u64,
+    scanned_at_unix: u64,
+    external_shards: &HashMap<NodeId, u64, S>,
+    hardlinks: &HardlinkIndex,
+) -> SubtreeChunk {
     let mut local_strings = StringPool::new();
     let mut name_ids = Vec::new();
     let mut child_counts = Vec::new();
@@ -244,6 +353,7 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
     let mut prev_mtime = base_mtime;
 
     let mut stack = vec![sub_root];
+    let mut kids = Vec::new();
     while let Some(node_id) = stack.pop() {
         let node = arena.node(node_id);
         let preorder_idx = name_ids.len() as u32;
@@ -269,7 +379,8 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
         flags.push(bits);
 
         if node.is_dir() {
-            let kids: Vec<NodeId> = arena.children(node_id).collect();
+            kids.clear();
+            kids.extend(arena.children(node_id));
             child_counts.push(kids.len() as u32);
             // Derived totals are recomputed on decode; store 0 for dirs to
             // maximize compression and uphold Invariant #2.
@@ -277,7 +388,7 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
             apparent_deltas.push(0);
             mtime_deltas.push(node.modified.saturating_sub(prev_mtime));
             prev_mtime = node.modified;
-            for kid in kids.into_iter().rev() {
+            for &kid in kids.iter().rev() {
                 stack.push(kid);
             }
         } else {
@@ -291,12 +402,14 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
             mtime_deltas.push(node.modified.saturating_sub(prev_mtime));
             prev_mtime = node.modified;
 
-            if let Some(links) = hardlink_by_node.get(&node_id) {
-                for &(dev, ino) in links {
-                    hardlink_node_idx.push(preorder_idx);
-                    hardlink_devs.push(dev);
-                    hardlink_inos.push(ino);
-                }
+            if !hardlinks.is_empty() {
+                hardlinks.push_for(
+                    node_id,
+                    preorder_idx,
+                    &mut hardlink_node_idx,
+                    &mut hardlink_devs,
+                    &mut hardlink_inos,
+                );
             }
         }
     }
@@ -623,5 +736,76 @@ mod tests {
         assert_eq!(decoded.external_links.len(), 1);
         assert_eq!(decoded.external_links[0].1, 999);
         assert_eq!(decoded.arena.name(decoded.external_links[0].0), "big");
+    }
+
+    #[test]
+    fn shared_hardlink_index_matches_single_shot_encoder_and_handles_multi_entry()
+     {
+        let mut seed: u64 = 0x5eed_c0de_7ee5;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+
+        let mut arena = TreeArena::new(PathBuf::from("/root"), "root");
+        let mut dirs = vec![arena.root()];
+        let mut ext: FxHashMap<NodeId, u64> = FxHashMap::default();
+        let mut next_ext_id = 100u64;
+
+        for d in 0..12 {
+            let parent = dirs[(next() as usize) % dirs.len()];
+            let dir = arena.add_child(
+                parent,
+                &format!("d{d}"),
+                NodeKind::Directory,
+                0,
+                0,
+                100 + d,
+                NodeFlags::new(NodeKind::Directory),
+            );
+            dirs.push(dir);
+            if d % 3 == 0 {
+                ext.insert(dir, next_ext_id);
+                next_ext_id += 1;
+            }
+            for f in 0..8 {
+                let file = arena.add_child(
+                    dir,
+                    &format!("f{f}.bin"),
+                    NodeKind::File,
+                    4096,
+                    500 + (next() % 1000),
+                    200 + f,
+                    NodeFlags::new(NodeKind::File),
+                );
+                let roll = next() % 4;
+                if roll == 0 {
+                    arena.record_hardlink(file, 1, (next() % 16) + 1);
+                } else if roll == 1 {
+                    // Exercise the overflow bucket when one node records
+                    // multiple hardlink entries.
+                    arena.record_hardlink(file, 1, (next() % 16) + 1);
+                    arena.record_hardlink(file, 2, (next() % 16) + 100);
+                }
+            }
+        }
+
+        let shared_index = HardlinkIndex::from_arena(&arena);
+        for &sub_root in &dirs {
+            let expected =
+                encode_subtree_chunk(&arena, sub_root, 1, 2, 5000, &ext);
+            let actual = encode_subtree_chunk_with_hardlinks(
+                &arena,
+                sub_root,
+                1,
+                2,
+                5000,
+                &ext,
+                &shared_index,
+            );
+            assert_eq!(actual, expected);
+        }
     }
 }

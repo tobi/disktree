@@ -1239,7 +1239,33 @@ fn run_checkpoint_writer(
             return;
         }
         let now = unix_now();
-        let db_opt = {
+        let db_opt = storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .db();
+        // Only retain checkpoint arenas in `mem_cache` when disk persistence
+        // is inactive or fails; otherwise `mem_cache` is never read and would
+        // pin duplicate depth-2 and depth-1 arenas in RAM for the whole run.
+        let write_to_mem = match db_opt {
+            Some(db) => {
+                let refs: Vec<&TreeArena> =
+                    pending.iter().map(|(_, _, a)| a.as_ref()).collect();
+                match db.store_subtrees_batch(host, &refs, options, now) {
+                    Ok(()) => false,
+                    Err(reason) => {
+                        let from = downgrade_storage(storage, reason.clone());
+                        let _ = event_tx.send(ScanEvent::StorageFallback {
+                            from,
+                            to: ActiveStorageMode::InMemory,
+                            reason,
+                        });
+                        true
+                    }
+                }
+            }
+            None => true,
+        };
+        if write_to_mem {
             let mut guard = storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1250,21 +1276,6 @@ fn run_checkpoint_writer(
                         (Arc::clone(arena), now, options.cache_topology_mask()),
                     );
                 }
-            }
-            guard.db()
-        };
-        if let Some(db) = db_opt {
-            let refs: Vec<&TreeArena> =
-                pending.iter().map(|(_, _, a)| a.as_ref()).collect();
-            if let Err(reason) =
-                db.store_subtrees_batch(host, &refs, options, now)
-            {
-                let from = downgrade_storage(storage, reason.clone());
-                let _ = event_tx.send(ScanEvent::StorageFallback {
-                    from,
-                    to: ActiveStorageMode::InMemory,
-                    reason,
-                });
             }
         }
         for (path, depth, arena) in pending.drain(..) {
@@ -1317,7 +1328,31 @@ fn persist_arena(
     scanned_at: u64,
     event_tx: &Sender<ScanEvent>,
 ) {
-    let db_opt = {
+    let db_opt = storage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .db();
+
+    // Only populate `mem_cache` when running in-memory or after a DB fallback:
+    // healthy persistent runs read exclusively from `redb`, so mirroring every
+    // completed arena in `mem_cache` would pin full extra tree copies in RAM.
+    let write_to_mem = match db_opt {
+        Some(db) => match db.store_subtree(host, arena, options, scanned_at) {
+            Ok(()) => false,
+            Err(reason) => {
+                let from = downgrade_storage(storage, reason.clone());
+                let _ = event_tx.send(ScanEvent::StorageFallback {
+                    from,
+                    to: ActiveStorageMode::InMemory,
+                    reason,
+                });
+                true
+            }
+        },
+        None => true,
+    };
+
+    if write_to_mem {
         let mut guard = storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1327,18 +1362,6 @@ fn persist_arena(
                 (Arc::clone(arena), scanned_at, options.cache_topology_mask()),
             );
         }
-        guard.db()
-    };
-
-    if let Some(db) = db_opt
-        && let Err(reason) = db.store_subtree(host, arena, options, scanned_at)
-    {
-        let from = downgrade_storage(storage, reason.clone());
-        let _ = event_tx.send(ScanEvent::StorageFallback {
-            from,
-            to: ActiveStorageMode::InMemory,
-            reason,
-        });
     }
 }
 
@@ -1785,5 +1808,44 @@ mod tests {
         );
         assert_eq!(live.stats.apparent_bytes, 500);
         assert_eq!(live.stats.files, 2);
+    }
+
+    #[test]
+    fn persistent_scan_does_not_pin_arenas_in_mem_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("no-mem-pin.redb");
+        let root = temp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir");
+        fs::write(sub.join("a.bin"), vec![1u8; 256]).expect("write");
+
+        let policy = CachePolicy {
+            min_free_headroom: 0,
+            ..CachePolicy::default()
+        };
+        let scanner = Scanner::new(
+            StorageMode::Persistent {
+                path: db_path,
+                strict: true,
+            },
+            policy,
+        )
+        .expect("scanner");
+
+        let snap = scanner
+            .scan_blocking(&root, ScanOptions::default(), policy, false)
+            .expect("scan");
+        assert_eq!(snap.stats.apparent_bytes, 256);
+
+        let retained = scanner
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mem_cache()
+            .map_or(0, FxHashMap::len);
+        assert_eq!(
+            retained, 0,
+            "healthy persistent mode should not retain arenas in mem_cache"
+        );
     }
 }
