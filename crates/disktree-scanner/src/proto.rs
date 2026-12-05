@@ -208,18 +208,18 @@ pub fn decode_framed<M: prost::Message + Default>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cache-db"))]
 thread_local! {
     static HARDLINK_INDEX_VISITS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cache-db"))]
 pub(crate) fn reset_hardlink_index_visits() {
     HARDLINK_INDEX_VISITS.with(|c| c.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cache-db"))]
 pub(crate) fn hardlink_index_visits() -> usize {
     HARDLINK_INDEX_VISITS.with(std::cell::Cell::get)
 }
@@ -253,7 +253,7 @@ impl HardlinkIndex {
         let mut overflow: FxHashMap<NodeId, Vec<(u64, u64)>> =
             FxHashMap::default();
         for link in links {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cache-db"))]
             HARDLINK_INDEX_VISITS.with(|c| c.set(c.get() + 1));
             match first.entry(link.node) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -793,6 +793,7 @@ mod tests {
         }
 
         let shared_index = HardlinkIndex::from_arena(&arena);
+        let mut total_multi_entry_nodes = 0usize;
         for &sub_root in &dirs {
             let expected =
                 encode_subtree_chunk(&arena, sub_root, 1, 2, 5000, &ext);
@@ -806,6 +807,62 @@ mod tests {
                 &shared_index,
             );
             assert_eq!(actual, expected);
+
+            // Independent oracle: walk `sub_root` in preorder (stopping at
+            // external shards) and collect hardlink records directly from
+            // `arena.hardlinks()` without going through `HardlinkIndex`.
+            let mut oracle: Vec<(u32, u64, u64)> = Vec::new();
+            let mut stack = vec![sub_root];
+            let mut kids = Vec::new();
+            let mut preorder_idx = 0u32;
+            while let Some(node_id) = stack.pop() {
+                let idx = preorder_idx;
+                preorder_idx += 1;
+                if node_id != sub_root && ext.contains_key(&node_id) {
+                    continue;
+                }
+                if arena.node(node_id).is_dir() {
+                    kids.clear();
+                    kids.extend(arena.children(node_id));
+                    for &kid in kids.iter().rev() {
+                        stack.push(kid);
+                    }
+                } else {
+                    let before = oracle.len();
+                    for link in arena.hardlinks() {
+                        if link.node == node_id {
+                            oracle.push((idx, link.dev, link.ino));
+                        }
+                    }
+                    if oracle.len() - before > 1 {
+                        total_multi_entry_nodes += 1;
+                    }
+                }
+            }
+
+            let encoded_links: Vec<(u32, u64, u64)> = actual
+                .hardlink_node_idx
+                .iter()
+                .zip(&actual.hardlink_devs)
+                .zip(&actual.hardlink_inos)
+                .map(|((&idx, &dev), &ino)| (idx, dev, ino))
+                .collect();
+            assert_eq!(encoded_links, oracle);
+
+            let decoded =
+                decode_subtree_chunk(&actual, arena.path_of(sub_root))
+                    .expect("decode");
+            let decoded_links: Vec<(u32, u64, u64)> = decoded
+                .arena
+                .hardlinks()
+                .iter()
+                .map(|l| (l.node.index() as u32, l.dev, l.ino))
+                .collect();
+            assert_eq!(decoded_links, oracle);
         }
+        assert!(
+            total_multi_entry_nodes > 0,
+            "test must exercise multi-entry hardlink overflow"
+        );
     }
 }
