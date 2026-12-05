@@ -243,7 +243,7 @@ impl Default for CachePolicy {
 }
 
 /// How a scan traverses and measures the filesystem.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanOptions {
     /// Rank/report apparent size (`st_size`) instead of allocated blocks.
     /// Both metrics are recorded during every walk so toggling this never
@@ -251,7 +251,7 @@ pub struct ScanOptions {
     pub apparent_size: bool,
     /// Follow symlinks. Off by default.
     pub follow_links: bool,
-    /// Include dotfiles and hidden entries in returned views. Walks record
+    /// Include dotfiles and dot-directories in returned views. Walks record
     /// hidden entries with a flag so toggling this does not invalidate cache.
     pub include_hidden: bool,
     /// Stop at mount boundaries (including bind mounts and subvolumes).
@@ -265,6 +265,9 @@ pub struct ScanOptions {
     /// Directory-enumeration / metadata strategy (`Auto` by default).
     #[serde(default)]
     pub backend: crate::backend::ScanBackend,
+    /// Ephemeral bounded-write disk spill policy (`Off` by default).
+    #[serde(default)]
+    pub spill: crate::spill::SpillPolicy,
 }
 
 impl Default for ScanOptions {
@@ -278,6 +281,7 @@ impl Default for ScanOptions {
             dedup_hardlinks: true,
             threads: None,
             backend: crate::backend::ScanBackend::Auto,
+            spill: crate::spill::SpillPolicy::Off,
         }
     }
 }

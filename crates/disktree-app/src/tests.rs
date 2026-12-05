@@ -2486,6 +2486,13 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         one_filesystem: false,
         metric: Metric::Files,
         threads: Some(8),
+        spill: disktree_scanner::SpillPolicy::Bounded(
+            disktree_scanner::SpillBudget {
+                dir: Some(temp.path().to_path_buf()),
+                max_write_bytes: 512 * 1024 * 1024,
+                ..disktree_scanner::SpillBudget::default()
+            },
+        ),
         ..ScanOptions::default()
     };
     for (options, depth) in [(changed, 5), (ScanOptions::default(), 1)] {
@@ -2495,6 +2502,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         assert_eq!(parsed.depth, depth);
         let got = &parsed.options;
         assert_eq!(got.threads, options.threads);
+        assert_eq!(got.spill, options.spill);
         assert_eq!(
             (
                 got.apparent_size,
