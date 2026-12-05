@@ -4,6 +4,8 @@
 //! fallback to in-memory or streaming modes.
 
 pub mod backend;
+#[cfg(any(target_os = "macos", test))]
+mod capacity;
 pub mod db;
 #[cfg(target_os = "linux")]
 mod linux;

@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+use crate::space::RemovalReading;
+
 /// One path the user asked to remove.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -1010,6 +1012,7 @@ pub enum RemovalEvent {
         outcome: Result<(), String>,
     },
     Done {
+        measured_change: Option<i128>,
         removed: u64,
         bytes: u64,
         failed: usize,
@@ -1090,6 +1093,7 @@ fn run(
     let home = std::env::home_dir().map(|home| Home::of(&home));
     let real_root = fs::canonicalize(&plan.root).ok();
 
+    let before = RemovalReading::at(&plan.root);
     for target in &plan.targets {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -1121,12 +1125,24 @@ fn run(
         let outcome = if let Some(reason) = reason {
             Err(io::Error::other(reason))
         } else {
-            match mode {
+            // A symlink removal changes its parent's volume, and a partial
+            // removal may change capacity even if the operation returns Err.
+            #[cfg(target_os = "macos")]
+            let volume = target
+                .path
+                .parent()
+                .and_then(disktree_scanner::mounts::volume_uuid);
+            let outcome = match mode {
                 RemovalMode::Permanent => {
                     remove_permanently(&target.path, &plan.root)
                 }
                 RemovalMode::Trash => move_to_trash(&target.path, backend),
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(uuid) = volume {
+                disktree_scanner::mounts::invalidate_capacity(uuid);
             }
+            outcome
         };
         if outcome.is_ok() {
             removed += 1;
@@ -1153,7 +1169,12 @@ fn run(
         let _ = crate::windows::flush_volume(&plan.root);
     }
 
+    let measured_change = before.and_then(|before| {
+        let after = RemovalReading::at(&plan.root)?;
+        before.change(&after)
+    });
     let _ = sender.send(RemovalEvent::Done {
+        measured_change,
         removed,
         bytes,
         failed,
@@ -2658,6 +2679,7 @@ mod tests {
                 removed,
                 bytes,
                 failed,
+                ..
             }) => {
                 assert_eq!(*removed, 2);
                 assert_eq!(*failed, 1);

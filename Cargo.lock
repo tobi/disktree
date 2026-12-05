@@ -1657,8 +1657,10 @@ dependencies = [
 name = "disktree-scanner"
 version = "1.5.0"
 dependencies = [
+ "core-foundation 0.10.1",
  "io-uring",
  "lz4_flex",
+ "proptest",
  "prost",
  "rayon",
  "redb",
