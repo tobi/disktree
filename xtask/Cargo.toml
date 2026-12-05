@@ -9,6 +9,21 @@ description = "Check and packaging entry points for disktree: one command per ga
 
 [dependencies]
 disktree-core.workspace = true
+disktree-scanner.workspace = true
+rayon.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true
