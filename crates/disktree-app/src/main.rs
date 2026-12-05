@@ -82,6 +82,11 @@ options:
                         filesystems mounted below PATH (local only; off by default)
   -d, --depth N         how many levels to draw at once (1-6, default 4)
       --scan-threads N  fixed scan workers (default: automatic heuristic)
+      --spill           spill cold tree buffers to unlinked ephemeral disk files
+                        (local only; lowers peak RAM on multi-million-file scans)
+      --spill-dir DIR   directory for ephemeral spill files (implies --spill)
+      --spill-max-bytes N
+                        cap total ephemeral spill bytes written (implies --spill)
       --metric files    rank by file count instead of bytes
   -h, --help            show this help
 ";
@@ -216,7 +221,7 @@ fn run() -> Result<()> {
                         cx.new(|cx| {
                             if args.choose_root {
                                 Disktree::choose(
-                                    options,
+                                    options.clone(),
                                     depth,
                                     args.remote.clone(),
                                     cx,
@@ -224,7 +229,7 @@ fn run() -> Result<()> {
                             } else {
                                 Disktree::open(
                                     root_for_app.clone(),
-                                    options,
+                                    options.clone(),
                                     depth,
                                     args.remote.clone(),
                                     args.remote_disk,
@@ -335,6 +340,39 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
                 anyhow::ensure!(threads > 0, "--scan-threads must be positive");
                 options.threads = Some(threads);
             }
+            "--spill" => {
+                if matches!(options.spill, disktree_scanner::SpillPolicy::Off) {
+                    options.spill = disktree_scanner::SpillPolicy::bounded();
+                }
+            }
+            "--spill-dir" => {
+                let dir = args
+                    .next()
+                    .context("--spill-dir needs a directory path")?;
+                let mut budget = match &options.spill {
+                    disktree_scanner::SpillPolicy::Bounded(b) => b.clone(),
+                    disktree_scanner::SpillPolicy::Off => {
+                        disktree_scanner::SpillBudget::default()
+                    }
+                };
+                budget.dir = Some(PathBuf::from(dir));
+                options.spill = disktree_scanner::SpillPolicy::Bounded(budget);
+            }
+            "--spill-max-bytes" => {
+                let value =
+                    text(args.next(), "--spill-max-bytes needs a byte count")?;
+                let bytes: u64 = value
+                    .parse()
+                    .context("--spill-max-bytes needs an integer byte count")?;
+                let mut budget = match &options.spill {
+                    disktree_scanner::SpillPolicy::Bounded(b) => b.clone(),
+                    disktree_scanner::SpillPolicy::Off => {
+                        disktree_scanner::SpillBudget::default()
+                    }
+                };
+                budget.max_write_bytes = bytes;
+                options.spill = disktree_scanner::SpillPolicy::Bounded(budget);
+            }
             "--metric" => {
                 let value = text(args.next(), "--metric needs a value")?;
                 options.metric = match value.as_str() {
@@ -364,6 +402,8 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
     );
     let choose_root = remote.is_some() && root.is_none() && !disk && !check;
     if remote.is_some() {
+        // Ephemeral spill is local-only; remote SSH sessions stay spill-off.
+        options.spill = disktree_scanner::SpillPolicy::default();
         // SSH hosts are Unix: a root such as `C:\x` names nothing there, and
         // a relative one would be resolved against an unknown directory.
         if let Some(root) = &root {

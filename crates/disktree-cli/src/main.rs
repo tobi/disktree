@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     if args.json {
         let snapshot = scanner.scan_blocking(
             &canonical_root,
-            options,
+            options.clone(),
             policy,
             args.stale_ok,
         )?;
@@ -96,7 +96,7 @@ fn main() -> Result<()> {
         let session = scanner.open_with(
             HostKey::Local,
             canonical_root,
-            options,
+            options.clone(),
             policy,
         )?;
         let mut stdout = io::BufWriter::new(io::stdout().lock());
@@ -139,7 +139,7 @@ fn main() -> Result<()> {
     if !io::stdout().is_terminal() {
         let snapshot = scanner.scan_blocking(
             &canonical_root,
-            options,
+            options.clone(),
             policy,
             args.stale_ok,
         )?;
@@ -156,7 +156,7 @@ fn main() -> Result<()> {
     let session = scanner.open_with(
         HostKey::Local,
         canonical_root.clone(),
-        options,
+        options.clone(),
         policy,
     )?;
     let exported = tui::run_tui(

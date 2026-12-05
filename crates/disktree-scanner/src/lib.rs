@@ -1,7 +1,8 @@
 //! `disktree-scanner`: high-efficiency filesystem scanner with a compact
-//! directory/packed-leaf arena tree, columnar Protobuf cache DB,
-//! priority-interruptible stale-while-revalidate (SWR), and automatic fallback
-//! to in-memory or streaming modes.
+//! directory/packed-leaf arena tree, opt-in two-stage bounded-write ephemeral
+//! disk spill, columnar Protobuf cache DB, priority-interruptible
+//! stale-while-revalidate (SWR), and automatic fallback to in-memory or
+//! streaming modes.
 
 pub mod backend;
 #[cfg(any(target_os = "macos", test))]
@@ -19,6 +20,9 @@ pub mod mounts;
 pub(crate) mod names;
 pub mod proto;
 pub mod session;
+pub mod spill;
+#[cfg(test)]
+mod spill_tests;
 pub mod stream;
 pub mod strings;
 pub mod tree;
@@ -31,6 +35,7 @@ pub use backend::{DirEntryMeta, ScanBackend};
 pub use db::{CacheDb, CachedSubtree, InvalidateReport, SubtreeCatalog};
 pub use mounts::{default_cache_db_path, space_info};
 pub use session::{ScanEvent, ScanSession, ScanSnapshot, Scanner};
+pub use spill::{SpillBudget, SpillFallback, SpillPolicy, SpillStats};
 pub use stream::{
     StreamConfig, StreamItem, stream_walk, stream_walk_with_config,
 };

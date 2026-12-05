@@ -883,6 +883,10 @@ pub enum ScanIntent {
 
 /// Exclusive handle to at most one in-flight scan: local OR remote, never both.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "only one ActiveScan exists on Disktree at a time"
+)]
 pub enum ActiveScan {
     Local {
         handle: ScanHandle,
@@ -1596,8 +1600,11 @@ impl Disktree {
             path: known_path,
             arena,
         };
-        let handle =
-            ScanHandle::spawn_with(above.clone(), self.options, Some(known));
+        let handle = ScanHandle::spawn_with(
+            above.clone(),
+            self.options.clone(),
+            Some(known),
+        );
         self.active_scan = Some(ActiveScan::Local {
             handle,
             intent: ScanIntent::Widening { target: above },
@@ -2319,7 +2326,7 @@ impl Disktree {
             let request = disktree_core::remote::Request {
                 root: Some(self.root_path.clone()),
                 disk: self.remote_disk,
-                options: self.options,
+                options: self.options.clone(),
             };
             match disktree_core::remote::RemoteScan::spawn_with_refresh(
                 host, &request, true,
@@ -2342,7 +2349,7 @@ impl Disktree {
             match ScanHandle::spawn_session(
                 &scanner,
                 self.root_path.clone(),
-                self.options,
+                self.options.clone(),
                 policy,
             ) {
                 Ok(handle) => {
@@ -2465,7 +2472,7 @@ impl Disktree {
                 root: (!self.root_path.as_os_str().is_empty())
                     .then(|| self.root_path.clone()),
                 disk: self.remote_disk,
-                options: self.options,
+                options: self.options.clone(),
             };
             match disktree_core::remote::RemoteScan::spawn_with_refresh(
                 &host,
@@ -2494,7 +2501,7 @@ impl Disktree {
         match ScanHandle::spawn_session(
             &scanner,
             self.root_path.clone(),
-            self.options,
+            self.options.clone(),
             policy,
         ) {
             Ok(handle) => {
@@ -6082,6 +6089,19 @@ pub fn restart_args(
     if let Some(threads) = options.threads {
         args.push("--scan-threads".into());
         args.push(threads.to_string().into());
+    }
+    if let disktree_scanner::SpillPolicy::Bounded(budget) = &options.spill {
+        args.push("--spill".into());
+        if let Some(dir) = &budget.dir {
+            args.push("--spill-dir".into());
+            args.push(dir.as_os_str().to_owned());
+        }
+        if budget.max_write_bytes
+            != disktree_scanner::SpillBudget::default().max_write_bytes
+        {
+            args.push("--spill-max-bytes".into());
+            args.push(budget.max_write_bytes.to_string().into());
+        }
     }
     args.push("--depth".into());
     args.push(depth.to_string().into());
