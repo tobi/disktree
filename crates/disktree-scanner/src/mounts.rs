@@ -10,18 +10,30 @@ use crate::types::{FallbackReason, SpaceInfo};
 /// Read capacity of the volume containing `path`.
 #[cfg(not(windows))]
 pub fn raw_space_info(path: &Path) -> io::Result<SpaceInfo> {
+    #[cfg(target_os = "macos")]
+    let mount = crate::macos::capacity::probe_root(path);
+    #[cfg(target_os = "macos")]
+    let path = mount.as_deref().unwrap_or(path);
+    Ok(stat_space(path)?.0)
+}
+
+#[cfg(not(windows))]
+pub(super) fn stat_space(path: &Path) -> io::Result<(SpaceInfo, u64)> {
     let stat = rustix::fs::statvfs(path)?;
     let block = if stat.f_frsize == 0 {
         stat.f_bsize
     } else {
         stat.f_frsize
     };
-    Ok(SpaceInfo {
-        important_available: None,
-        total: stat.f_blocks.saturating_mul(block),
-        free: stat.f_bfree.saturating_mul(block),
-        available: stat.f_bavail.saturating_mul(block),
-    })
+    Ok((
+        SpaceInfo {
+            important_available: None,
+            total: stat.f_blocks.saturating_mul(block),
+            free: stat.f_bfree.saturating_mul(block),
+            available: stat.f_bavail.saturating_mul(block),
+        },
+        stat.f_fsid,
+    ))
 }
 
 #[cfg(windows)]
@@ -48,7 +60,7 @@ pub fn capacity_info(path: &Path, _refresh: bool) -> io::Result<SpaceInfo> {
 
 #[cfg(target_os = "macos")]
 pub use crate::macos::capacity::{
-    invalidate as invalidate_capacity, uuid_for as volume_uuid,
+    invalidate as invalidate_capacity, raw_checkpoint, uuid_for as volume_uuid,
 };
 
 /// Check whether `dir` (or its nearest existing ancestor) has at least

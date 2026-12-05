@@ -632,9 +632,14 @@ impl App {
             let retained = space.used().saturating_sub(space.purgeable());
             let ratio =
                 (retained as f64 / space.total.max(1) as f64).clamp(0.0, 1.0);
+            let scope = if space.purgeable() > 0 {
+                "non-purgeable"
+            } else {
+                "used"
+            };
             let label = format!(
-                "Volume: {} used / {} total ({} available)",
-                human_bytes(space.used()),
+                "Volume: {} {scope} / {} total ({} available)",
+                human_bytes(retained),
                 human_bytes(space.total),
                 human_bytes(space.headline().0),
             );
@@ -1009,6 +1014,30 @@ mod tests {
             fallback_reason: None,
         }));
         app
+    }
+
+    #[test]
+    fn gauge_labels_the_non_purgeable_share() {
+        let mut app = sample_app();
+        app.space = Some(SpaceInfo {
+            total: 100,
+            free: 10,
+            available: 10,
+            important_available: Some(50),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        terminal.draw(|f| app.draw_space_bar(f, f.area())).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            text.contains(&format!("{} non-purgeable", human_bytes(50))),
+            "{text}"
+        );
     }
 
     #[test]
