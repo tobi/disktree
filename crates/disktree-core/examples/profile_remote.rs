@@ -48,12 +48,17 @@ fn main() -> io::Result<()> {
                 read_snapshot(&mut BufReader::new(File::open(path)?))?;
             eprintln!(
                 "files={} bytes={}",
-                snapshot.tree.files, snapshot.tree.bytes
+                snapshot.tree.root().files(),
+                snapshot.tree.root().bytes()
             );
         }
         "scan" => {
             let tree = scan(path, ScanOptions::default())?;
-            eprintln!("files={} bytes={}", tree.files, tree.bytes);
+            eprintln!(
+                "files={} bytes={}",
+                tree.root().files(),
+                tree.root().bytes()
+            );
         }
         "ssh" | "ssh-plain" => {
             use std::process::{Command, Stdio};
@@ -94,7 +99,7 @@ fn main() -> io::Result<()> {
             if !child.wait()?.success() {
                 return Err(io::Error::other("fixture SSH failed"));
             }
-            eprintln!("files={}", snapshot.tree.files);
+            eprintln!("files={}", snapshot.tree.root().files());
         }
         "stream" => {
             let request = serde_json::to_vec(&serde_json::json!({

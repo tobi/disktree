@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use rustc_hash::FxHashMap;
 
 use crate::strings::{NameId, StringPool};
-use crate::tree::{ArenaNode, HardlinkEntry, NodeFlags, NodeId, TreeArena};
+use crate::tree::{NodeFlags, NodeId, TreeArena};
 use crate::types::SubtreeStatus;
 
 /// Current binary cache schema version.
@@ -369,8 +369,24 @@ pub fn decode_subtree_chunk(
         None => StringPool::new(),
     };
 
-    let mut nodes = Vec::with_capacity(count);
-    let mut last_child: Vec<Option<NodeId>> = vec![None; count];
+    let root_name_raw = chunk.name_ids[0];
+    if (root_name_raw as usize) >= strings.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "root name_id out of bounds in subtree chunk",
+        ));
+    }
+
+    let mut arena = TreeArena::with_capacity(
+        root_path,
+        strings.get(NameId(root_name_raw)),
+        count,
+    );
+    if chunk.scanned_at_unix > 0 {
+        arena.set_base_scanned_at(chunk.scanned_at_unix);
+    }
+
+    let mut node_ids: Vec<NodeId> = Vec::with_capacity(count);
     let mut external_links = Vec::with_capacity(chunk.external_dir_ids.len());
     let mut ext_cursor = 0usize;
     let mut cur_mtime = chunk.base_mtime;
@@ -413,7 +429,8 @@ pub fn decode_subtree_chunk(
 
         cur_mtime = cur_mtime.saturating_add(chunk.mtime_deltas[idx]);
         let alloc = chunk.allocated_bytes[idx];
-        let apparent = if node_flags.kind().is_dir() {
+        let is_dir = node_flags.kind().is_dir();
+        let apparent = if is_dir {
             0
         } else {
             let sum =
@@ -421,42 +438,70 @@ pub fn decode_subtree_chunk(
             sum.max(0) as u64
         };
 
-        let is_file = node_flags.kind() == crate::types::NodeKind::File;
-        let is_dir = node_flags.kind().is_dir();
-
-        let id = NodeId::from_index(idx).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "node index overflow")
-        })?;
-
-        let mut node = ArenaNode {
-            name: NameId(name_raw),
-            parent,
-            first_child: None,
-            next_sibling: None,
-            allocated_bytes: alloc,
-            apparent_bytes: apparent,
-            files: u64::from(is_file),
-            dirs: u32::from(is_dir),
-            flags: node_flags,
-            modified: cur_mtime,
-            scanned_at: if is_dir { chunk.scanned_at_unix } else { 0 },
-        };
-        if is_dir && chunk.scanned_at_unix > 0 {
-            node.set_status(SubtreeStatus::Fresh {
-                scanned_at: chunk.scanned_at_unix,
-            });
-        }
-        nodes.push(node);
-
-        if let Some(parent_id) = parent {
-            let p = parent_id.index();
-            if let Some(prev) = last_child[p] {
-                nodes[prev.index()].next_sibling = Some(id);
-            } else {
-                nodes[p].first_child = Some(id);
+        let id = if idx == 0 {
+            let root = arena.root();
+            arena.set_dir_modified(root, cur_mtime);
+            arena.set_dir_flag(
+                root,
+                NodeFlags::READ_ERROR,
+                node_flags.has(NodeFlags::READ_ERROR),
+            );
+            arena.set_dir_flag(
+                root,
+                NodeFlags::MOUNT_BOUNDARY,
+                node_flags.has(NodeFlags::MOUNT_BOUNDARY),
+            );
+            arena.set_dir_flag(
+                root,
+                NodeFlags::LOSSY_NAME,
+                node_flags.has(NodeFlags::LOSSY_NAME),
+            );
+            arena.set_dir_flag(
+                root,
+                NodeFlags::HIDDEN,
+                node_flags.has(NodeFlags::HIDDEN),
+            );
+            if chunk.scanned_at_unix > 0 {
+                arena.set_dir_status(
+                    root,
+                    SubtreeStatus::Fresh {
+                        scanned_at: chunk.scanned_at_unix,
+                    },
+                );
             }
-            last_child[p] = Some(id);
-        }
+            root
+        } else {
+            let parent_id = parent.expect("non-root has parent");
+            let name = strings.get(NameId(name_raw));
+            if is_dir {
+                if chunk.scanned_at_unix > 0 {
+                    node_flags.set_status_tag(
+                        SubtreeStatus::Fresh {
+                            scanned_at: chunk.scanned_at_unix,
+                        }
+                        .tag(),
+                    );
+                }
+                arena.add_dir(
+                    parent_id,
+                    name,
+                    cur_mtime,
+                    node_flags,
+                    chunk.scanned_at_unix,
+                )
+            } else {
+                arena.add_child(
+                    parent_id,
+                    name,
+                    node_flags.kind(),
+                    alloc,
+                    apparent,
+                    cur_mtime,
+                    node_flags,
+                )
+            }
+        };
+        node_ids.push(id);
 
         if is_external {
             let Some(&ext_dir_id) = chunk.external_dir_ids.get(ext_cursor)
@@ -483,27 +528,20 @@ pub fn decode_subtree_chunk(
         ));
     }
 
-    let mut hardlinks = Vec::with_capacity(chunk.hardlink_node_idx.len());
     for ((&node_idx, &dev), &ino) in chunk
         .hardlink_node_idx
         .iter()
         .zip(&chunk.hardlink_devs)
         .zip(&chunk.hardlink_inos)
     {
-        if (node_idx as usize) >= count {
+        let Some(&node) = node_ids.get(node_idx as usize) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "hardlink node index out of bounds",
             ));
-        }
-        let node = NodeId::from_index(node_idx as usize).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "hardlink id overflow")
-        })?;
-        hardlinks.push(HardlinkEntry { node, dev, ino });
+        };
+        arena.record_hardlink(node, dev, ino);
     }
-
-    let arena =
-        TreeArena::from_parts(root_path, nodes, last_child, strings, hardlinks);
 
     Ok(DecodedChunk {
         arena,

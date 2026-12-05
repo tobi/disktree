@@ -21,9 +21,11 @@ rayon = { workspace = true }
 redb = { version = "2", optional = true }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3"
 
 [target.'cfg(not(windows))'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "mm", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7", optional = true }
@@ -34,9 +36,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Memory",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
-tempfile = "3"
+proptest = "1.11"

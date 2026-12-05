@@ -558,6 +558,7 @@ impl App {
 
         let storage_label = match (&self.storage_mode, &self.fallback_reason) {
             (ActiveStorageMode::Persistent, _) => "db".to_owned(),
+            (ActiveStorageMode::Snapshot, _) => "snapshot".to_owned(),
             (ActiveStorageMode::TempDb, _) => "temp-db".to_owned(),
             (ActiveStorageMode::InMemory, Some(reason)) => {
                 format!("in-memory ({reason:?})")
@@ -958,8 +959,7 @@ mod tests {
             NodeFlags::new(NodeKind::Directory),
         );
         arena
-            .node_mut(stale_dir)
-            .set_status(SubtreeStatus::Stale { scanned_at: 10 });
+            .set_dir_status(stale_dir, SubtreeStatus::Stale { scanned_at: 10 });
         arena.add_child(
             stale_dir,
             "big.bin",
@@ -980,6 +980,7 @@ mod tests {
             100,
             hidden_flags,
         );
+        arena.finish_building();
         arena.aggregate(true, true);
         arena.sort_children(Metric::Bytes);
 

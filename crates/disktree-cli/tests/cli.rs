@@ -146,3 +146,62 @@ fn streaming_mode_emits_valid_ndjson_records() {
     );
     assert!(lines.iter().any(|v| v["event"] == "leave_dir"));
 }
+
+#[test]
+fn snapshot_mode_and_spill_roundtrip_warm_cache() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let snap_path = temp.path().join("scan.dtsnap");
+    let spill_dir = temp.path().join("spill");
+    fs::create_dir_all(&spill_dir).expect("mkdir spill");
+    let tree_dir = temp.path().join("tree");
+    let sub = tree_dir.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(sub.join("payload.bin"), vec![3u8; 4096]).expect("write");
+
+    let out1 = cli_bin()
+        .args([
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+            "--spill-dir",
+            spill_dir.to_str().unwrap(),
+            "--spill-max-bytes",
+            "64MiB",
+            "--json",
+            "-a",
+            tree_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("cold snapshot run");
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let doc1: Value = serde_json::from_slice(&out1.stdout).expect("json 1");
+    assert_eq!(doc1["storage"]["mode"], "snapshot");
+    assert_eq!(doc1["freshness"]["status"], "live");
+    assert_eq!(doc1["tree"]["apparent_bytes"], 4096);
+    assert!(snap_path.exists());
+
+    // Warm run hits the flat snapshot file with 0 walked dirs.
+    let out2 = cli_bin()
+        .args([
+            "--snapshot",
+            snap_path.to_str().unwrap(),
+            "--json",
+            "-a",
+            tree_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("warm snapshot run");
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let doc2: Value = serde_json::from_slice(&out2.stdout).expect("json 2");
+    assert_eq!(doc2["storage"]["mode"], "snapshot");
+    assert_eq!(doc2["freshness"]["status"], "fresh");
+    assert_eq!(doc2["stats"]["walked_dirs"], 0);
+    assert_eq!(doc2["tree"]["apparent_bytes"], 4096);
+}

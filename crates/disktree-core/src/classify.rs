@@ -10,12 +10,16 @@
 //! recognisable child (`~/world` is mostly `.git`, so it is git). Reclaimable
 //! space is the same idea, plus a sibling check where a name alone is too
 //! common to trust: `target` is only a build directory beside a `Cargo.toml`.
+//!
+//! Classifications are computed once per directory (1 byte/dir in [`Tree`]) in
+//! a single top-down BFS pass; leaves inherit their parent directory's
+//! classification at zero bytes per leaf.
 
 use std::borrow::Cow;
 
-use rayon::prelude::*;
+use disktree_scanner::{NodeId, TreeArena};
 
-use crate::tree::Node;
+use crate::tree::{Node, Tree, pack_class, unpack_class};
 
 /// A kind of data, for colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -67,6 +71,34 @@ impl Category {
             Self::Other => "Other",
         }
     }
+
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Code => 0,
+            Self::AgentScratch => 1,
+            Self::Toolchain => 2,
+            Self::Synced => 3,
+            Self::Git => 4,
+            Self::Media => 5,
+            Self::Documents => 6,
+            Self::Cache => 7,
+            Self::Other => 8,
+        }
+    }
+
+    pub(crate) const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::Code,
+            1 => Self::AgentScratch,
+            2 => Self::Toolchain,
+            3 => Self::Synced,
+            4 => Self::Git,
+            5 => Self::Media,
+            6 => Self::Documents,
+            7 => Self::Cache,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Why a directory's space can be had back.
@@ -107,22 +139,46 @@ impl Reclaim {
             Self::Temporary => "temporary",
         }
     }
+
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Regenerable => 0,
+            Self::SyncHistory => 1,
+            Self::PackageStore => 2,
+            Self::BuildOutput => 3,
+            Self::Reinstallable => 4,
+            Self::SandboxLayers => 5,
+            Self::Snapshots => 6,
+            Self::Trash => 7,
+            Self::Temporary => 8,
+        }
+    }
+
+    pub(crate) const fn from_u8(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Regenerable,
+            1 => Self::SyncHistory,
+            2 => Self::PackageStore,
+            3 => Self::BuildOutput,
+            4 => Self::Reinstallable,
+            5 => Self::SandboxLayers,
+            6 => Self::Snapshots,
+            7 => Self::Trash,
+            8 => Self::Temporary,
+            _ => return None,
+        })
+    }
 }
 
 /// Bytes of a name lowercased on the stack.
 const LOWERED: usize = 32;
 
-/// `name` lowercased, on the stack when it fits in [`LOWERED`] bytes: a
-/// directory on a whole disk is looked up twice for each of hundreds of
-/// thousands, and a string allocated each time was most of what
-/// classifying cost. A longer name is rare enough to allocate.
 fn lowered<'a>(name: &str, buffer: &'a mut [u8; LOWERED]) -> Cow<'a, str> {
     let Some(bytes) = buffer.get_mut(..name.len()) else {
         return Cow::Owned(name.to_ascii_lowercase());
     };
     bytes.copy_from_slice(name.as_bytes());
     bytes.make_ascii_lowercase();
-    // ASCII lowercasing keeps UTF-8.
     Cow::Borrowed(std::str::from_utf8(bytes).unwrap_or_default())
 }
 
@@ -130,8 +186,6 @@ fn lowered<'a>(name: &str, buffer: &'a mut [u8; LOWERED]) -> Cow<'a, str> {
 pub fn category_of_name(name: &str) -> Option<Category> {
     let mut buffer = [0; LOWERED];
     let lower = lowered(name, &mut buffer);
-    // Windows: a work or school account's folder carries the organisation,
-    // `OneDrive - Contoso`, and Dropbox's does the same, `Dropbox (Contoso)`.
     if lower.starts_with("onedrive - ") || lower.starts_with("dropbox (") {
         return Some(Category::Synced);
     }
@@ -149,32 +203,41 @@ pub fn category_of_name(name: &str) -> Option<Category> {
         | ".espressif" | ".arduino15" | ".config" | ".vscode" | ".zig"
         | ".rye" | ".conda" | "anaconda3" | "miniconda3" | ".opam"
         | ".ghcup" | ".stack" | ".julia" | ".dotnet" | ".android"
-        | ".sdkman" | ".volta" | ".yarn" | ".java" | ".nuget"
-        // macOS: Xcode's and the simulators' state in ~/Library/Developer.
-        // Not `Developer` itself: ~/Developer is where Apple puts projects.
-        | "xcode" | "coresimulator" => Category::Toolchain,
+        | ".sdkman" | ".volta" | ".yarn" | ".java" | ".nuget" | "xcode"
+        | "coresimulator" => Category::Toolchain,
         "sync" | "dropbox" | "nextcloud" | "google drive" | "onedrive"
-        | "pclouddrive" | "mega" | ".stversions"
-        // macOS: iCloud Drive, and the File Provider clients (Dropbox,
-        // Google Drive, OneDrive) since macOS 12.
-        | "mobile documents" | "cloudstorage"
-        // Windows: iCloud for Windows.
-        | "iclouddrive" => Category::Synced,
+        | "pclouddrive" | "mega" | ".stversions" | "mobile documents"
+        | "cloudstorage" | "iclouddrive" => Category::Synced,
         ".git" => Category::Git,
         "pictures" | "photos" | "music" | "videos" | "movies" | "steam"
-        | "steamlibrary" | "steamapps" | "emulation"
-        | "models" | ".ollama" | ".lmstudio" | "games" | "wineprefix" => {
-            Category::Media
-        }
+        | "steamlibrary" | "steamapps" | "emulation" | "models" | ".ollama"
+        | ".lmstudio" | "games" | "wineprefix" => Category::Media,
         "documents" | "desktop" | "downloads" | "books" | "notes"
         | "obsidian" | "public" | "templates" => Category::Documents,
-        ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache"
-        | "__pycache__" | "node_modules" | "trash" | ".trash" | "tmp"
-        | ".tmp" | "deriveddata" | "ios devicesupport"
+        ".cache"
+        | "cache"
+        | "caches"
+        | ".ccache"
+        | ".sccache"
+        | "_cacache"
+        | "__pycache__"
+        | "node_modules"
+        | "trash"
+        | ".trash"
+        | "tmp"
+        | ".tmp"
+        | "deriveddata"
+        | "ios devicesupport"
         | "watchos devicesupport"
-        // Windows: see `reclaim_of`.
-        | "temp" | "$recycle.bin" | "npm-cache" | "v3-cache" | "inetcache"
-        | "d3dscache" | "dxcache" | "glcache" | "crashdumps" => Category::Cache,
+        | "temp"
+        | "$recycle.bin"
+        | "npm-cache"
+        | "v3-cache"
+        | "inetcache"
+        | "d3dscache"
+        | "dxcache"
+        | "glcache"
+        | "crashdumps" => Category::Cache,
         _ => return None,
     };
     Some(category)
@@ -190,175 +253,222 @@ pub fn reclaim_of(
     let mut buffer = [0; LOWERED];
     let lower = lowered(name, &mut buffer);
     let reclaim = match &*lower {
-        ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache"
-        // Windows' own caches in AppData\Local: npm's, NuGet's downloads,
-        // the browser engine's, and compiled shaders, Direct3D's and the
-        // graphics driver's, all rebuilt as they are needed.
-        | "npm-cache" | "v3-cache" | "inetcache" | "d3dscache" | "dxcache"
+        ".cache"
+        | "cache"
+        | "caches"
+        | ".ccache"
+        | ".sccache"
+        | "_cacache"
+        | "npm-cache"
+        | "v3-cache"
+        | "inetcache"
+        | "d3dscache"
+        | "dxcache"
         | "glcache"
-        // Symbols Xcode copies off a device it meets, and copies again the
-        // next time that device is plugged in.
-        | "ios devicesupport" | "watchos devicesupport" => Reclaim::Regenerable,
+        | "ios devicesupport"
+        | "watchos devicesupport" => Reclaim::Regenerable,
         ".stversions" => Reclaim::SyncHistory,
         ".pnpm-store" | "pnpm" => Reclaim::PackageStore,
         "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
-        | ".next" | ".turbo" | ".parcel-cache"
-        // Xcode's build products and indexes, rebuilt on the next build.
-        | "deriveddata" => Reclaim::BuildOutput,
-        // ~/Library/Logs, told apart from a project's logs by its neighbour.
+        | ".next" | ".turbo" | ".parcel-cache" | "deriveddata" => {
+            Reclaim::BuildOutput
+        }
         "logs" if has_sibling("Application Support") => Reclaim::Temporary,
-        // Too common to trust alone: only a build directory beside a manifest.
         "target" if has_sibling("Cargo.toml") => Reclaim::BuildOutput,
         "node_modules" if has_sibling("package.json") => Reclaim::Reinstallable,
-        // Layers and snapshots are only disposable inside sandbox state.
         "layers" if parent == Category::AgentScratch => Reclaim::SandboxLayers,
         "snapshots" if parent == Category::AgentScratch => Reclaim::Snapshots,
         "trash" | ".trash" | "$recycle.bin" => Reclaim::Trash,
-        // `Temp` is where Windows puts temporary files, in AppData\Local;
-        // `CrashDumps` beside it holds dumps of programs that crashed.
         "tmp" | ".tmp" | "temp" | "crashdumps" => Reclaim::Temporary,
         _ => return None,
     };
     Some(reclaim)
 }
 
-/// Assign a category and a reclaim reason to every node beneath `root`.
+/// Assign a category and a reclaim reason to every directory in `tree`.
 ///
-/// Top-down: a node's own name wins, otherwise it inherits. Reclaimable
-/// space is inherited too, so everything under a cache is hatched.
-pub fn classify(root: &mut Node) {
-    root.category = Category::Other;
-    root.reclaim = None;
-    for index in 0..root.children.len() {
-        let siblings = &root.children;
-        let has_sibling =
-            |wanted: &str| siblings.iter().any(|name| &*name.name == wanted);
-        let child = &siblings[index];
-        // A top-level directory with an unknown name takes the kind of its
-        // largest recognisable child: `~/world` is mostly `.git`.
-        let category = category_of_name(&child.name)
-            .or_else(|| is_git_store(child).then_some(Category::Git))
-            .or_else(|| dominant_child_category(child))
-            .unwrap_or(Category::Other);
-        let reclaim = child
-            .is_dir()
-            .then(|| reclaim_of(&child.name, Category::Other, has_sibling))
-            .flatten();
-        classify_below(&mut root.children[index], category, reclaim, 1);
-    }
-}
-
-fn classify_below(
-    node: &mut Node,
-    category: Category,
-    reclaim: Option<Reclaim>,
-    depth: usize,
-) {
-    node.category = category;
-    node.reclaim = reclaim;
-    // Most directories hold only files, which take this one's kind as
-    // they are: no list of kinds to build, no call per file.
-    if !node.children.iter().any(Node::is_dir) {
-        for child in &mut node.children {
-            child.category = category;
-            child.reclaim = reclaim;
-        }
+/// Top-down in BFS directory order (`parent < child`): a directory's own name
+/// wins, otherwise it inherits from its parent. Because leaves always inherit
+/// their parent directory's classification, this touches only directories and
+/// never reads leaf blocks unless a directory is named `target`, `node_modules`,
+/// `logs`, or checked as a bare git store.
+pub fn classify(tree: &mut Tree) {
+    let arena = tree.arena();
+    let dir_count = arena.dir_count();
+    let include_hidden = tree.include_hidden();
+    let mut classes = vec![pack_class(Category::Other, None); dir_count];
+    if dir_count == 0 {
+        tree.set_classes(classes);
         return;
     }
-    // See `tree::PARALLEL_LEVELS`: parallel only near the top. Deeper, the
-    // children are decided and descended one at a time, with no list of
-    // decisions: there are half a million directories to get through.
-    if depth < crate::tree::PARALLEL_LEVELS {
-        let kinds: Vec<(Category, Option<Reclaim>)> = (0..node.children.len())
-            .map(|index| kind_of(&node.children, index, category, reclaim))
-            .collect();
-        node.children.par_iter_mut().zip(kinds).for_each(
-            |(child, (category, reclaim))| {
-                classify_below(child, category, reclaim, depth + 1);
-            },
-        );
-    } else {
-        for index in 0..node.children.len() {
-            let (category, reclaim) =
-                kind_of(&node.children, index, category, reclaim);
-            classify_below(
-                &mut node.children[index],
-                category,
-                reclaim,
-                depth + 1,
-            );
+
+    let root = arena.root();
+    // Depth 1 (direct child directories of root): unknown names take their
+    // largest recognisable child's category.
+    for child_id in arena.child_dirs(root) {
+        if !include_hidden && arena.node(child_id).hidden() {
+            continue;
         }
-    }
-}
-
-/// What the child at `index` is, given what its parent is: its own name
-/// wins, otherwise it inherits. A file always inherits.
-fn kind_of(
-    siblings: &[Node],
-    index: usize,
-    category: Category,
-    reclaim: Option<Reclaim>,
-) -> (Category, Option<Reclaim>) {
-    let child = &siblings[index];
-    if !child.is_dir() {
-        return (category, reclaim);
-    }
-    let has_sibling =
-        |wanted: &str| siblings.iter().any(|name| &*name.name == wanted);
-    let child_category = category_of_name(&child.name)
-        .or_else(|| is_git_store(child).then_some(Category::Git))
-        .unwrap_or(category);
-    let child_reclaim =
-        reclaim.or_else(|| reclaim_of(&child.name, category, has_sibling));
-    (child_category, child_reclaim)
-}
-
-/// The kind of an unknown directory, from what fills it: the first
-/// recognisable name down the largest children, a few levels deep.
-fn dominant_child_category(node: &Node) -> Option<Category> {
-    let mut node = node;
-    for _ in 0..3 {
-        if let Some(category) = node
-            .children
-            .iter()
-            .filter(|child| child.is_dir())
-            .find_map(|child| {
-                category_of_name(&child.name)
-                    .or_else(|| is_git_store(child).then_some(Category::Git))
+        let name = arena.name(child_id);
+        let category = category_of_name(name)
+            .or_else(|| {
+                is_git_store_in_arena(arena, child_id, include_hidden)
+                    .then_some(Category::Git)
             })
-        {
-            return Some(category);
+            .or_else(|| {
+                dominant_child_category(arena, child_id, include_hidden)
+            })
+            .unwrap_or(Category::Other);
+        let reclaim = reclaim_of(name, Category::Other, |wanted| {
+            arena_has_child_named(arena, root, wanted, include_hidden)
+        });
+        classes[child_id.dir_index() as usize] = pack_class(category, reclaim);
+    }
+
+    // Depth 2+: BFS order guarantees `parent_idx < dir_idx`, so every parent
+    // is already classified before any of its children are visited.
+    for dir_idx in 1..dir_count as u32 {
+        let dir_id = NodeId::dir(dir_idx);
+        let (parent_cat, parent_rec) = unpack_class(classes[dir_idx as usize]);
+        let mut child_iter = arena.child_dirs(dir_id).peekable();
+        if child_iter.peek().is_none() {
+            continue;
         }
-        node = node.children.iter().find(|child| child.is_dir())?;
+        for child_id in child_iter {
+            if !include_hidden && arena.node(child_id).hidden() {
+                continue;
+            }
+            let name = arena.name(child_id);
+            let child_cat = category_of_name(name)
+                .or_else(|| {
+                    is_git_store_in_arena(arena, child_id, include_hidden)
+                        .then_some(Category::Git)
+                })
+                .unwrap_or(parent_cat);
+            let child_rec = parent_rec.or_else(|| {
+                reclaim_of(name, parent_cat, |wanted| {
+                    arena_has_child_named(arena, dir_id, wanted, include_hidden)
+                })
+            });
+            classes[child_id.dir_index() as usize] =
+                pack_class(child_cat, child_rec);
+        }
+    }
+
+    tree.set_classes(classes);
+}
+
+fn arena_has_child_named(
+    arena: &TreeArena,
+    parent: NodeId,
+    wanted: &str,
+    include_hidden: bool,
+) -> bool {
+    for kid in arena.child_dirs(parent) {
+        if !include_hidden && arena.node(kid).hidden() {
+            continue;
+        }
+        if arena.name(kid) == wanted {
+            return true;
+        }
+    }
+    for (_, an, name) in arena.direct_leaves(parent) {
+        if !include_hidden && an.hidden() {
+            continue;
+        }
+        if name == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+fn dominant_child_category(
+    arena: &TreeArena,
+    mut dir_id: NodeId,
+    include_hidden: bool,
+) -> Option<Category> {
+    for _ in 0..3 {
+        let mut largest_dir = None;
+        for child in arena.child_dirs(dir_id) {
+            if !include_hidden && arena.node(child).hidden() {
+                continue;
+            }
+            if largest_dir.is_none() {
+                largest_dir = Some(child);
+            }
+            if let Some(cat) =
+                category_of_name(arena.name(child)).or_else(|| {
+                    is_git_store_in_arena(arena, child, include_hidden)
+                        .then_some(Category::Git)
+                })
+            {
+                return Some(cat);
+            }
+        }
+        dir_id = largest_dir?;
     }
     None
 }
 
+fn is_git_store_in_arena(
+    arena: &TreeArena,
+    dir_id: NodeId,
+    include_hidden: bool,
+) -> bool {
+    if !dir_id.is_dir() {
+        return false;
+    }
+    // Check `objects` and `refs` in child dirs first so non-git directories
+    // never decode their leaf block for `HEAD`.
+    let mut has_objects = false;
+    let mut has_refs = false;
+    for kid in arena.child_dirs(dir_id) {
+        if !include_hidden && arena.node(kid).hidden() {
+            continue;
+        }
+        match arena.name(kid) {
+            "objects" => has_objects = true,
+            "refs" => has_refs = true,
+            _ => {}
+        }
+        if has_objects && has_refs {
+            break;
+        }
+    }
+    if !(has_objects && has_refs) {
+        return false;
+    }
+    arena_has_child_named(arena, dir_id, "HEAD", include_hidden)
+}
+
 /// A git object store by its shape, whatever it is called: a bare
 /// repository, or a `.git` directory, has `objects`, `refs` and `HEAD`.
-pub fn is_git_store(node: &Node) -> bool {
-    let has =
-        |wanted: &str| node.children.iter().any(|child| &*child.name == wanted);
-    node.is_dir() && has("objects") && has("refs") && has("HEAD")
+pub fn is_git_store(node: Node<'_>) -> bool {
+    is_git_store_in_arena(
+        node.tree().arena(),
+        node.id(),
+        node.tree().include_hidden(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::{Metric, NodeKind, aggregate};
+    use crate::tree::{Draft, Metric, NodeKind};
 
-    fn file(name: &str, bytes: u64) -> Node {
-        Node::entry(name, NodeKind::File, bytes)
+    fn file(name: &str, bytes: u64) -> Draft {
+        Draft::entry(name, NodeKind::File, bytes)
     }
 
-    fn dir(name: &str, children: Vec<Node>) -> Node {
-        let mut node = Node::directory(name);
+    fn dir(name: &str, children: Vec<Draft>) -> Draft {
+        let mut node = Draft::directory(name);
         node.children = children;
         node
     }
 
-    fn home() -> Node {
-        let mut home = dir(
+    fn home() -> Tree {
+        let home = dir(
             "tobi",
             vec![
                 dir(
@@ -409,29 +519,22 @@ mod tests {
                 ),
             ],
         );
-        aggregate(&mut home, Metric::Bytes);
-        classify(&mut home);
-        home
+        Tree::from_draft(&home, Metric::Bytes)
     }
 
-    fn named<'a>(node: &'a Node, path: &[&str]) -> &'a Node {
-        let mut node = node;
+    fn named<'a>(tree: &'a Tree, path: &[&str]) -> Node<'a> {
+        let mut node = tree.root();
         for part in path {
             node = node
-                .children
-                .iter()
-                .find(|child| &*child.name == *part)
+                .child_named(part)
                 .unwrap_or_else(|| panic!("no {part}"));
         }
         node
     }
 
-    /// Regression: a Steam library on a second drive was named by the
-    /// `temp` folder Steam keeps in `steamapps`, so a disk of games showed
-    /// as cache.
     #[test]
     fn a_steam_library_on_another_drive_is_media_not_its_temp_folder() {
-        let mut root = dir(
+        let root = dir(
             "data",
             vec![dir(
                 "SteamLibrary",
@@ -444,13 +547,16 @@ mod tests {
                 )],
             )],
         );
-        aggregate(&mut root, Metric::Bytes);
-        classify(&mut root);
-        let library = &root.children[0];
-        assert_eq!(library.category, Category::Media);
-        let common = library.children[0].child_named("common").expect("common");
-        assert_eq!(common.category, Category::Media);
-        assert_eq!(common.reclaim, None, "installed games are not hatched");
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        let library = tree.root().child(0).expect("library");
+        assert_eq!(library.category(), Category::Media);
+        let common = library
+            .child(0)
+            .expect("steamapps")
+            .child_named("common")
+            .expect("common");
+        assert_eq!(common.category(), Category::Media);
+        assert_eq!(common.reclaim(), None, "installed games are not hatched");
     }
 
     #[test]
@@ -464,19 +570,18 @@ mod tests {
     #[test]
     fn names_announce_their_kind_and_children_inherit_it() {
         let home = home();
-        assert_eq!(named(&home, &["src"]).category, Category::Code);
-        // `tries` is agent scratch even inside code: it is what agents write.
+        assert_eq!(named(&home, &["src"]).category(), Category::Code);
         assert_eq!(
-            named(&home, &["src", "tries"]).category,
+            named(&home, &["src", "tries"]).category(),
             Category::AgentScratch
         );
         assert_eq!(
-            named(&home, &["src", "tries", "2026-09-01"]).category,
+            named(&home, &["src", "tries", "2026-09-01"]).category(),
             Category::AgentScratch,
             "an unknown name inherits"
         );
         assert_eq!(
-            named(&home, &["src", "tries", "2026-09-01", "a"]).category,
+            named(&home, &["src", "tries", "2026-09-01", "a"]).category(),
             Category::AgentScratch,
             "files inherit too"
         );
@@ -485,53 +590,53 @@ mod tests {
     #[test]
     fn an_unknown_top_level_directory_takes_its_largest_known_child() {
         let home = home();
-        assert_eq!(named(&home, &["world"]).category, Category::Git);
-        assert_eq!(named(&home, &["mystery"]).category, Category::Other);
-        // A bare repository is git by its shape, whatever it is called.
-        assert_eq!(named(&home, &["monorepo"]).category, Category::Git);
-        assert_eq!(named(&home, &["monorepo", "git"]).category, Category::Git);
+        assert_eq!(named(&home, &["world"]).category(), Category::Git);
+        assert_eq!(named(&home, &["mystery"]).category(), Category::Other);
+        assert_eq!(named(&home, &["monorepo"]).category(), Category::Git);
+        assert_eq!(
+            named(&home, &["monorepo", "git"]).category(),
+            Category::Git
+        );
     }
 
     #[test]
     fn caches_are_reclaimable_all_the_way_down() {
         let home = home();
         assert_eq!(
-            named(&home, &[".cache"]).reclaim,
+            named(&home, &[".cache"]).reclaim(),
             Some(Reclaim::Regenerable)
         );
         assert_eq!(
-            named(&home, &[".cache", "kache", "store"]).reclaim,
+            named(&home, &[".cache", "kache", "store"]).reclaim(),
             Some(Reclaim::Regenerable)
         );
         assert_eq!(
-            named(&home, &["Sync", ".stversions"]).reclaim,
+            named(&home, &["Sync", ".stversions"]).reclaim(),
             Some(Reclaim::SyncHistory)
         );
-        assert_eq!(named(&home, &["src"]).reclaim, None);
+        assert_eq!(named(&home, &["src"]).reclaim(), None);
     }
 
     #[test]
     fn target_is_build_output_only_beside_a_cargo_manifest() {
         let home = home();
         assert_eq!(
-            named(&home, &["rust-thing", "target"]).reclaim,
+            named(&home, &["rust-thing", "target"]).reclaim(),
             Some(Reclaim::BuildOutput)
         );
-        assert_eq!(named(&home, &["js-thing", "target"]).reclaim, None);
+        assert_eq!(named(&home, &["js-thing", "target"]).reclaim(), None);
     }
 
     #[test]
     fn sandbox_layers_and_snapshots_are_reclaimable_only_in_sandbox_state() {
         let home = home();
-        // .microsandbox/cache is already a regenerable cache, so its layers
-        // inherit that; the snapshots are judged on their own.
         assert!(
             named(&home, &[".microsandbox", "cache", "layers"])
-                .reclaim
+                .reclaim()
                 .is_some()
         );
         assert_eq!(
-            named(&home, &[".microsandbox", "snapshots"]).reclaim,
+            named(&home, &[".microsandbox", "snapshots"]).reclaim(),
             Some(Reclaim::Snapshots)
         );
         assert_eq!(
@@ -557,15 +662,12 @@ mod tests {
             Some(Reclaim::Temporary)
         );
         assert_eq!(reclaim_of("logs", Category::Code, none), None);
-        // Big, but not safe to offer: Archives hold the symbols crash
-        // reports need, and Backup is an iPhone's only backup.
         assert_eq!(reclaim_of("Archives", Category::Toolchain, none), None);
         assert_eq!(reclaim_of("Backup", Category::Other, none), None);
         assert_eq!(
             category_of_name("Mobile Documents"),
             Some(Category::Synced)
         );
-        // ~/Developer holds a user's projects, not a toolchain.
         assert_eq!(category_of_name("Developer"), None);
         assert_eq!(category_of_name("Xcode"), Some(Category::Toolchain));
     }
@@ -592,7 +694,6 @@ mod tests {
         }
         for name in [
             "OneDrive - Contoso",
-            // Past the stack buffer for lowercasing.
             "OneDrive - Contoso Pharmaceuticals International",
             "Dropbox (Contoso)",
             "iCloudDrive",
