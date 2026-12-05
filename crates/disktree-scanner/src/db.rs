@@ -31,7 +31,8 @@ use crate::proto::{
 use crate::tree::NodeId;
 use crate::tree::TreeArena;
 use crate::types::{
-    CachePolicy, CacheStats, FallbackReason, Freshness, HostKey, ScanOptions,
+    CachePolicy, CacheStats, DEFAULT_MAX_DB_BYTES, FallbackReason, Freshness,
+    HostKey, ScanOptions,
 };
 #[cfg(feature = "cache-db")]
 use crate::types::{SubtreeStatus, unix_now};
@@ -102,6 +103,8 @@ pub struct CacheDb {
     temp_file: bool,
     #[cfg(feature = "cache-db")]
     min_free_headroom: u64,
+    #[cfg(feature = "cache-db")]
+    max_db_bytes: u64,
 }
 
 impl Drop for CacheDb {
@@ -140,9 +143,24 @@ impl CacheDb {
             path,
             temp_file,
             min_free_headroom,
+            max_db_bytes: DEFAULT_MAX_DB_BYTES,
         };
         instance.init_schema()?;
         Ok(instance)
+    }
+
+    /// Configure the maximum cache DB size cap (`0` disables the cap).
+    #[must_use]
+    pub const fn with_max_db_bytes(mut self, max_db_bytes: u64) -> Self {
+        #[cfg(feature = "cache-db")]
+        {
+            self.max_db_bytes = max_db_bytes;
+        }
+        #[cfg(not(feature = "cache-db"))]
+        {
+            let _ = max_db_bytes;
+        }
+        self
     }
 
     #[cfg(not(feature = "cache-db"))]
@@ -266,16 +284,35 @@ impl CacheDb {
         }
         check_cache_headroom(&self.path, self.min_free_headroom)?;
 
+        // Enforce `CachePolicy::max_db_bytes` before doing expensive B-tree
+        // serialization so huge whole-disk scans never stall or bloat the DB.
+        let existing_db_bytes =
+            std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        if self.max_db_bytes > 0 {
+            let total_nodes: u64 = arenas.iter().map(|a| a.len() as u64).sum();
+            // Conservative lower bound (~24 B/node compressed in redb B-tree).
+            let est_bytes = total_nodes.saturating_mul(24);
+            if est_bytes > self.max_db_bytes {
+                return Err(FallbackReason::LowDiskSpace {
+                    available: self.max_db_bytes,
+                    required: est_bytes,
+                });
+            }
+        }
+
         let host_key = host.as_db_key();
         let planned: Vec<(String, Vec<NodeId>, &TreeArena)> = arenas
             .iter()
             .map(|&arena| {
                 let canonical_root = normalize_path(arena.root_path());
-                let counts = arena.subtree_counts();
+                let counts = arena.dir_subtree_counts();
                 let shard_nodes = choose_shard_roots(arena, &counts);
                 (canonical_root, shard_nodes, arena)
             })
             .collect();
+
+        let mut written_bytes = 0u64;
+        let mut purged_bytes = 0u64;
 
         let txn = self
             .db
@@ -333,7 +370,7 @@ impl CacheDb {
 
                 // Remove old descendants and old chunk(s) under `root_dir_id`
                 // so deleted directories never linger as ghost shards.
-                purge_descendants(
+                let (_, purged) = purge_descendants(
                     &host_key,
                     root_dir_id,
                     &mut path_to_dir,
@@ -341,6 +378,7 @@ impl CacheDb {
                     &mut dir_children,
                     &mut chunks,
                 )?;
+                purged_bytes = purged_bytes.saturating_add(purged);
 
                 // Allocate deterministic dir_ids and chunk_ids for every shard
                 // root in this arena.
@@ -409,6 +447,23 @@ impl CacheDb {
                         &node_to_dir_id,
                     );
                     let chunk_bytes = encode_framed(&chunk);
+                    written_bytes =
+                        written_bytes.saturating_add(chunk_bytes.len() as u64);
+                    if self.max_db_bytes > 0 {
+                        // Account for chunk bytes freed by `purge_descendants`
+                        // inside this transaction so SWR overwrites do not
+                        // double-count pre-purge DB size against `max_db_bytes`.
+                        let net_growth =
+                            written_bytes.saturating_sub(purged_bytes);
+                        let projected =
+                            existing_db_bytes.saturating_add(net_growth);
+                        if projected > self.max_db_bytes {
+                            return Err(FallbackReason::LowDiskSpace {
+                                available: self.max_db_bytes,
+                                required: projected,
+                            });
+                        }
+                    }
                     chunks
                         .insert(
                             (host_key.as_str(), chunk_id),
@@ -576,9 +631,8 @@ impl CacheDb {
                     root_path.to_path_buf(),
                     leaf_name(&normalized),
                 );
-                partial
-                    .node_mut(partial.root())
-                    .set_status(SubtreeStatus::Unscanned);
+                let partial_root = partial.root();
+                partial.set_dir_status(partial_root, SubtreeStatus::Unscanned);
                 let mut cached_dirs = 0u32;
                 let mut oldest: Option<u64> = None;
                 let mut newest: Option<u64> = None;
@@ -915,7 +969,7 @@ impl CacheDb {
                     .is_some();
 
                 if exact_match {
-                    let removed = purge_descendants(
+                    let (removed, _) = purge_descendants(
                         &host_key,
                         dir_id,
                         &mut path_to_dir,
@@ -1130,7 +1184,7 @@ fn choose_shard_roots(arena: &TreeArena, counts: &[u32]) -> Vec<NodeId> {
         if !node.is_dir() {
             continue;
         }
-        let count = counts[node_id.index()];
+        let count = counts[node_id.dir_index() as usize];
         let is_shallow_shard =
             depth <= SHALLOW_SHARD_DEPTH && count >= SHALLOW_SHARD_MIN_NODES;
         let is_large_shard = count >= SHARD_NODE_THRESHOLD;
@@ -1221,8 +1275,15 @@ fn load_shard_recursive(
         })?;
 
     tracker.observe(entry.scanned_at_unix, now, ttl_secs);
-    decoded.arena.node_mut(decoded.arena.root()).scanned_at =
-        entry.scanned_at_unix;
+    let root_id = decoded.arena.root();
+    if entry.scanned_at_unix > 0 {
+        decoded.arena.set_dir_status(
+            root_id,
+            SubtreeStatus::Fresh {
+                scanned_at: entry.scanned_at_unix,
+            },
+        );
+    }
 
     for (stub_node_id, ext_dir_id) in decoded.external_links {
         let Some(child_entry) =
@@ -1233,8 +1294,7 @@ fn load_shard_recursive(
         if child_entry.chunk_id == 0 {
             decoded
                 .arena
-                .node_mut(stub_node_id)
-                .set_status(SubtreeStatus::Unscanned);
+                .set_dir_status(stub_node_id, SubtreeStatus::Unscanned);
             tracker.observe(0, now, ttl_secs);
             continue;
         }
@@ -1331,9 +1391,7 @@ fn graft_cached_children(
                 0,
                 crate::tree::NodeFlags::new(crate::types::NodeKind::Directory),
             );
-            target
-                .node_mut(stub_id)
-                .set_status(SubtreeStatus::Unscanned);
+            target.set_dir_status(stub_id, SubtreeStatus::Unscanned);
             let sub = graft_cached_children(
                 host_key,
                 child_id,
@@ -1446,14 +1504,17 @@ fn purge_descendants(
     dir_index: &mut redb::Table<'_, (&str, u64), &[u8]>,
     dir_children: &mut redb::Table<'_, (&str, u64, u64), ()>,
     chunks: &mut redb::Table<'_, (&str, u64), &[u8]>,
-) -> Result<u64, FallbackReason> {
+) -> Result<(u64, u64), FallbackReason> {
+    let mut purged_chunk_bytes = 0u64;
     // Also drop old chunk on `root_dir_id` itself before replacing it.
     if let Some(root_entry) = read_dir_entry(dir_index, host_key, root_dir_id)?
         && root_entry.chunk_id != 0
-    {
-        let _ = chunks
+        && let Some(prev) = chunks
             .remove((host_key, root_entry.chunk_id))
-            .map_err(|e| classify_redb_error(&e.into()))?;
+            .map_err(|e| classify_redb_error(&e.into()))?
+    {
+        purged_chunk_bytes =
+            purged_chunk_bytes.saturating_add(prev.value().len() as u64);
     }
 
     let mut stack = vec![root_dir_id];
@@ -1495,10 +1556,12 @@ fn purge_descendants(
     for cid in dirs_to_remove {
         if let Some(entry) = read_dir_entry(dir_index, host_key, cid)?
             && entry.chunk_id != 0
-        {
-            let _ = chunks
+            && let Some(prev) = chunks
                 .remove((host_key, entry.chunk_id))
-                .map_err(|e| classify_redb_error(&e.into()))?;
+                .map_err(|e| classify_redb_error(&e.into()))?
+        {
+            purged_chunk_bytes =
+                purged_chunk_bytes.saturating_add(prev.value().len() as u64);
         }
         let _ = dir_index
             .remove((host_key, cid))
@@ -1532,7 +1595,7 @@ fn purge_descendants(
         }
     }
 
-    Ok(removed_count)
+    Ok((removed_count, purged_chunk_bytes))
 }
 
 #[cfg(feature = "cache-db")]

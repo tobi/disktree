@@ -145,7 +145,7 @@ impl Default for LayoutOptions {
 /// being drawn: a caller that resolves a tile from the scanned root gets that
 /// tile, at any depth.
 pub fn layout(
-    root: &Node,
+    root: Node<'_>,
     root_crumbs: &[usize],
     area: Rect,
     metric: Metric,
@@ -157,7 +157,7 @@ pub fn layout(
 /// [`layout`], showing only what `filter` keeps: its matches, at the size
 /// of what matched, inside ancestors sized the same way.
 pub fn layout_filtered(
-    root: &Node,
+    root: Node<'_>,
     root_crumbs: &[usize],
     area: Rect,
     metric: Metric,
@@ -185,7 +185,7 @@ struct Placement<'a> {
 }
 
 fn place_children(
-    node: &Node,
+    node: Node<'_>,
     area: Rect,
     place: &Placement<'_>,
     depth: u32,
@@ -193,58 +193,106 @@ fn place_children(
     out: &mut Vec<Tile>,
 ) {
     let (metric, options) = (place.metric, place.options);
-    if node.children.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
+    if !node.has_children() || area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
 
-    // Rank by importance ourselves: the tree is already sorted, but a metric
-    // switch or a hand-built tree must not produce a bad layout.
-    let mut ranked: Vec<(usize, f64)> = node
-        .children
-        .iter()
-        .enumerate()
-        .filter_map(|(index, child)| {
-            let value = match place.filter {
-                None => child.value(metric),
-                Some(filter) => {
-                    crumbs.push(index);
-                    let keep = filter.keep(crumbs);
-                    crumbs.pop();
-                    Matches::value(keep?, child, metric)
-                }
-            };
-            Some((index, value as f64))
-        })
-        .filter(|(_, value)| *value > 0.0)
-        .collect();
-    if ranked.is_empty() {
-        return;
-    }
-    // Largest first, and of two equals the earlier child, which is the
-    // order a stable sort of the children would give.
-    let by_value = |left: &(usize, f64), right: &(usize, f64)| {
-        right.1.total_cmp(&left.1).then(left.0.cmp(&right.0))
+    // Fast path when unfiltered and already sorted by `metric`: take the first
+    // `max_children` positive children directly in O(max_children) and compute
+    // the tail total in O(1) from `node.value(metric) - kept_sum`, avoiding
+    // decoding millions of tail leaves in huge directories!
+    let (values, sources, tail_count) = if place.filter.is_none()
+        && node.tree().metric() == metric
+    {
+        let mut values = Vec::with_capacity(options.max_children + 1);
+        let mut sources: Vec<Option<(usize, Node<'_>)>> =
+            Vec::with_capacity(options.max_children + 1);
+        let mut kept_sum = 0u64;
+        let mut positive_seen = 0usize;
+        for (index, child) in node.children().enumerate() {
+            let value = child.value(metric);
+            if value == 0 {
+                break;
+            }
+            positive_seen += 1;
+            if values.len() < options.max_children {
+                values.push(value as f64);
+                sources.push(Some((index, child)));
+                kept_sum = kept_sum.saturating_add(value);
+            } else {
+                break;
+            }
+        }
+        if positive_seen == 0 {
+            return;
+        }
+        let total = node.value(metric);
+        let tail_val = total.saturating_sub(kept_sum);
+        let tail_count = if positive_seen > options.max_children {
+            // Only query total child count when there is actually a tail; when
+            // `include_hidden == false`, `child_count()` scans all leaves.
+            let total_children = node.child_count();
+            if total_children <= 4096 {
+                node.children()
+                    .skip(values.len())
+                    .filter(|c| c.value(metric) > 0)
+                    .count()
+            } else {
+                total_children.saturating_sub(values.len())
+            }
+        } else {
+            0
+        };
+        if tail_count > 0 && tail_val > 0 {
+            values.push(tail_val as f64);
+            sources.push(None);
+        }
+        (values, sources, if tail_val > 0 { tail_count } else { 0 })
+    } else {
+        let mut ranked: Vec<(usize, Node<'_>, f64)> = node
+            .children()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                let value = match place.filter {
+                    None => child.value(metric),
+                    Some(filter) => {
+                        crumbs.push(index);
+                        let keep = filter.keep(crumbs);
+                        crumbs.pop();
+                        Matches::value(keep?, child, metric)
+                    }
+                };
+                Some((index, child, value as f64))
+            })
+            .filter(|(_, _, value)| *value > 0.0)
+            .collect();
+        if ranked.is_empty() {
+            return;
+        }
+        let by_value = |left: &(usize, Node<'_>, f64),
+                        right: &(usize, Node<'_>, f64)| {
+            right.2.total_cmp(&left.2).then(left.0.cmp(&right.0))
+        };
+        let kept = ranked.len().min(options.max_children);
+        if kept < ranked.len() {
+            ranked.select_nth_unstable_by(kept, by_value);
+        }
+        ranked[..kept].sort_unstable_by(by_value);
+
+        let mut values: Vec<f64> =
+            ranked[..kept].iter().map(|(_, _, value)| *value).collect();
+        let mut sources: Vec<Option<(usize, Node<'_>)>> = ranked[..kept]
+            .iter()
+            .map(|&(index, child, _)| Some((index, child)))
+            .collect();
+        let tail_count = ranked.len() - kept;
+        if tail_count > 0 {
+            values
+                .push(ranked[kept..].iter().map(|(_, _, value)| *value).sum());
+            sources.push(None);
+        }
+        (values, sources, tail_count)
     };
-    let kept = ranked.len().min(options.max_children);
-    // Only the children that get a tile need ordering. The rest are
-    // summed, so a directory of a million files is partitioned around
-    // the cut rather than sorted, on every resize.
-    if kept < ranked.len() {
-        ranked.select_nth_unstable_by(kept, by_value);
-    }
-    ranked[..kept].sort_unstable_by(by_value);
-
-    let mut values: Vec<f64> =
-        ranked[..kept].iter().map(|(_, value)| *value).collect();
-    let mut sources: Vec<Option<usize>> = ranked[..kept]
-        .iter()
-        .map(|(index, _)| Some(*index))
-        .collect();
-    let tail_count = ranked.len() - kept;
-    if tail_count > 0 {
-        values.push(ranked[kept..].iter().map(|(_, value)| *value).sum());
-        sources.push(None);
-    }
 
     for (slot, raw) in squarify(&values, area).iter().enumerate() {
         let rect = raw.inset(if depth == 0 {
@@ -255,7 +303,7 @@ fn place_children(
         if rect.w < options.min_tile || rect.h < options.min_tile {
             continue;
         }
-        let Some(index) = sources[slot] else {
+        let Some((index, child)) = sources[slot] else {
             out.push(Tile {
                 kind: TileKind::Others {
                     crumbs: crumbs.clone(),
@@ -268,12 +316,7 @@ fn place_children(
             continue;
         };
 
-        let child = &node.children[index];
         let subdividable = child.is_dir() && depth + 1 < options.max_depth;
-        // A directory that is about to be subdivided claims a header band for
-        // its own name. When there is no room for one it stays whole: a name
-        // drawn over its own children is worse than one level less of detail,
-        // and zooming in gives it the room back.
         let header = subdividable
             .then(|| header_band(rect, options, depth))
             .flatten();
@@ -293,7 +336,6 @@ fn place_children(
                 rect.w,
                 rect.bottom() - header.bottom(),
             );
-            // Beneath a match everything is shown; above one, only matches.
             let inner = Placement {
                 filter: place
                     .filter
@@ -432,19 +474,24 @@ pub fn hit(tiles: &[Tile], x: f32, y: f32) -> Option<&Tile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::NodeKind;
+    use crate::tree::{Draft, NodeKind, Tree};
 
-    fn file(name: &str, bytes: u64) -> Node {
-        Node::entry(name, NodeKind::File, bytes)
+    fn file(name: &str, bytes: u64) -> Draft {
+        Draft::entry(name, NodeKind::File, bytes)
     }
 
-    /// A directory whose direct contents are the given children, so aggregate
-    /// totals are consistent before layout runs.
-    fn dir(name: &str, children: Vec<Node>) -> Node {
-        let mut node = Node::directory(name);
+    fn dir(name: &str, children: Vec<Draft>) -> Draft {
+        let mut node = Draft::directory(name);
         node.children = children;
-        crate::tree::aggregate(&mut node, Metric::Bytes);
         node
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "test helper consumes owned Draft builders directly"
+    )]
+    fn tree(draft: Draft) -> Tree {
+        Tree::from_draft(&draft, Metric::Bytes)
     }
 
     fn area() -> Rect {
@@ -498,18 +545,16 @@ mod tests {
 
     #[test]
     fn layout_nests_children_inside_their_parent() {
-        // Depth first, parent before its own children: that order is what lets
-        // the view paint in sequence and hit-test in reverse.
-        let root = dir(
+        let root = tree(dir(
             "root",
             vec![
                 dir("big", vec![file("inside", 100), file("also", 50)]),
                 file("small", 10),
             ],
-        );
+        ));
 
         let tiles = layout(
-            &root,
+            root.root(),
             &[],
             area(),
             Metric::Bytes,
@@ -531,25 +576,26 @@ mod tests {
 
     #[test]
     fn layout_depth_one_stops_at_direct_children() {
-        let root = dir("root", vec![dir("big", vec![file("inside", 100)])]);
+        let root =
+            tree(dir("root", vec![dir("big", vec![file("inside", 100)])]));
 
         let options = LayoutOptions {
             max_depth: 1,
             ..LayoutOptions::default()
         };
-        let tiles = layout(&root, &[], area(), Metric::Bytes, &options);
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].crumbs(), &[0]);
     }
 
     #[test]
     fn a_subdivided_directory_keeps_a_header_for_its_own_name() {
-        let root = dir(
+        let root = tree(dir(
             "root",
             vec![dir("big", vec![file("inside", 100), file("also", 50)])],
-        );
+        ));
         let tiles = layout(
-            &root,
+            root.root(),
             &[],
             area(),
             Metric::Bytes,
@@ -568,8 +614,6 @@ mod tests {
         );
         assert!(header.bottom() <= parent.rect.bottom());
 
-        // Every descendant starts below the band, so no child is drawn under
-        // the parent's name.
         for tile in tiles.iter().filter(|tile| tile.crumbs().len() > 1) {
             assert!(
                 tile.rect.y >= header.bottom() - f32::EPSILON,
@@ -578,7 +622,6 @@ mod tests {
             );
         }
 
-        // And the band belongs to the parent for hit-testing.
         let centre = (header.x + header.w / 2.0, header.y + header.h / 2.0);
         let hit_tile = hit(&tiles, centre.0, centre.1).expect("a hit");
         assert_eq!(hit_tile.crumbs(), &[0]);
@@ -586,26 +629,23 @@ mod tests {
 
     #[test]
     fn a_tile_without_room_for_a_header_stays_whole() {
-        let root = dir("root", vec![dir("big", vec![file("inside", 100)])]);
+        let root =
+            tree(dir("root", vec![dir("big", vec![file("inside", 100)])]));
         let options = LayoutOptions {
-            // A band this tall leaves no usable body under it.
             header: 400.0,
             min_tile: 150.0,
             ..LayoutOptions::default()
         };
-        let tiles = layout(&root, &[], area(), Metric::Bytes, &options);
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
         assert_eq!(tiles.len(), 1, "the child was not subdivided");
         assert!(tiles[0].header.is_none(), "and it has no band of its own");
     }
 
     #[test]
     fn tile_crumbs_address_the_scanned_tree_not_the_drawn_node() {
-        // Draw the node at [3, 1] of some larger tree: its tiles must be
-        // [3, 1, …], or anything resolving them from the scanned root would
-        // find a stranger.
-        let node = dir("inner", vec![file("a", 10), file("b", 5)]);
+        let node = tree(dir("inner", vec![file("a", 10), file("b", 5)]));
         let tiles = layout(
-            &node,
+            node.root(),
             &[3, 1],
             area(),
             Metric::Bytes,
@@ -620,9 +660,9 @@ mod tests {
 
     #[test]
     fn a_leaf_never_claims_a_header() {
-        let root = dir("root", vec![file("solo", 10)]);
+        let root = tree(dir("root", vec![file("solo", 10)]));
         let tiles = layout(
-            &root,
+            root.root(),
             &[],
             area(),
             Metric::Bytes,
@@ -633,15 +673,15 @@ mod tests {
 
     #[test]
     fn layout_merges_the_child_tail_into_one_tile() {
-        let children: Vec<Node> = (0..10)
+        let children: Vec<Draft> = (0..10)
             .map(|index| file(&format!("f{index}"), 10 - index))
             .collect();
-        let root = dir("root", children);
+        let root = tree(dir("root", children));
         let options = LayoutOptions {
             max_children: 4,
             ..LayoutOptions::default()
         };
-        let tiles = layout(&root, &[], area(), Metric::Bytes, &options);
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
         let others: Vec<&Tile> = tiles
             .iter()
             .filter(|tile| matches!(tile.kind, TileKind::Others { .. }))
@@ -652,13 +692,13 @@ mod tests {
 
     #[test]
     fn hit_returns_the_deepest_tile() {
-        let root = dir(
+        let root = tree(dir(
             "root",
             vec![dir("big", vec![file("inside", 100)]), file("small", 1)],
-        );
+        ));
 
         let tiles = layout(
-            &root,
+            root.root(),
             &[],
             area(),
             Metric::Bytes,
@@ -680,17 +720,16 @@ mod tests {
     #[test]
     fn a_filtered_layout_shows_only_the_matches_at_their_size() {
         use crate::filter::filter;
-        use crate::tree::{NodeKind, aggregate};
 
-        let file = |name: &str, bytes| Node::entry(name, NodeKind::File, bytes);
-        let mut src = Node::directory("src");
+        let mut src = Draft::directory("src");
         src.children = vec![file("big_test.rs", 300), file("other.rs", 700)];
-        let mut root = Node::directory("root");
-        root.children =
+        let mut root_draft = Draft::directory("root");
+        root_draft.children =
             vec![src, file("unit_test.txt", 100), file("huge.iso", 5000)];
-        aggregate(&mut root, Metric::Bytes);
+        let t = tree(root_draft);
+        let root = t.root();
 
-        let matches = filter(&root, &[], "test").expect("needle");
+        let matches = filter(root, &[], "test").expect("needle");
         let area = Rect::new(0.0, 0.0, 400.0, 400.0);
         let options = LayoutOptions {
             padding: 0.0,
@@ -698,7 +737,7 @@ mod tests {
             ..LayoutOptions::default()
         };
         let tiles = layout_filtered(
-            &root,
+            root,
             &[],
             area,
             Metric::Bytes,
@@ -708,7 +747,7 @@ mod tests {
         let names: Vec<String> = tiles
             .iter()
             .filter_map(|tile| root.resolve(tile.crumbs()))
-            .map(|node| node.name.to_string())
+            .map(|node| node.name().to_string())
             .collect();
         assert!(names.contains(&"big_test.rs".to_string()));
         assert!(names.contains(&"unit_test.txt".to_string()));
@@ -718,19 +757,29 @@ mod tests {
                 .any(|name| name == "huge.iso" || name == "other.rs")
         );
 
-        // src is sized by its 300 matched bytes, not its 1000: three times
-        // the 100-byte match beside it.
         let area_of = |name: &str| {
             tiles
                 .iter()
                 .find(|tile| {
                     root.resolve(tile.crumbs())
-                        .is_some_and(|node| &*node.name == name)
+                        .is_some_and(|node| node.name() == name)
                 })
                 .map(|tile| tile.rect.w * tile.rect.h)
                 .expect("drawn")
         };
         let ratio = area_of("src") / area_of("unit_test.txt");
         assert!((ratio - 3.0).abs() < 0.05, "ratio {ratio}");
+    }
+
+    #[test]
+    fn max_children_zero_emits_others_tile_on_fast_path() {
+        let root = tree(dir("root", vec![file("a", 100), file("b", 200)]));
+        let options = LayoutOptions {
+            max_children: 0,
+            ..LayoutOptions::default()
+        };
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
+        assert_eq!(tiles.len(), 1);
+        assert!(matches!(tiles[0].kind, TileKind::Others { count: 2, .. }));
     }
 }

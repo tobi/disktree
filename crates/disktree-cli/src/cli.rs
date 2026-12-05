@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use disktree_scanner::{CachePolicy, Metric, ScanOptions, StorageMode};
+use disktree_scanner::{
+    CachePolicy, Metric, ScanOptions, SpillBudget, SpillPolicy, StorageMode,
+    default_cache_db_path,
+};
 
 /// Fast disk usage explorer with a 15-minute Protobuf cache, SWR, and JSON.
 #[derive(Clone, Debug, Parser)]
@@ -39,9 +42,29 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
     pub mode: ModeArg,
 
-    /// Override the cache DB directory (stores `scan-cache.redb` inside it).
+    /// Override the cache DB directory (stores `scan-cache.redb` or
+    /// `scan-snapshot.dtsnap` inside it).
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
+
+    /// Path to a flat mmap-able compact snapshot file (`.dtsnap`; implies
+    /// `--mode snapshot`).
+    #[arg(long, value_name = "FILE")]
+    pub snapshot: Option<PathBuf>,
+
+    /// Spill cold tree buffers to unlinked ephemeral disk files during the
+    /// scan to lower peak RAM on multi-million-file trees.
+    #[arg(long)]
+    pub spill: bool,
+
+    /// Directory for ephemeral spill files (implies `--spill`).
+    #[arg(long, value_name = "DIR")]
+    pub spill_dir: Option<PathBuf>,
+
+    /// Cap total ephemeral spill bytes written (e.g. `2GiB`, `512MiB`, `0`;
+    /// implies `--spill`).
+    #[arg(long, value_name = "BYTES", value_parser = parse_byte_size)]
+    pub spill_max_bytes: Option<u64>,
 
     /// Output a single structured JSON document (`schema_version: 1`).
     #[arg(long)]
@@ -149,6 +172,7 @@ pub enum CacheAction {
 pub enum ModeArg {
     Auto,
     Memory,
+    Snapshot,
     Stream,
     TempDb,
 }
@@ -165,6 +189,24 @@ impl Cli {
         if self.stream || self.mode == ModeArg::Stream {
             return StorageMode::Streaming;
         }
+        if let Some(path) = &self.snapshot {
+            return StorageMode::Snapshot {
+                path: path.clone(),
+                strict: false,
+            };
+        }
+        if self.mode == ModeArg::Snapshot {
+            let path = self
+                .cache_dir
+                .as_ref()
+                .map_or_else(default_snapshot_path, |dir| {
+                    dir.join("scan-snapshot.dtsnap")
+                });
+            return StorageMode::Snapshot {
+                path,
+                strict: false,
+            };
+        }
         if let Some(dir) = &self.cache_dir {
             return StorageMode::Persistent {
                 path: dir.join("scan-cache.redb"),
@@ -174,12 +216,19 @@ impl Cli {
         match self.mode {
             ModeArg::Auto => StorageMode::Auto,
             ModeArg::Memory => StorageMode::InMemory,
+            ModeArg::Snapshot => StorageMode::Snapshot {
+                path: default_snapshot_path(),
+                strict: false,
+            },
             ModeArg::Stream => StorageMode::Streaming,
             ModeArg::TempDb => StorageMode::TempDb,
         }
     }
 
     pub fn scan_options(&self) -> ScanOptions {
+        let spill_enabled = self.spill
+            || self.spill_dir.is_some()
+            || self.spill_max_bytes.is_some();
         ScanOptions {
             apparent_size: self.apparent_size
                 || self.metric == MetricArg::Apparent,
@@ -200,6 +249,17 @@ impl Cli {
                     disktree_scanner::ScanBackend::parse("uring")
                         .unwrap_or(disktree_scanner::ScanBackend::Auto)
                 }
+            },
+            spill: if spill_enabled {
+                SpillPolicy::Bounded(SpillBudget {
+                    dir: self.spill_dir.clone(),
+                    max_write_bytes: self.spill_max_bytes.unwrap_or_else(
+                        || SpillBudget::default().max_write_bytes,
+                    ),
+                    ..SpillBudget::default()
+                })
+            } else {
+                SpillPolicy::Off
             },
         }
     }
@@ -224,6 +284,13 @@ impl Cli {
             ..CachePolicy::default()
         }
     }
+}
+
+fn default_snapshot_path() -> PathBuf {
+    default_cache_db_path().map_or_else(
+        || std::env::temp_dir().join("disktree-scan-snapshot.dtsnap"),
+        |p| p.with_file_name("scan-snapshot.dtsnap"),
+    )
 }
 
 /// Parse a compact human duration such as `0`, `45s`, `15m`, `1h`, `1h30m`,
@@ -283,6 +350,40 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total_secs))
 }
 
+/// Parse a byte size such as `0`, `1048576`, `512MiB`, `2GiB`, or `1GB`.
+pub fn parse_byte_size(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("byte size cannot be empty".to_owned());
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_str, unit) = trimmed.split_at(split);
+    let value: u64 = num_str
+        .parse()
+        .map_err(|e| format!("invalid byte size '{input}': {e}"))?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1 << 10,
+        "kb" => 1_000,
+        "m" | "mib" => 1 << 20,
+        "mb" => 1_000_000,
+        "g" | "gib" => 1 << 30,
+        "gb" => 1_000_000_000,
+        "t" | "tib" => 1 << 40,
+        "tb" => 1_000_000_000_000,
+        other => {
+            return Err(format!(
+                "unknown byte unit '{other}' in '{input}' (use B, KiB, MiB, GiB, KB, MB, GB)"
+            ));
+        }
+    };
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("byte size '{input}' overflows u64"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +396,15 @@ mod tests {
         assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
         assert_eq!(parse_duration("2d").unwrap(), Duration::from_hours(48));
         assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn parse_byte_size_handles_binary_and_decimal_units() {
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+        assert_eq!(parse_byte_size("512MiB").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_byte_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1GB").unwrap(), 1_000_000_000);
+        assert!(parse_byte_size("10XB").is_err());
     }
 }

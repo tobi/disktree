@@ -9,7 +9,7 @@ use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{Plan, RemovalMode, Target};
 use disktree_core::size::human_bytes;
-use disktree_core::tree::Metric;
+use disktree_core::tree::{Metric, Node};
 use gpui_kit::base::CheckboxState;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId,
@@ -1365,7 +1365,7 @@ fn sibling_menu(
         if parent.is_empty() {
             app.display_path(&app.root_path)
         } else {
-            node.name.to_string()
+            node.name().to_owned()
         }
     });
     let metric = app.options.metric;
@@ -1727,9 +1727,9 @@ fn scan_totals(app: &Disktree, theme: &Theme) -> Div {
             });
     }
     let tree = app.tree();
-    let bytes = tree.map_or(app.progress.bytes, |node| node.bytes);
-    let files = tree.map_or(app.progress.files, |node| node.files);
-    let dirs = tree.map_or(app.progress.dirs, |node| u64::from(node.dirs));
+    let bytes = tree.map_or(app.progress.bytes, Node::bytes);
+    let files = tree.map_or(app.progress.files, Node::files);
+    let dirs = tree.map_or(app.progress.dirs, |node| u64::from(node.dirs()));
     let errors = app.progress.errors;
     div()
         .flex()
@@ -2057,7 +2057,7 @@ fn selection_section(
                 .child("Point at a tile or select one with the arrows"),
         );
     };
-    let root_value = app.tree().map_or(0, |tree| tree.bytes);
+    let root_value = app.tree().map_or(0, Node::bytes);
 
     let identity =
         div()
@@ -2073,11 +2073,9 @@ fn selection_section(
                     .gap(space::SM)
                     .min_w_0()
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(space::XS)
-                            .h(text::HEADING)
-                            .bg(palette::category_accent(theme, node.category)),
+                        div().flex_shrink_0().w(space::XS).h(text::HEADING).bg(
+                            palette::category_accent(theme, node.category()),
+                        ),
                     )
                     .child(
                         div()
@@ -2087,7 +2085,7 @@ fn selection_section(
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(node.name.to_string()),
+                            .child(node.name().to_owned()),
                     ),
             )
             .child(
@@ -2124,15 +2122,15 @@ fn selection_section(
             cx,
         ));
     }
-    if node.read_error {
+    if node.read_error() {
         chips.push(widgets::chip("Partly unreadable", theme.warning, cx));
     }
 
     let (number, unit) = match app.options.metric {
-        Metric::Bytes => widgets::split_size(&human_bytes(node.bytes)),
-        Metric::Files => (widgets::human_count(node.files), "files".into()),
+        Metric::Bytes => widgets::split_size(&human_bytes(node.bytes())),
+        Metric::Files => (widgets::human_count(node.files()), "files".into()),
     };
-    let share = node.bytes as f32 / root_value.max(1) as f32;
+    let share = node.bytes() as f32 / root_value.max(1) as f32;
     let measure = div()
         .flex()
         .flex_col()
@@ -2184,10 +2182,14 @@ fn selection_section(
             cx,
         )
     } else {
-        let kind = node.reclaim.map_or_else(
-            || node.category.label().to_string(),
+        let kind = node.reclaim().map_or_else(
+            || node.category().label().to_string(),
             |reason| {
-                format!("{} \u{00b7} {}", node.category.label(), reason.label())
+                format!(
+                    "{} \u{00b7} {}",
+                    node.category().label(),
+                    reason.label()
+                )
             },
         );
         widgets::figure("Kind", kind, theme.bright, cx)
@@ -2203,13 +2205,13 @@ fn selection_section(
                 .gap(space::SM)
                 .child(div().flex_1().min_w_0().child(widgets::figure(
                     "Of scan",
-                    widgets::percent(node.bytes, root_value),
+                    widgets::percent(node.bytes(), root_value),
                     theme.bright,
                     cx,
                 )))
                 .child(div().flex_1().min_w_0().child(widgets::figure(
                     "Files",
-                    widgets::human_count(node.files),
+                    widgets::human_count(node.files()),
                     theme.bright,
                     cx,
                 ))),
@@ -2221,7 +2223,7 @@ fn selection_section(
                 .gap(space::SM)
                 .child(div().flex_1().min_w_0().child(widgets::figure(
                     "Last write",
-                    widgets::ago(crate::state::now_seconds(), node.modified),
+                    widgets::ago(crate::state::now_seconds(), node.modified()),
                     theme.bright,
                     cx,
                 )))
@@ -2275,7 +2277,7 @@ fn worth_section(
             continue;
         };
         let (title, detail) = insight_text(app, candidate);
-        let accent = palette::category_accent(theme, node.category);
+        let accent = palette::category_accent(theme, node.category());
         let active = selected.as_deref() == Some(candidate.crumbs.as_slice());
         let crumbs = candidate.crumbs.clone();
         section = section.child(
@@ -2351,7 +2353,7 @@ fn insight_text(app: &Disktree, candidate: &Candidate) -> (String, String) {
     let chain = tree
         .map_or_else(Vec::new, |tree| tree.resolve_chain(&candidate.crumbs));
     let names: Vec<&str> =
-        chain.iter().skip(1).map(|node| &*node.name).collect();
+        chain.iter().skip(1).map(|node| node.name()).collect();
     let tail = names[names.len().saturating_sub(2)..].join("/");
     match &candidate.finding {
         Finding::Reclaimable(reason) => (tail, reason.label().to_string()),
@@ -2415,7 +2417,7 @@ fn marked_section(
         let category = app
             .crumbs_for_path(&item.path)
             .and_then(|crumbs| app.node_at(&crumbs))
-            .map_or(Category::Other, |node| node.category);
+            .map_or(Category::Other, Node::category);
         let path = item.path.clone();
         section = section.child(
             div()
@@ -3420,7 +3422,7 @@ fn mark_row(
     theme: &Theme,
     cx: &Context<'_, Disktree>,
 ) -> Div {
-    let root_value = app.tree().map_or(0, |tree| tree.bytes);
+    let root_value = app.tree().map_or(0, Node::bytes);
     let path_text = app.display_path(&item.path);
     let color = if blocked.is_some() || covered {
         theme.secondary
@@ -4223,88 +4225,89 @@ fn node_card(
     let node = app.node_at(crumbs)?;
     let path = app.path_at(crumbs);
     let parent = crumbs[..crumbs.len().saturating_sub(1)].to_vec();
-    let parent_value = app.node_at(&parent).map_or(0, |node| node.bytes);
+    let parent_value = app.node_at(&parent).map_or(0, Node::bytes);
     let marked = path.as_deref().is_some_and(|path| app.marks.contains(path));
-    let hidden = node.name.starts_with('.');
+    let hidden = node.name().starts_with('.');
     let covered = marks_ancestor(app, path.as_deref());
 
-    let mut tip =
-        div()
-            .flex()
-            .flex_col()
-            .gap(space::XS)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(space::XS)
-                    .child(
-                        gpui_omarchy::icon(if node.is_dir() {
-                            gpui_omarchy::IconName::FolderOpen
-                        } else {
-                            gpui_omarchy::IconName::File
-                        })
-                        .size(icon::SM)
-                        .text_color(theme.secondary),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.bright)
-                            .child(node.name.to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(text::CAPTION)
-                    .text_color(theme.secondary)
-                    .child(path.as_deref().map_or_else(String::new, |path| {
+    let mut tip = div()
+        .flex()
+        .flex_col()
+        .gap(space::XS)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::XS)
+                .child(
+                    gpui_omarchy::icon(if node.is_dir() {
+                        gpui_omarchy::IconName::FolderOpen
+                    } else {
+                        gpui_omarchy::IconName::File
+                    })
+                    .size(icon::SM)
+                    .text_color(theme.secondary),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.bright)
+                        .child(node.name().to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .child(
+                    path.as_deref().map_or_else(String::new, |path| {
                         app.display_path(path)
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(space::SM)
-                    .child(
-                        div()
-                            .text_size(text::TITLE)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.bright)
-                            .child(human_bytes(node.bytes)),
-                    )
-                    .child(widgets::glyph_bar(
-                        node.bytes,
-                        parent_value.max(1),
-                        10,
-                        theme.secondary,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_size(text::CAPTION)
-                            .text_color(theme.secondary)
-                            .child(widgets::percent(node.bytes, parent_value)),
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .text_size(text::TITLE)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.bright)
+                        .child(human_bytes(node.bytes())),
+                )
+                .child(widgets::glyph_bar(
+                    node.bytes(),
+                    parent_value.max(1),
+                    10,
+                    theme.secondary,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(text::CAPTION)
+                        .text_color(theme.secondary)
+                        .child(widgets::percent(node.bytes(), parent_value)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .child(format!(
+                    "{} files · {} dirs · {} direct",
+                    widgets::human_count(node.files()),
+                    widgets::human_count(
+                        u64::from(node.dirs())
+                            .saturating_sub(u64::from(node.is_dir()))
                     ),
-            )
-            .child(
-                div()
-                    .text_size(text::CAPTION)
-                    .text_color(theme.secondary)
-                    .child(format!(
-                        "{} files · {} dirs · {} direct",
-                        widgets::human_count(node.files),
-                        widgets::human_count(
-                            u64::from(node.dirs)
-                                .saturating_sub(u64::from(node.is_dir()))
-                        ),
-                        human_bytes(node.own_bytes())
-                    )),
-            );
+                    human_bytes(node.own_bytes())
+                )),
+        );
 
     let mut badges = div().flex().flex_row().gap(space::XS).flex_wrap();
     match app.tile_freshness(crumbs) {

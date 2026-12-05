@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::{CacheDb, InvalidateReport};
 use crate::mounts::default_cache_db_path;
+use crate::snapshot::SnapshotStore;
 use crate::stream::{StreamItem, stream_walk};
 use crate::tree::TreeArena;
 use crate::types::{
@@ -88,6 +89,7 @@ mod storage_machine {
     use rustc_hash::FxHashMap;
 
     use crate::db::{CacheDb, normalize_path};
+    use crate::snapshot::SnapshotStore;
     use crate::tree::TreeArena;
     use crate::types::{ActiveStorageMode, FallbackReason};
 
@@ -98,6 +100,10 @@ mod storage_machine {
     pub enum State {
         Persistent {
             db: Arc<CacheDb>,
+            mem_cache: MemCache,
+        },
+        Snapshot {
+            store: Arc<SnapshotStore>,
             mem_cache: MemCache,
         },
         TempDb {
@@ -141,6 +147,20 @@ mod storage_machine {
                     reason,
                 }],
             ),
+            (
+                State::Snapshot { mem_cache, .. },
+                Event::StorageFailed(reason),
+            ) => (
+                State::InMemory {
+                    fallback_reason: Some(reason.clone()),
+                    mem_cache,
+                },
+                vec![Effect::EmitFallback {
+                    from: ActiveStorageMode::Snapshot,
+                    to: ActiveStorageMode::InMemory,
+                    reason,
+                }],
+            ),
             (State::TempDb { mem_cache, .. }, Event::StorageFailed(reason)) => {
                 (
                     State::InMemory {
@@ -178,6 +198,7 @@ mod storage_machine {
         pub const fn active_mode(&self) -> ActiveStorageMode {
             match self {
                 Self::Persistent { .. } => ActiveStorageMode::Persistent,
+                Self::Snapshot { .. } => ActiveStorageMode::Snapshot,
                 Self::TempDb { .. } => ActiveStorageMode::TempDb,
                 Self::InMemory { .. } => ActiveStorageMode::InMemory,
                 Self::Streaming => ActiveStorageMode::Streaming,
@@ -190,6 +211,7 @@ mod storage_machine {
                     fallback_reason, ..
                 } => fallback_reason.clone(),
                 Self::Persistent { .. }
+                | Self::Snapshot { .. }
                 | Self::TempDb { .. }
                 | Self::Streaming => None,
             }
@@ -200,13 +222,26 @@ mod storage_machine {
                 Self::Persistent { db, .. } | Self::TempDb { db, .. } => {
                     Some(Arc::clone(db))
                 }
-                Self::InMemory { .. } | Self::Streaming => None,
+                Self::Snapshot { .. }
+                | Self::InMemory { .. }
+                | Self::Streaming => None,
+            }
+        }
+
+        pub fn snapshot(&self) -> Option<Arc<SnapshotStore>> {
+            match self {
+                Self::Snapshot { store, .. } => Some(Arc::clone(store)),
+                Self::Persistent { .. }
+                | Self::TempDb { .. }
+                | Self::InMemory { .. }
+                | Self::Streaming => None,
             }
         }
 
         pub const fn mem_cache(&self) -> Option<&MemCache> {
             match self {
                 Self::Persistent { mem_cache, .. }
+                | Self::Snapshot { mem_cache, .. }
                 | Self::TempDb { mem_cache, .. }
                 | Self::InMemory { mem_cache, .. } => Some(mem_cache),
                 Self::Streaming => None,
@@ -216,6 +251,7 @@ mod storage_machine {
         pub const fn mem_cache_mut(&mut self) -> Option<&mut MemCache> {
             match self {
                 Self::Persistent { mem_cache, .. }
+                | Self::Snapshot { mem_cache, .. }
                 | Self::TempDb { mem_cache, .. }
                 | Self::InMemory { mem_cache, .. } => Some(mem_cache),
                 Self::Streaming => None,
@@ -243,12 +279,16 @@ mod storage_machine {
 use storage_machine::State as StorageState;
 
 impl StorageState {
-    fn open(mode: StorageMode, headroom: u64) -> io::Result<Self> {
+    fn open(
+        mode: StorageMode,
+        headroom: u64,
+        max_db_bytes: u64,
+    ) -> io::Result<Self> {
         let state = match mode {
             StorageMode::Auto => match default_cache_db_path() {
                 Some(path) => match CacheDb::open(path, headroom, false) {
                     Ok(db) => Self::Persistent {
-                        db: Arc::new(db),
+                        db: Arc::new(db.with_max_db_bytes(max_db_bytes)),
                         mem_cache: FxHashMap::default(),
                     },
                     Err(reason) => Self::InMemory {
@@ -269,7 +309,7 @@ impl StorageState {
             StorageMode::Persistent { path, strict } => {
                 match CacheDb::open(path, headroom, false) {
                     Ok(db) => Self::Persistent {
-                        db: Arc::new(db),
+                        db: Arc::new(db.with_max_db_bytes(max_db_bytes)),
                         mem_cache: FxHashMap::default(),
                     },
                     Err(reason) if strict => {
@@ -283,9 +323,26 @@ impl StorageState {
                     },
                 }
             }
+            StorageMode::Snapshot { path, strict } => {
+                match SnapshotStore::open(path, headroom, max_db_bytes) {
+                    Ok(store) => Self::Snapshot {
+                        store: Arc::new(store),
+                        mem_cache: FxHashMap::default(),
+                    },
+                    Err(reason) if strict => {
+                        return Err(io::Error::other(format!(
+                            "failed to open snapshot store in strict mode: {reason:?}"
+                        )));
+                    }
+                    Err(reason) => Self::InMemory {
+                        fallback_reason: Some(reason),
+                        mem_cache: FxHashMap::default(),
+                    },
+                }
+            }
             StorageMode::TempDb => match CacheDb::open_temp(headroom) {
                 Ok(db) => Self::TempDb {
-                    db: Arc::new(db),
+                    db: Arc::new(db.with_max_db_bytes(max_db_bytes)),
                     mem_cache: FxHashMap::default(),
                 },
                 Err(reason) => Self::InMemory {
@@ -321,8 +378,11 @@ impl Scanner {
         mode: StorageMode,
         default_policy: CachePolicy,
     ) -> io::Result<Self> {
-        let runtime =
-            StorageState::open(mode, default_policy.min_free_headroom)?;
+        let runtime = StorageState::open(
+            mode,
+            default_policy.min_free_headroom,
+            default_policy.max_db_bytes,
+        )?;
         Ok(Self {
             storage: Arc::new(Mutex::new(runtime)),
             default_policy,
@@ -388,12 +448,17 @@ impl Scanner {
         let completed_immediate: Arc<Mutex<FxHashMap<PathBuf, TreeArena>>> =
             Arc::new(Mutex::new(FxHashMap::default()));
 
-        let (db_opt, active_mode, fallback_reason) = {
+        let (db_opt, snap_opt, active_mode, fallback_reason) = {
             let guard = self
                 .storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.db(), guard.active_mode(), guard.fallback_reason())
+            (
+                guard.db(),
+                guard.snapshot(),
+                guard.active_mode(),
+                guard.fallback_reason(),
+            )
         };
 
         // 1. Instant cache check (sub-10ms fast path).
@@ -403,6 +468,7 @@ impl Scanner {
         {
             if let Some(cached) = self.try_load_cached(
                 db_opt.as_ref(),
+                snap_opt.as_ref(),
                 &host,
                 &canonical_root,
                 &options,
@@ -463,6 +529,7 @@ impl Scanner {
         {
             let storage = Arc::downgrade(&self.storage);
             let host = host.clone();
+            let prio_options = options.clone();
             let cancel = Arc::clone(&cancel);
             let pause_gate = Arc::clone(&pause_gate);
             let completed_immediate = Arc::clone(&completed_immediate);
@@ -474,7 +541,7 @@ impl Scanner {
                         &cmd_rx,
                         &storage,
                         &host,
-                        &options,
+                        &prio_options,
                         &cancel,
                         &pause_gate,
                         &completed_immediate,
@@ -592,15 +659,22 @@ impl Scanner {
         paths: &[PathBuf],
     ) -> io::Result<InvalidateReport> {
         let host_key = host.as_db_key();
-        let db_opt = {
+        let (db_opt, snap_opt) = {
             let mut guard = self
                 .storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.invalidate_memory(&host_key, paths);
-            guard.db()
+            (guard.db(), guard.snapshot())
         };
 
+        if let Some(snap) = snap_opt {
+            let removed = snap.invalidate(host, paths);
+            return Ok(InvalidateReport {
+                invalidated_dirs: u64::from(removed),
+                touched_ancestors: 0,
+            });
+        }
         let Some(db) = db_opt else {
             return Ok(InvalidateReport::default());
         };
@@ -624,14 +698,17 @@ impl Scanner {
         options: &ScanOptions,
         policy: &CachePolicy,
     ) -> Option<(Arc<TreeArena>, Freshness)> {
-        let db_opt = self
-            .storage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .db();
+        let (db_opt, snap_opt) = {
+            let guard = self
+                .storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.db(), guard.snapshot())
+        };
         let (tx, _rx) = mpsc::channel();
         let cached = self.try_load_cached(
             db_opt.as_ref(),
+            snap_opt.as_ref(),
             host,
             root,
             options,
@@ -652,7 +729,7 @@ impl Scanner {
         options: &ScanOptions,
         scanned_at: u64,
     ) {
-        let db_opt = {
+        let (db_opt, snap_opt) = {
             let mut guard = self
                 .storage
                 .lock()
@@ -667,18 +744,24 @@ impl Scanner {
                     ),
                 );
             }
-            guard.db()
+            (guard.db(), guard.snapshot())
         };
-        if let Some(db) = db_opt {
+        if db_opt.is_some() || snap_opt.is_some() {
             let storage = Arc::clone(&self.storage);
             let host = host.clone();
             let arena = Arc::clone(arena);
-            let options = *options;
+            let options = options.clone();
             let _ = thread::Builder::new()
                 .name("disktree-cache-write".into())
                 .spawn(move || {
-                    if let Err(reason) =
-                        db.store_subtree(&host, &arena, &options, scanned_at)
+                    if let Some(db) = db_opt
+                        && let Err(reason) = db
+                            .store_subtree(&host, &arena, &options, scanned_at)
+                    {
+                        downgrade_storage(&storage, reason);
+                    } else if let Some(snap) = snap_opt
+                        && let Err(reason) =
+                            snap.save(&host, &arena, &options, scanned_at)
                     {
                         downgrade_storage(&storage, reason);
                     }
@@ -686,13 +769,19 @@ impl Scanner {
         }
     }
 
-    /// Return diagnostic stats for the persistent/temp cache database.
+    /// Return diagnostic stats for the persistent/temp cache database or
+    /// compact snapshot store.
     pub fn cache_stats(&self) -> io::Result<CacheStats> {
-        let db_opt = self
-            .storage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .db();
+        let (db_opt, snap_opt) = {
+            let guard = self
+                .storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.db(), guard.snapshot())
+        };
+        if let Some(snap) = snap_opt {
+            return Ok(snap.stats());
+        }
         let Some(db) = db_opt else {
             return Ok(CacheStats::default());
         };
@@ -700,9 +789,9 @@ impl Scanner {
             .map_err(|reason| io::Error::other(format!("{reason:?}")))
     }
 
-    /// Clear all cached data from the DB and in-memory cache.
+    /// Clear all cached data from the DB/snapshot and in-memory cache.
     pub fn clear_cache(&self) -> io::Result<()> {
-        let db_opt = {
+        let (db_opt, snap_opt) = {
             let mut guard = self
                 .storage
                 .lock()
@@ -710,8 +799,11 @@ impl Scanner {
             if let Some(cache) = guard.mem_cache_mut() {
                 cache.clear();
             }
-            guard.db()
+            (guard.db(), guard.snapshot())
         };
+        if let Some(snap) = snap_opt {
+            snap.clear()?;
+        }
         if let Some(db) = db_opt {
             db.clear()
                 .map_err(|reason| io::Error::other(format!("{reason:?}")))?;
@@ -737,6 +829,7 @@ impl Scanner {
     fn try_load_cached(
         &self,
         db_opt: Option<&Arc<CacheDb>>,
+        snap_opt: Option<&Arc<SnapshotStore>>,
         host: &HostKey,
         canonical_root: &Path,
         options: &ScanOptions,
@@ -746,6 +839,18 @@ impl Scanner {
     ) -> Option<crate::db::CachedSubtree> {
         if let Some(db) = db_opt {
             match db.load_subtree(host, canonical_root, options, now, policy) {
+                Ok(found) => return found,
+                Err(reason) => {
+                    let from = downgrade_storage(&self.storage, reason.clone());
+                    let _ = event_tx.send(ScanEvent::StorageFallback {
+                        from,
+                        to: ActiveStorageMode::InMemory,
+                        reason,
+                    });
+                }
+            }
+        } else if let Some(snap) = snap_opt {
+            match snap.load(host, canonical_root, options, now, policy) {
                 Ok(found) => return found,
                 Err(reason) => {
                     let from = downgrade_storage(&self.storage, reason.clone());
@@ -898,14 +1003,21 @@ impl ScanSession {
         paths: &[PathBuf],
     ) -> io::Result<InvalidateReport> {
         let host_key = self.host.as_db_key();
-        let db_opt = {
+        let (db_opt, snap_opt) = {
             let mut guard = self
                 .storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.invalidate_memory(&host_key, paths);
-            guard.db()
+            (guard.db(), guard.snapshot())
         };
+        if let Some(snap) = snap_opt {
+            let removed = snap.invalidate(&self.host, paths);
+            return Ok(InvalidateReport {
+                invalidated_dirs: u64::from(removed),
+                touched_ancestors: 0,
+            });
+        }
         let Some(db) = db_opt else {
             return Ok(InvalidateReport::default());
         };
@@ -1039,11 +1151,15 @@ fn run_background_walk(
     // in `scan-cache.redb` and skipped on the next resume.
     let (cp_tx, cp_rx) = mpsc::channel::<(PathBuf, usize, Arc<TreeArena>)>();
     // Only checkpoint completed subtrees during the walk when a cache DB is
-    // active (in-memory/one-shot runs avoid double-materializing depth-1 dirs).
-    let checkpoint_worker = if db_opt.is_some() {
+    // active and disk spill is off (when `--spill` is enabled, mid-walk
+    // checkpoint extraction would pull Stage 1 spilled leaf chunks back into
+    // unbounded RAM under the global arena mutex).
+    let checkpoint_worker = if db_opt.is_some()
+        && matches!(options.spill, crate::spill::SpillPolicy::Off)
+    {
         let storage = Arc::clone(storage);
         let host = host.clone();
-        let options = *options;
+        let options = options.clone();
         let event_tx = event_tx.clone();
         thread::Builder::new()
             .name("disktree-checkpoint".into())
@@ -1126,7 +1242,15 @@ fn run_background_walk(
         fallback_reason,
     }));
 
-    persist_arena(storage, host, &arena, options, outcome.scanned_at, event_tx);
+    persist_arena(
+        storage,
+        host,
+        &arena,
+        options,
+        outcome.scanned_at,
+        true,
+        event_tx,
+    );
     let _ = event_tx.send(ScanEvent::Finished);
 }
 
@@ -1190,6 +1314,7 @@ fn run_priority_loop(
                                 &arena,
                                 options,
                                 outcome.scanned_at,
+                                false,
                                 event_tx,
                             );
                             completed_immediate
@@ -1309,15 +1434,17 @@ fn run_checkpoint_writer(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "persistence context")]
 fn persist_arena(
     storage: &Arc<Mutex<StorageState>>,
     host: &HostKey,
     arena: &Arc<TreeArena>,
     options: &ScanOptions,
     scanned_at: u64,
+    is_full_root: bool,
     event_tx: &Sender<ScanEvent>,
 ) {
-    let db_opt = {
+    let (db_opt, snap_opt) = {
         let mut guard = storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1327,11 +1454,21 @@ fn persist_arena(
                 (Arc::clone(arena), scanned_at, options.cache_topology_mask()),
             );
         }
-        guard.db()
+        (guard.db(), guard.snapshot())
     };
 
     if let Some(db) = db_opt
         && let Err(reason) = db.store_subtree(host, arena, options, scanned_at)
+    {
+        let from = downgrade_storage(storage, reason.clone());
+        let _ = event_tx.send(ScanEvent::StorageFallback {
+            from,
+            to: ActiveStorageMode::InMemory,
+            reason,
+        });
+    } else if is_full_root
+        && let Some(snap) = snap_opt
+        && let Err(reason) = snap.save(host, arena, options, scanned_at)
     {
         let from = downgrade_storage(storage, reason.clone());
         let _ = event_tx.send(ScanEvent::StorageFallback {
