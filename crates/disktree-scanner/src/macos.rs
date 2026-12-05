@@ -83,6 +83,18 @@ unsafe extern "C" {
         attr_buf_size: usize,
         options: u64,
     ) -> c_int;
+
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+}
+
+/// Ask macOS libmalloc to release unused magazines and large-cache pages back
+/// to the kernel after dropping temporary walk buffers.
+pub(crate) fn release_unused_memory() {
+    // SAFETY: Passing NULL for `zone` and `0` for `goal` instructs libmalloc
+    // to purge free pages from all zones. Thread-safe and advisory.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
 }
 
 thread_local! {

@@ -2,25 +2,23 @@
 //!
 //! `disktree-scanner` owns parallel traversal, platform fast paths
 //! (`getattrlistbulk` on macOS, `GetFileInformationByHandleEx` + NTFS MFT on
-//! Windows), compact arena storage, Protobuf caching, and stale-while-revalidate
-//! (SWR) sessions. This module projects `TreeArena` snapshots into classified
-//! [`Node`] trees for the treemap and exposes [`ScanHandle`] for UI polling.
+//! Windows), compact arena storage, and stale-while-revalidate (SWR)
+//! sessions. This module wraps `TreeArena` snapshots directly in classified [`Tree`] views for the treemap without
+//! copying into a second tree, and exposes [`ScanHandle`] for UI polling.
 
 use std::io;
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use disktree_scanner::{
-    CachePolicy, DirTallyHook, Freshness, HostKey, NodeFlags, NodeId,
-    NodeKind as ScannerKind, ScanEvent, ScanSession, Scanner, SkipOracle,
-    TreeArena, WalkConfig, WalkProgress, walk::walk_parallel,
+    CachePolicy, DirTallyHook, Freshness, HostKey, ScanEvent, ScanSession,
+    Scanner, SkipOracle, TreeArena, WalkConfig, WalkProgress,
+    walk::walk_parallel,
 };
-use rustc_hash::FxHashMap;
 
-use crate::tree::{Metric, Node, NodeKind, Seen, aggregate, aggregate_deduped};
+use crate::tree::{Metric, Tree};
 
 /// How a scan measures and filters the tree.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -205,13 +203,10 @@ impl ScanProgress {
 /// Incremental outcome emitted by [`ScanHandle::poll_update`].
 #[derive(Debug)]
 pub enum ScanUpdate {
-    /// Immediate snapshot served from the cache DB (`Fresh`, `Stale`, or
-    /// `Partial`). If `freshness` is `Fresh`, no further walk will run.
-    Cached {
-        arena: Arc<TreeArena>,
-        node: Node,
-        freshness: Freshness,
-    },
+    /// Immediate snapshot served from the cache DB or snapshot store (`Fresh`,
+    /// `Stale`, or `Partial`). If `freshness` is `Fresh`, no further walk will
+    /// run.
+    Cached { tree: Tree, freshness: Freshness },
     /// A directory has started actively walking during a refresh.
     SubtreeUpdating { path: PathBuf },
     /// A prioritized subtree finished scanning while background revalidation
@@ -221,7 +216,7 @@ pub enum ScanUpdate {
         arena: Arc<TreeArena>,
     },
     /// Completed live scan (all subtrees up to date and persisted to cache).
-    Live { arena: Arc<TreeArena>, node: Node },
+    Live { tree: Tree },
     /// Non-fatal or fatal scan error.
     Error(io::Error),
     /// Background revalidation finished without a new snapshot (e.g. fresh
@@ -425,8 +420,8 @@ impl ScanHandle {
                         if matches!(snap.freshness, Freshness::Partial { .. }) {
                             continue;
                         }
-                        let node = arena_to_node(
-                            &snap.arena,
+                        let tree = Tree::from_arena(
+                            snap.arena,
                             self.options.apparent_size,
                             self.options.include_hidden,
                             self.options.dedup_hardlinks,
@@ -434,17 +429,13 @@ impl ScanHandle {
                         );
                         if matches!(snap.freshness, Freshness::Live { .. }) {
                             self.progress.finish();
-                            return Some(ScanUpdate::Live {
-                                arena: snap.arena,
-                                node,
-                            });
+                            return Some(ScanUpdate::Live { tree });
                         }
                         if matches!(snap.freshness, Freshness::Fresh { .. }) {
                             self.progress.finish();
                         }
                         return Some(ScanUpdate::Cached {
-                            arena: snap.arena,
-                            node,
+                            tree,
                             freshness: snap.freshness,
                         });
                     }
@@ -477,16 +468,15 @@ impl ScanHandle {
             },
             ScanBackend::OneShot(receiver) => match receiver.try_recv() {
                 Ok(Ok(arena)) => {
-                    let arena = Arc::new(arena);
-                    let node = arena_to_node(
-                        &arena,
+                    let tree = Tree::from_arena(
+                        Arc::new(arena),
                         self.options.apparent_size,
                         self.options.include_hidden,
                         self.options.dedup_hardlinks,
                         self.options.metric,
                     );
                     self.progress.finish();
-                    Some(ScanUpdate::Live { arena, node })
+                    Some(ScanUpdate::Live { tree })
                 }
                 Ok(Err(error)) => {
                     self.progress.finish();
@@ -504,14 +494,13 @@ impl ScanHandle {
     }
 
     /// Take the finished tree, if the walk is done (simple blocking/test API).
-    pub fn poll(&self) -> Option<io::Result<Node>> {
+    pub fn poll(&self) -> Option<io::Result<Tree>> {
         match self.poll_update()? {
-            ScanUpdate::Live { node, .. }
+            ScanUpdate::Live { tree }
             | ScanUpdate::Cached {
-                node,
+                tree,
                 freshness: Freshness::Fresh { .. },
-                ..
-            } => Some(Ok(node)),
+            } => Some(Ok(tree)),
             ScanUpdate::Cached { .. }
             | ScanUpdate::SubtreeUpdating { .. }
             | ScanUpdate::SubtreeRefreshed { .. } => None,
@@ -523,175 +512,24 @@ impl ScanHandle {
     }
 }
 
-/// Project a compact [`TreeArena`] into a classified, aggregated [`Node`]
-/// tree for the GPUI treemap and insights engine.
-///
-/// Because `TreeArena` stores both `allocated_bytes` and `apparent_bytes`,
-/// hidden flags, and multi-link identities, toggling `apparent_size` or
-/// `include_hidden` re-projects instantaneously without touching disk.
+/// Clone `arena` and stamp every directory with `scanned_at` for SWR cache
+/// persistence (used when saving completed remote SSH scans to the local cache).
 #[must_use]
-pub fn arena_to_node(
-    arena: &TreeArena,
-    apparent_size: bool,
-    include_hidden: bool,
-    dedup_hardlinks: bool,
-    metric: Metric,
-) -> Node {
-    let mut link_map: FxHashMap<NodeId, (u64, NonZeroU64)> =
-        FxHashMap::default();
-    if dedup_hardlinks && !arena.hardlinks().is_empty() {
-        link_map.reserve(arena.hardlinks().len());
-        for link in arena.hardlinks() {
-            if let Some(ino) = NonZeroU64::new(link.ino) {
-                link_map.insert(link.node, (link.dev, ino));
-            }
-        }
-    }
-    let mut root = build_node(
-        arena,
-        arena.root(),
-        apparent_size,
-        include_hidden,
-        &link_map,
-        true,
-    );
-    if dedup_hardlinks {
-        aggregate_deduped(&mut root, metric, &Seen::new());
-    } else {
-        aggregate(&mut root, metric);
-    }
-    crate::classify::classify(&mut root);
-    root
-}
-
-fn build_node(
-    arena: &TreeArena,
-    id: NodeId,
-    apparent_size: bool,
-    include_hidden: bool,
-    link_map: &FxHashMap<NodeId, (u64, NonZeroU64)>,
-    is_root: bool,
-) -> Node {
-    let an = arena.node(id);
-    let name: Box<str> = arena.name(id).into();
-    let kind = match an.kind() {
-        ScannerKind::Directory => NodeKind::Directory,
-        ScannerKind::File => NodeKind::File,
-        ScannerKind::Symlink => NodeKind::Symlink,
-        ScannerKind::Other => NodeKind::Other,
-    };
-    if kind == NodeKind::Directory {
-        let mut children = Vec::new();
-        for child_id in arena.children(id) {
-            let child = arena.node(child_id);
-            if !include_hidden && child.flags.has(NodeFlags::HIDDEN) {
-                continue;
-            }
-            children.push(build_node(
-                arena,
-                child_id,
-                apparent_size,
-                include_hidden,
-                link_map,
-                false,
-            ));
-        }
-        let mut node = Node::directory(name);
-        node.read_error = an.read_error();
-        node.modified = an.modified;
-        node.children = children;
-        let _ = is_root;
-        node
-    } else {
-        let bytes = if apparent_size {
-            an.apparent_bytes
-        } else {
-            an.allocated_bytes
-        };
-        let mut node = Node::entry(name, kind, bytes);
-        node.modified = an.modified;
-        node.read_error = an.read_error();
-        node.inode = link_map.get(&id).copied();
-        node
-    }
-}
-
-/// Convert a [`Node`] tree back into a [`TreeArena`] (used when widening from
-/// a pre-built tree or in tests).
-#[must_use]
-pub fn node_to_arena(root_path: PathBuf, root: &Node) -> TreeArena {
-    node_to_arena_at(root_path, root, 0)
-}
-
-/// Convert a [`Node`] tree into a [`TreeArena`] and stamp every directory with
-/// `scanned_at` (used when persisting completed remote SSH scans to SWR cache).
-#[must_use]
-pub fn node_to_arena_at(
-    root_path: PathBuf,
-    root: &Node,
-    scanned_at: u64,
-) -> TreeArena {
-    let mut arena = TreeArena::new(root_path, root.name.as_ref());
-    let root_id = arena.root();
-    copy_node_into_arena(&mut arena, root_id, root, scanned_at);
-    arena.aggregate(true, true);
+pub fn stamp_arena_at(arena: &TreeArena, scanned_at: u64) -> TreeArena {
+    let mut cloned = arena.clone();
     if scanned_at > 0 {
-        arena.refresh_statuses(scanned_at, 1);
+        cloned.stamp_all_fresh(scanned_at);
     }
-    arena
-}
-
-fn copy_node_into_arena(
-    arena: &mut TreeArena,
-    parent: NodeId,
-    node: &Node,
-    scanned_at: u64,
-) {
-    {
-        let target = arena.node_mut(parent);
-        target.modified = node.modified;
-        target.scanned_at = scanned_at;
-        target.flags.set(NodeFlags::READ_ERROR, node.read_error);
-        target
-            .flags
-            .set(NodeFlags::HIDDEN, node.name.starts_with('.'));
-    }
-    for child in &node.children {
-        let kind = match child.kind {
-            NodeKind::Directory => ScannerKind::Directory,
-            NodeKind::File => ScannerKind::File,
-            NodeKind::Symlink => ScannerKind::Symlink,
-            NodeKind::Other => ScannerKind::Other,
-        };
-        let mut flags = NodeFlags::new(kind);
-        flags.set(NodeFlags::READ_ERROR, child.read_error);
-        flags.set(NodeFlags::HIDDEN, child.name.starts_with('.'));
-        let bytes = if kind == ScannerKind::Directory {
-            0
-        } else {
-            child.bytes
-        };
-        let id = arena.add_child(
-            parent,
-            child.name.as_ref(),
-            kind,
-            bytes,
-            bytes,
-            child.modified,
-            flags,
-        );
-        if let Some((dev, ino)) = child.inode {
-            arena.record_hardlink(id, dev, ino.get());
-        }
-        if kind == ScannerKind::Directory {
-            copy_node_into_arena(arena, id, child, scanned_at);
-        }
-    }
+    cloned
 }
 
 /// Scan `root` synchronously via `disktree-scanner` and return a classified
-/// [`Node`] tree.
-pub fn scan(root: &Path, options: ScanOptions) -> io::Result<Node> {
+/// [`Tree`] backed directly by the compact `TreeArena`.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "preserves the public synchronous scan(root, ScanOptions) signature"
+)]
+pub fn scan(root: &Path, options: ScanOptions) -> io::Result<Tree> {
     let scanner_opts = options.to_scanner();
     let outcome = walk_parallel(
         root,
@@ -706,8 +544,8 @@ pub fn scan(root: &Path, options: ScanOptions) -> io::Result<Node> {
             on_dir_complete: None,
         },
     )?;
-    Ok(arena_to_node(
-        &outcome.arena,
+    Ok(Tree::from_arena(
+        Arc::new(outcome.arena),
         options.apparent_size,
         options.include_hidden,
         options.dedup_hardlinks,
@@ -728,7 +566,9 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn scan_dir(path: &Path, options: &ScanOptions) -> Node {
+    use crate::tree::{Draft, NodeKind};
+
+    fn scan_dir(path: &Path, options: &ScanOptions) -> Tree {
         scan(path, *options).expect("scan succeeds")
     }
 
@@ -748,13 +588,14 @@ mod tests {
         fs::write(temp.path().join("a/b/two.txt"), b"123").expect("write");
 
         let tree = scan_dir(temp.path(), &apparent());
-        assert_eq!(tree.bytes, 18);
-        assert_eq!(tree.files, 3);
-        assert_eq!(tree.dirs, 3);
-        let a = tree.child_named("a").expect("a");
-        assert_eq!(a.bytes, 13);
-        assert_eq!(a.files, 2);
-        assert_eq!(a.dirs, 2);
+        let root = tree.root();
+        assert_eq!(root.bytes(), 18);
+        assert_eq!(root.files(), 3);
+        assert_eq!(root.dirs(), 3);
+        let a = root.child_named("a").expect("a");
+        assert_eq!(a.bytes(), 13);
+        assert_eq!(a.files(), 2);
+        assert_eq!(a.dirs(), 2);
     }
 
     #[test]
@@ -766,9 +607,10 @@ mod tests {
             .expect("write");
 
         let tree = scan_dir(temp.path(), &apparent());
-        assert_eq!(tree.own_bytes(), 40);
-        assert_eq!(tree.own_files(), 1);
-        assert_eq!(tree.bytes, 100);
+        let root = tree.root();
+        assert_eq!(root.own_bytes(), 40);
+        assert_eq!(root.own_files(), 1);
+        assert_eq!(root.bytes(), 100);
     }
 
     #[test]
@@ -779,8 +621,9 @@ mod tests {
         fs::write(temp.path().join("medium"), [0_u8; 100]).expect("write");
 
         let tree = scan_dir(temp.path(), &apparent());
+        let root = tree.root();
         let names: Vec<&str> =
-            tree.children.iter().map(|c| c.name.as_ref()).collect();
+            root.children().map(crate::tree::Node::name).collect();
         assert_eq!(names, ["huge", "medium", "small"]);
     }
 
@@ -801,8 +644,10 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(tree.children[0].name.as_ref(), "many");
-        assert_eq!(tree.children[1].name.as_ref(), "big");
+        let root = tree.root();
+        let names: Vec<&str> =
+            root.children().map(crate::tree::Node::name).collect();
+        assert_eq!(names, ["many", "big"]);
     }
 
     #[test]
@@ -814,8 +659,8 @@ mod tests {
             .expect("hard_link");
 
         let deduped = scan_dir(temp.path(), &apparent());
-        assert_eq!(deduped.bytes, 4096);
-        assert_eq!(deduped.files, 2);
+        assert_eq!(deduped.root().bytes(), 4096);
+        assert_eq!(deduped.root().files(), 2);
 
         let raw = scan_dir(
             temp.path(),
@@ -824,7 +669,7 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(raw.bytes, 8192);
+        assert_eq!(raw.root().bytes(), 8192);
     }
 
     #[test]
@@ -835,8 +680,8 @@ mod tests {
         fs::write(temp.path().join("visible"), [0_u8; 50]).expect("write");
 
         let with_hidden = scan_dir(temp.path(), &apparent());
-        assert_eq!(with_hidden.bytes, 550);
-        assert!(with_hidden.child_named(".cache").is_some());
+        assert_eq!(with_hidden.root().bytes(), 550);
+        assert!(with_hidden.root().child_named(".cache").is_some());
 
         let without_hidden = scan_dir(
             temp.path(),
@@ -845,8 +690,8 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(without_hidden.bytes, 50);
-        assert!(without_hidden.child_named(".cache").is_none());
+        assert_eq!(without_hidden.root().bytes(), 50);
+        assert!(without_hidden.root().child_named(".cache").is_none());
     }
 
     #[test]
@@ -866,8 +711,8 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(shallow.bytes, 30);
-        assert_eq!(shallow.files, 2);
+        assert_eq!(shallow.root().bytes(), 30);
+        assert_eq!(shallow.root().files(), 2);
     }
 
     #[cfg(unix)]
@@ -882,9 +727,9 @@ mod tests {
         symlink(outside.path(), temp.path().join("escape")).expect("symlink");
 
         let safe = scan_dir(temp.path(), &apparent());
-        assert!(safe.bytes < 10_000, "symlink target was counted");
-        let link = safe.child_named("escape").expect("link");
-        assert_eq!(link.kind, NodeKind::Symlink);
+        assert!(safe.root().bytes() < 10_000, "symlink target was counted");
+        let link = safe.root().child_named("escape").expect("link");
+        assert_eq!(link.kind(), NodeKind::Symlink);
 
         let followed = scan_dir(
             temp.path(),
@@ -894,7 +739,7 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(followed.bytes, 10_000);
+        assert_eq!(followed.root().bytes(), 10_000);
     }
 
     #[cfg(unix)]
@@ -914,7 +759,7 @@ mod tests {
                 ..apparent()
             },
         );
-        assert_eq!(tree.bytes, 100);
+        assert_eq!(tree.root().bytes(), 100);
     }
 
     #[cfg(unix)]
@@ -937,8 +782,9 @@ mod tests {
         file.sync_all().expect("sync");
         drop(file);
         let tree = scan_dir(temp.path(), &ScanOptions::default());
-        assert!(tree.bytes >= 100_000, "{}", tree.bytes);
-        assert_eq!(tree.bytes % 512, 0, "{}", tree.bytes);
+        let bytes = tree.root().bytes();
+        assert!(bytes >= 100_000, "{bytes}");
+        assert_eq!(bytes % 512, 0, "{bytes}");
     }
 
     #[cfg(unix)]
@@ -961,8 +807,13 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))
             .expect("restore");
 
-        assert_eq!(tree.bytes, 5);
-        assert!(tree.child_named("locked").expect("locked").read_error);
+        assert_eq!(tree.root().bytes(), 5);
+        assert!(
+            tree.root()
+                .child_named("locked")
+                .expect("locked")
+                .read_error()
+        );
     }
 
     #[test]
@@ -1034,12 +885,12 @@ mod tests {
         let live = updates
             .into_iter()
             .find_map(|u| match u {
-                ScanUpdate::Live { node, .. } => Some(node),
+                ScanUpdate::Live { tree } => Some(tree),
                 _ => None,
             })
             .expect("complete live tree");
-        assert!(live.child_named("big.bin").is_some());
-        assert_eq!(live.bytes, 50_500);
+        assert!(live.root().child_named("big.bin").is_some());
+        assert_eq!(live.root().bytes(), 50_500);
     }
 
     #[test]
@@ -1055,7 +906,7 @@ mod tests {
             }
             thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert_eq!(tree.bytes, 125);
+        assert_eq!(tree.root().bytes(), 125);
         let snap = handle.progress.snapshot();
         assert!(snap.finished);
         assert_eq!(snap.files, 2);
@@ -1106,38 +957,61 @@ mod tests {
             }
             thread::sleep(std::time::Duration::from_millis(5));
         };
-        let reused = tree.child_named("inner").expect("inner");
-        assert_eq!(reused.bytes, 200, "b.bin was never read");
-        assert_eq!(reused.files, 1);
-        assert_eq!(tree.bytes, 250);
+        let reused = tree.root().child_named("inner").expect("inner");
+        assert_eq!(reused.bytes(), 200, "b.bin was never read");
+        assert_eq!(reused.files(), 1);
+        assert_eq!(tree.root().bytes(), 250);
     }
 
     #[test]
-    fn node_to_arena_roundtrips_remote_trees_for_swr_cache() {
-        let mut root = Node::directory("dev-home");
+    fn stamp_arena_roundtrips_remote_trees_for_swr_cache() {
+        let mut root = Draft::directory("dev-home");
         root.modified = 1_700_000_000;
-        let mut sub = Node::directory(".cache");
+        let mut sub = Draft::directory(".cache");
         sub.read_error = true;
         sub.children
-            .push(Node::entry("blob.bin", NodeKind::File, 4096));
+            .push(Draft::entry("blob.bin", NodeKind::File, 4096));
         root.children.push(sub);
         root.children
-            .push(Node::entry("readme.md", NodeKind::File, 512));
-        aggregate(&mut root, Metric::Bytes);
+            .push(Draft::entry("readme.md", NodeKind::File, 512));
+        let tree = Tree::from_draft_with(
+            &root,
+            PathBuf::from("/home/dev"),
+            Metric::Bytes,
+            true,
+        );
 
-        let arena =
-            node_to_arena_at(PathBuf::from("/home/dev"), &root, 1_700_000_123);
-        let roundtrip = arena_to_node(&arena, false, true, true, Metric::Bytes);
-        assert_eq!(roundtrip.bytes, 4608);
-        assert_eq!(roundtrip.files, 2);
-        let cache = roundtrip.child_named(".cache").expect(".cache");
-        assert!(cache.read_error);
-        assert_eq!(cache.bytes, 4096);
+        let stamped = Arc::new(stamp_arena_at(tree.arena(), 1_700_000_123));
+        assert_eq!(
+            stamped.node(stamped.root()).status(),
+            disktree_scanner::SubtreeStatus::Fresh {
+                scanned_at: 1_700_000_123
+            }
+        );
+        let cache_id = stamped.find_relative([".cache"]).expect(".cache");
+        assert_eq!(
+            stamped.node(cache_id).status(),
+            disktree_scanner::SubtreeStatus::Fresh {
+                scanned_at: 1_700_000_123
+            }
+        );
+        let roundtrip = Tree::from_arena(
+            Arc::clone(&stamped),
+            false,
+            true,
+            true,
+            Metric::Bytes,
+        );
+        assert_eq!(roundtrip.root().bytes(), 4608);
+        assert_eq!(roundtrip.root().files(), 2);
+        let cache = roundtrip.root().child_named(".cache").expect(".cache");
+        assert!(cache.read_error());
+        assert_eq!(cache.bytes(), 4096);
 
         let without_hidden =
-            arena_to_node(&arena, false, false, true, Metric::Bytes);
-        assert_eq!(without_hidden.bytes, 512);
-        assert!(without_hidden.child_named(".cache").is_none());
+            Tree::from_arena(stamped, false, false, true, Metric::Bytes);
+        assert_eq!(without_hidden.root().bytes(), 512);
+        assert!(without_hidden.root().child_named(".cache").is_none());
     }
 
     #[test]
@@ -1147,17 +1021,18 @@ mod tests {
         let root = crate::space::volume_root_for(&home).expect("a volume root");
         let started = std::time::Instant::now();
         let tree = scan(&root, ScanOptions::default()).expect("scan");
+        let root_node = tree.root();
         println!("root {} in {:.1?}", root.display(), started.elapsed());
         println!(
             "total {} files {}",
-            crate::size::human_bytes(tree.bytes),
-            tree.files
+            crate::size::human_bytes(root_node.bytes()),
+            root_node.files()
         );
-        for child in tree.children.iter().take(14) {
+        for child in root_node.children().take(14) {
             println!(
                 "  {:>10}  {}",
-                crate::size::human_bytes(child.bytes),
-                child.name
+                crate::size::human_bytes(child.bytes()),
+                child.name()
             );
         }
     }

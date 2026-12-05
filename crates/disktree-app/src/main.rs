@@ -118,13 +118,14 @@ fn run() -> Result<()> {
         loop {
             if let Some(result) = scan.poll() {
                 let snapshot = result?;
+                let root_node = snapshot.tree.root();
                 println!(
                     "{}:{} — {} bytes, {} files, {} directories",
                     host,
                     snapshot.header.root.display(),
-                    snapshot.tree.bytes,
-                    snapshot.tree.files,
-                    snapshot.tree.dirs
+                    root_node.bytes(),
+                    root_node.files(),
+                    root_node.dirs()
                 );
                 return Ok(());
             }

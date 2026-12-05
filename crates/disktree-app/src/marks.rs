@@ -84,7 +84,7 @@ impl Marks {
     pub fn refresh(
         &mut self,
         root_path: &Path,
-        root: &Node,
+        root: Node<'_>,
         _metric: Metric,
         style: PathStyle,
     ) {
@@ -92,7 +92,7 @@ impl Marks {
         for item in &self.items {
             match find(root_path, root, &item.path, style) {
                 Some(node) => resolved.push(Target {
-                    bytes: node.bytes,
+                    bytes: node.bytes(),
                     is_dir: node.is_dir(),
                     hidden: is_hidden(&item.path, style),
                     path: item.path.clone(),
@@ -113,16 +113,13 @@ impl Marks {
 /// platform's separator cannot confuse it.
 pub fn find<'a>(
     root_path: &Path,
-    root: &'a Node,
+    root: Node<'a>,
     path: &Path,
     style: PathStyle,
-) -> Option<&'a Node> {
+) -> Option<Node<'a>> {
     let mut node = root;
     for name in style.relative(root_path, path)? {
-        node = node
-            .children
-            .iter()
-            .find(|child| child.name.as_ref() == name)?;
+        node = node.child_named(&name)?;
     }
     Some(node)
 }
@@ -158,23 +155,22 @@ pub fn display_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use disktree_core::tree::{NodeKind, aggregate};
+    use disktree_core::tree::{Draft, NodeKind, Tree};
     use std::path::PathBuf;
 
     const NATIVE: PathStyle = PathStyle::Native;
 
-    fn file(name: &str, bytes: u64) -> Node {
-        Node::entry(name, NodeKind::File, bytes)
+    fn file(name: &str, bytes: u64) -> Draft {
+        Draft::entry(name, NodeKind::File, bytes)
     }
 
-    fn tree() -> Node {
-        let mut root = Node::directory("home");
-        let mut cache = Node::directory(".cache");
+    fn tree() -> Tree {
+        let mut root = Draft::directory("home");
+        let mut cache = Draft::directory(".cache");
         cache.children.push(file("blob.bin", 900));
         root.children.push(cache);
         root.children.push(file("notes.bin", 100));
-        aggregate(&mut root, Metric::Bytes);
-        root
+        Tree::from_draft(&root, Metric::Bytes)
     }
 
     fn target(path: &str, bytes: u64) -> Target {
@@ -213,7 +209,7 @@ mod tests {
         marks.toggle(target("/home/tobi/.cache", 0));
         marks.toggle(target("/home/tobi/gone", 500));
 
-        marks.refresh(root_path, &root, Metric::Bytes, NATIVE);
+        marks.refresh(root_path, root.root(), Metric::Bytes, NATIVE);
         assert_eq!(marks.items()[0].bytes, 900);
         assert!(marks.items()[0].is_dir);
         assert!(marks.items()[0].hidden, "the .cache mark is hidden");
@@ -222,11 +218,12 @@ mod tests {
 
     #[test]
     fn find_matches_whole_components_only() {
-        let root = tree();
+        let tree = tree();
+        let root = tree.root();
         assert!(
             find(
                 Path::new("/home/tobi"),
-                &root,
+                root,
                 Path::new("/home/tobi/.cache"),
                 NATIVE
             )
@@ -235,7 +232,7 @@ mod tests {
         assert!(
             find(
                 Path::new("/home/tobi"),
-                &root,
+                root,
                 Path::new("/home/tobi/.cache/blob.bin"),
                 NATIVE
             )
@@ -244,7 +241,7 @@ mod tests {
         assert!(
             find(
                 Path::new("/home/tobi"),
-                &root,
+                root,
                 Path::new("/home/tobi/cache"),
                 NATIVE
             )
@@ -253,7 +250,7 @@ mod tests {
         assert!(
             find(
                 Path::new("/elsewhere"),
-                &root,
+                root,
                 Path::new("/home/tobi/notes.bin"),
                 NATIVE
             )
@@ -294,13 +291,16 @@ mod tests {
             display_path(Path::new("/home/tobix"), Some(home), posix),
             "/home/tobix"
         );
-        let mut root = Node::directory("home");
-        root.children.push(file(r"a\b", 7));
+        let mut draft = Draft::directory("home");
+        draft.children.push(file(r"a\b", 7));
+        let built = Tree::from_draft(&draft, Metric::Bytes);
         assert!(
-            find(home, &root, Path::new(r"/home/tobi/a\b"), posix).is_some()
+            find(home, built.root(), Path::new(r"/home/tobi/a\b"), posix)
+                .is_some()
         );
         assert!(
-            find(home, &root, Path::new("/home/tobi/a/b"), posix).is_none()
+            find(home, built.root(), Path::new("/home/tobi/a/b"), posix)
+                .is_none()
         );
         assert!(!is_hidden(Path::new(r"/srv/x\.hidden"), posix));
         assert!(is_hidden(Path::new("/srv/.cache"), posix));

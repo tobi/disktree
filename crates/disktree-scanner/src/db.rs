@@ -271,7 +271,7 @@ impl CacheDb {
             .iter()
             .map(|&arena| {
                 let canonical_root = normalize_path(arena.root_path());
-                let counts = arena.subtree_counts();
+                let counts = arena.dir_subtree_counts();
                 let shard_nodes = choose_shard_roots(arena, &counts);
                 (canonical_root, shard_nodes, arena)
             })
@@ -576,9 +576,8 @@ impl CacheDb {
                     root_path.to_path_buf(),
                     leaf_name(&normalized),
                 );
-                partial
-                    .node_mut(partial.root())
-                    .set_status(SubtreeStatus::Unscanned);
+                let partial_root = partial.root();
+                partial.set_dir_status(partial_root, SubtreeStatus::Unscanned);
                 let mut cached_dirs = 0u32;
                 let mut oldest: Option<u64> = None;
                 let mut newest: Option<u64> = None;
@@ -1130,7 +1129,7 @@ fn choose_shard_roots(arena: &TreeArena, counts: &[u32]) -> Vec<NodeId> {
         if !node.is_dir() {
             continue;
         }
-        let count = counts[node_id.index()];
+        let count = counts[node_id.dir_index() as usize];
         let is_shallow_shard =
             depth <= SHALLOW_SHARD_DEPTH && count >= SHALLOW_SHARD_MIN_NODES;
         let is_large_shard = count >= SHARD_NODE_THRESHOLD;
@@ -1221,8 +1220,15 @@ fn load_shard_recursive(
         })?;
 
     tracker.observe(entry.scanned_at_unix, now, ttl_secs);
-    decoded.arena.node_mut(decoded.arena.root()).scanned_at =
-        entry.scanned_at_unix;
+    let root_id = decoded.arena.root();
+    if entry.scanned_at_unix > 0 {
+        decoded.arena.set_dir_status(
+            root_id,
+            SubtreeStatus::Fresh {
+                scanned_at: entry.scanned_at_unix,
+            },
+        );
+    }
 
     for (stub_node_id, ext_dir_id) in decoded.external_links {
         let Some(child_entry) =
@@ -1233,8 +1239,7 @@ fn load_shard_recursive(
         if child_entry.chunk_id == 0 {
             decoded
                 .arena
-                .node_mut(stub_node_id)
-                .set_status(SubtreeStatus::Unscanned);
+                .set_dir_status(stub_node_id, SubtreeStatus::Unscanned);
             tracker.observe(0, now, ttl_secs);
             continue;
         }
@@ -1331,9 +1336,7 @@ fn graft_cached_children(
                 0,
                 crate::tree::NodeFlags::new(crate::types::NodeKind::Directory),
             );
-            target
-                .node_mut(stub_id)
-                .set_status(SubtreeStatus::Unscanned);
+            target.set_dir_status(stub_id, SubtreeStatus::Unscanned);
             let sub = graft_cached_children(
                 host_key,
                 child_id,

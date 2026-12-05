@@ -591,7 +591,7 @@ fn serve_duplex_followups<W: Write>(
         while let Some((id, d)) = stack.pop() {
             if d == FINAL_WIRE_MAX_DEPTH {
                 let n = arena.node(id);
-                if n.is_dir() && n.first_child.is_some() {
+                if n.is_dir() && arena.child_count(id) > 0 {
                     let bytes = if request.options.apparent_size {
                         n.apparent_bytes
                     } else {
@@ -702,12 +702,14 @@ fn prune_subtree_arena(
 ) -> TreeArena {
     let start_node = src.node(start);
     let mut out = TreeArena::new(src.path_of(start), src.name(start));
-    {
-        let r = out.node_mut(out.root());
-        r.modified = start_node.modified;
-        r.flags = start_node.flags;
-        r.scanned_at = start_node.scanned_at;
-    }
+    out.set_dir_modified(out.root(), start_node.modified);
+    out.set_dir_flag(
+        out.root(),
+        NodeFlags::READ_ERROR,
+        start_node.read_error(),
+    );
+    out.set_dir_flag(out.root(), NodeFlags::HIDDEN, start_node.hidden());
+    out.set_dir_status(out.root(), start_node.status());
 
     let node_bytes = |id: NodeId| -> u64 {
         let n = src.node(id);
@@ -753,16 +755,13 @@ fn prune_subtree_arena(
         for cid in kids {
             let cn = src.node(cid);
             if cn.is_dir() {
-                let d_id = out.add_child_raw(
+                let d_id = out.add_dir(
                     dst_id,
                     src.name(cid),
-                    NodeKind::Directory,
-                    0,
-                    0,
                     cn.modified,
                     cn.flags,
+                    cn.scanned_at,
                 );
-                out.node_mut(d_id).scanned_at = cn.scanned_at;
                 if depth + 1 >= max_depth {
                     if cn.allocated_bytes > 0
                         || cn.apparent_bytes > 0
@@ -777,13 +776,13 @@ fn prune_subtree_arena(
                             cn.modified,
                             NodeFlags::new(NodeKind::File),
                         );
-                        out.node_mut(leaf).files = cn.files;
+                        out.set_leaf_files(leaf, cn.files);
                     }
                 } else {
                     stack.push((cid, d_id, depth + 1));
                 }
             } else {
-                out.add_child_raw(
+                let leaf = out.add_child_raw(
                     dst_id,
                     src.name(cid),
                     cn.kind(),
@@ -792,6 +791,9 @@ fn prune_subtree_arena(
                     cn.modified,
                     cn.flags,
                 );
+                if cn.files != u64::from(cn.kind() == NodeKind::File) {
+                    out.set_leaf_files(leaf, cn.files);
+                }
             }
         }
         if tail_alloc > 0 || tail_app > 0 || tail_files > 0 {
@@ -804,9 +806,10 @@ fn prune_subtree_arena(
                 tail_mod,
                 NodeFlags::new(NodeKind::File),
             );
-            out.node_mut(leaf).files = tail_files;
+            out.set_leaf_files(leaf, tail_files);
         }
     }
+    out.finish_building();
     out.aggregate(false, options.include_hidden);
     out
 }
