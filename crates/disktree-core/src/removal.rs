@@ -1740,15 +1740,16 @@ mod tests {
             ..crate::scan::ScanOptions::default()
         };
         let tree = crate::scan::scan(scan_root, options).expect("scan");
+        let root_node = tree.root();
         for name in ["one", "two", "original"] {
             assert!(
-                tree.children().any(|child| child.name() == name),
+                root_node.children().any(|child| child.name() == name),
                 "{name}"
             );
         }
-        assert!(!tree.children().any(|child| child.name() == "alias"));
-        assert_eq!(tree.files(), 3);
-        assert_eq!(tree.bytes(), 12);
+        assert!(!root_node.children().any(|child| child.name() == "alias"));
+        assert_eq!(root_node.files(), 3);
+        assert_eq!(root_node.bytes(), 12);
         assert!(
             std::process::Command::new("mount")
                 .args([
@@ -1765,6 +1766,7 @@ mod tests {
             .expect("unique");
         let tree = crate::scan::scan(scan_root, options).expect("rescan");
         let alias = tree
+            .root()
             .children()
             .find(|child| child.name() == "alias")
             .expect("alias retained");

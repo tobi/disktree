@@ -480,7 +480,7 @@ pub fn save_snapshot(
             return Err(err);
         }
         prune_old_generations(path, &gen_path);
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
