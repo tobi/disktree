@@ -13,7 +13,7 @@ use core_foundation::url::{CFURL, CFURLRef};
 
 use crate::SpaceInfo;
 use crate::capacity::{Sample, Sampler};
-use crate::mounts::raw_space_info;
+use crate::mounts::stat_space;
 
 use super::AttrList;
 
@@ -120,7 +120,7 @@ fn volume_uuid(path: &Path) -> Option<[u8; 16]> {
 
 const DATA: &str = "/System/Volumes/Data";
 
-fn probe_root(path: &Path) -> Option<PathBuf> {
+pub fn probe_root(path: &Path) -> Option<PathBuf> {
     let root = mount_root(path)?;
     Some(normalize_root(root, mount_root))
 }
@@ -141,18 +141,35 @@ pub fn uuid_for(path: &Path) -> Option<[u8; 16]> {
     volume_uuid(&probe_root(path)?)
 }
 
+/// Keep the resolved mount even when it has no persistent UUID.
+fn mounted_volume(path: &Path) -> (PathBuf, Option<[u8; 16]>) {
+    probe_root(path).map_or_else(
+        || (path.into(), None),
+        |root| {
+            let uuid = volume_uuid(&root);
+            (root, uuid)
+        },
+    )
+}
+
+/// Raw capacity and mount identity for a removal checkpoint. statvfs
+/// returns the live filesystem ID together with its free-block count.
+pub fn raw_checkpoint(
+    path: &Path,
+) -> Option<(SpaceInfo, u64, Option<[u8; 16]>)> {
+    let mount = mounted_volume(path);
+    let (raw, fsid) = stat_space(&mount.0).ok()?;
+    (mounted_volume(path) == mount).then_some((raw, fsid, mount.1))
+}
+
 static SAMPLER: Sampler = Sampler::new();
 
 pub fn measure(path: &Path, refresh: bool) -> std::io::Result<SpaceInfo> {
     measure_with(
         &SAMPLER,
         refresh,
-        || {
-            let root = probe_root(path)?;
-            let uuid = volume_uuid(&root)?;
-            Some((root, uuid))
-        },
-        || raw_space_info(path),
+        || mounted_volume(path),
+        |root| stat_space(root).map(|(space, _)| space),
         read_important_available,
     )
 }
@@ -160,29 +177,27 @@ pub fn measure(path: &Path, refresh: bool) -> std::io::Result<SpaceInfo> {
 fn measure_with(
     sampler: &Sampler,
     refresh: bool,
-    mounted: impl Fn() -> Option<(PathBuf, [u8; 16])>,
-    read_raw: impl Fn() -> std::io::Result<SpaceInfo>,
+    mounted: impl Fn() -> (PathBuf, Option<[u8; 16]>),
+    read_raw: impl Fn(&Path) -> std::io::Result<SpaceInfo>,
     probe: impl FnOnce(&Path) -> Option<u64>,
 ) -> std::io::Result<SpaceInfo> {
-    let mounted_before = mounted();
-    let mut raw = read_raw()?;
-    let Some((root, uuid)) = mounted_before else {
-        return Ok(raw);
-    };
-    let same_volume = || mounted().is_some_and(|(_, id)| id == uuid);
+    let mount = mounted();
+    let root = &mount.0;
+    let mut raw = read_raw(root)?;
+    let Some(uuid) = mount.1 else { return Ok(raw) };
     let estimate =
         sampler.read(uuid, raw.available, refresh, Instant::now, || {
-            let reported = probe(&root)?;
+            let reported = probe(root)?;
             let before = raw.available;
-            raw = read_raw().ok()?;
-            if !same_volume() {
+            raw = read_raw(root).ok()?;
+            if mounted() != mount {
                 return None;
             }
             Sample::from_report(before, raw.available, raw.total, reported)
         });
-    // Cache hits also race unmount. Never lend a replacement the old estimate.
-    if !same_volume() {
-        return read_raw();
+    let current = mounted();
+    if current != mount {
+        return read_raw(&current.0);
     }
     raw.important_available =
         estimate.filter(|&n| n >= raw.available && n <= raw.total);
@@ -202,8 +217,8 @@ mod tests {
         let disk = std::cell::Cell::new(1_u8);
         let cache = Sampler::new();
         let mounted =
-            || Some((PathBuf::from("/Volumes/disk"), [disk.get(); 16]));
-        let raw = || {
+            || (PathBuf::from("/Volumes/disk"), Some([disk.get(); 16]));
+        let raw = |_: &Path| {
             Ok(SpaceInfo {
                 total: 100,
                 available: u64::from(disk.get()),
@@ -231,6 +246,32 @@ mod tests {
             .headline(),
             (1, "free")
         );
+    }
+
+    #[test]
+    fn startup_quota_uses_data_for_both_raw_checkpoints_and_foundation() {
+        let data = Path::new(DATA);
+        let mounted = || {
+            (
+                normalize_root("/".into(), |_| Some(data.into())),
+                Some([1; 16]),
+            )
+        };
+        let raw = |root: &Path| {
+            Ok(SpaceInfo {
+                available: if root == data { 20 } else { 100 },
+                total: 100,
+                ..SpaceInfo::default()
+            })
+        };
+        let result =
+            measure_with(&Sampler::new(), true, mounted, raw, |root| {
+                assert_eq!(root, data);
+                Some(50)
+            })
+            .unwrap();
+        assert_eq!(result.available, 20);
+        assert_eq!(result.headline(), (50, "available"));
     }
 
     #[test]

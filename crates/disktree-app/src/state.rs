@@ -1152,7 +1152,10 @@ pub struct Disktree {
     pub remote_identity: Option<disktree_core::identity::HostIdentity>,
     pub home: Option<PathBuf>,
     pub options: ScanOptions,
-    scanner: Scanner,
+    scanner: Option<Scanner>,
+    // While the cache opens, remember only the latest scan request. Its
+    // root and source are the ones selected when the scanner becomes ready.
+    queued_scan: Option<CachePolicy>,
     pub freshness: Option<Freshness>,
     pub tree: Option<Arc<Tree>>,
     pub(crate) pending_arena: Option<Arc<TreeArena>>,
@@ -1329,13 +1332,24 @@ impl Disktree {
         };
         let trash_backend = detect_trash_backend();
         let scanner = if cfg!(test) {
-            Scanner::new(StorageMode::InMemory, CachePolicy::default())
-                .expect("in-memory scanner")
-        } else {
-            Scanner::open_default().unwrap_or_else(|_| {
+            Some(
                 Scanner::new(StorageMode::InMemory, CachePolicy::default())
-                    .expect("in-memory fallback scanner")
+                    .expect("in-memory scanner"),
+            )
+        } else {
+            let opening = cx.background_executor().spawn(async {
+                Scanner::open_default().unwrap_or_else(|_| {
+                    Scanner::new(StorageMode::InMemory, CachePolicy::default())
+                        .expect("in-memory fallback scanner")
+                })
+            });
+            cx.spawn(async move |this, cx| {
+                let scanner = opening.await;
+                let _ =
+                    this.update(cx, |this, cx| this.scanner_ready(scanner, cx));
             })
+            .detach();
+            None
         };
         let (ssh_hosts_path, saved_ssh_hosts) = if cfg!(test) {
             (None, Vec::new())
@@ -1364,6 +1378,7 @@ impl Disktree {
             home,
             options,
             scanner,
+            queued_scan: None,
             freshness: None,
             tree: None,
             pending_arena: None,
@@ -2202,6 +2217,11 @@ impl Disktree {
         self.refreshed_paths.clear();
         self.active_scan_path = None;
         self.clear_pending_arena();
+        if self.queued_scan.take().is_some() {
+            self.progress.cancelled = true;
+            self.progress.finished = true;
+            cx.notify();
+        }
         let Some(active) = self.active_scan.take() else {
             return;
         };
@@ -2224,7 +2244,9 @@ impl Disktree {
     /// visible also preserves hardlink accounting across the current view and
     /// the rest of the root; a subtree-only scan could charge a link twice.
     pub fn refresh_scan(&mut self, cx: &mut Context<'_, Self>) {
-        if self.tree.is_none() {
+        let Some(scanner) =
+            self.scanner.clone().filter(|_| self.tree.is_some())
+        else {
             self.start_scan_with_policy(
                 CachePolicy {
                     force_refresh: true,
@@ -2233,7 +2255,7 @@ impl Disktree {
                 cx,
             );
             return;
-        }
+        };
         if self.is_indexing() {
             return;
         }
@@ -2280,7 +2302,7 @@ impl Disktree {
                 ..CachePolicy::default()
             };
             match ScanHandle::spawn_session(
-                &self.scanner,
+                &scanner,
                 self.root_path.clone(),
                 self.options,
                 policy,
@@ -2300,6 +2322,13 @@ impl Disktree {
         cx.notify();
     }
 
+    fn scanner_ready(&mut self, scanner: Scanner, cx: &mut Context<'_, Self>) {
+        self.scanner = Some(scanner);
+        if let Some(policy) = self.queued_scan.take() {
+            self.start_scan_with_policy(policy, cx);
+        }
+    }
+
     /// Start a scan, serving fresh/stale cache immediately via SWR when
     /// available and abandoning any walk still in progress.
     pub fn start_scan(&mut self, cx: &mut Context<'_, Self>) {
@@ -2315,6 +2344,12 @@ impl Disktree {
             self.open_volumes(cx);
             return;
         }
+        let Some(scanner) = self.scanner.clone() else {
+            self.queued_scan = Some(policy);
+            self.progress = ScanSnapshot::default();
+            cx.notify();
+            return;
+        };
         if let Some(ActiveScan::Local { handle, .. }) = self.active_scan.take()
         {
             handle.cancel();
@@ -2356,7 +2391,7 @@ impl Disktree {
         self.scan_elapsed = None;
         if let Some(host) = self.remote.clone() {
             let intent = if !self.root_path.as_os_str().is_empty()
-                && let Some((arena, freshness)) = self.scanner.lookup_cached(
+                && let Some((arena, freshness)) = scanner.lookup_cached(
                     &remote_cache_host(&host),
                     &self.root_path,
                     &self.options.to_scanner(),
@@ -2419,7 +2454,7 @@ impl Disktree {
             return;
         }
         match ScanHandle::spawn_session(
-            &self.scanner,
+            &scanner,
             self.root_path.clone(),
             self.options,
             policy,
@@ -2602,12 +2637,14 @@ impl Disktree {
                         ));
                         if let Some(host) = self.remote.clone() {
                             self.record_saved_ssh_host(&host);
-                            self.scanner.store_snapshot(
-                                &remote_cache_host(&host),
-                                &stamped_arena,
-                                &self.options.to_scanner(),
-                                scanned_at,
-                            );
+                            if let Some(scanner) = &self.scanner {
+                                scanner.store_snapshot(
+                                    &remote_cache_host(&host),
+                                    &stamped_arena,
+                                    &self.options.to_scanner(),
+                                    scanned_at,
+                                );
+                            }
                         }
                         let tree = Tree::from_arena(
                             stamped_arena,
@@ -3093,7 +3130,7 @@ impl Disktree {
     // ── navigation ──────────────────────────────────────────────────────
 
     pub const fn is_indexing(&self) -> bool {
-        self.active_scan.is_some()
+        self.queued_scan.is_some() || self.active_scan.is_some()
     }
 
     pub const fn is_refreshing(&self) -> bool {
@@ -4701,7 +4738,8 @@ impl Disktree {
             self.run = None;
             self.marks.clear();
             self.screen = Screen::Done;
-            self.space = capacity_info(&self.root_path, false).ok();
+            // The background ticker will sample the post-removal volume.
+            self.space = None;
             // Invalidate every removed path in the cache DB so the follow-up
             // scan refreshes them immediately while keeping untouched siblings
             // fast.
@@ -4711,9 +4749,10 @@ impl Disktree {
                 .filter(|(_, outcome)| outcome.is_ok())
                 .map(|(path, _)| path.clone())
                 .collect();
-            if !removed.is_empty() {
-                let _ = self
-                    .scanner
+            if !removed.is_empty()
+                && let Some(scanner) = &self.scanner
+            {
+                let _ = scanner
                     .invalidate(&disktree_scanner::HostKey::Local, &removed);
             }
             // The tree on screen is now wrong; start over rather than leaving
@@ -5872,6 +5911,44 @@ impl Render for Disktree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn pending_cache_open_honours_root_changes_and_cancellation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_omarchy::init);
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        for cancel in [true, false] {
+            let (view, cx) = cx.add_window_view(|_, cx| {
+                Disktree::choose(ScanOptions::default(), 3, None, cx)
+            });
+            let scanner = view.update(cx, |app, cx| {
+                app.close_volumes(cx);
+                app.awaiting_root = false;
+                let scanner = app.scanner.take().unwrap();
+                app.set_root(root.path().into(), cx);
+                app.set_root(selected.clone(), cx);
+                app.refresh_scan(cx);
+                assert!(app.queued_scan.unwrap().force_refresh);
+                assert!(app.active_scan.is_none());
+                scanner
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.update(cx, |app, cx| {
+                if cancel {
+                    app.cancel_scan(cx);
+                }
+                let epoch = app.scan_epoch;
+                app.scanner_ready(scanner, cx);
+                assert!(app.queued_scan.is_none());
+                assert_eq!(app.root_path, selected);
+                assert_eq!(app.scan_epoch - epoch, u64::from(!cancel));
+                assert_eq!(app.progress.cancelled, cancel);
+            });
+        }
+    }
 
     fn view() -> View {
         View {

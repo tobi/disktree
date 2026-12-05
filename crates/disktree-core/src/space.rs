@@ -15,21 +15,28 @@ pub use disktree_scanner::mounts::capacity_info;
 #[derive(Debug)]
 pub(crate) struct RemovalReading {
     #[cfg(target_os = "macos")]
-    volume: [u8; 16],
+    volume: (u64, Option<[u8; 16]>),
     #[cfg(not(target_os = "macos"))]
     volume: String,
     available: u64,
 }
 
 impl RemovalReading {
+    #[cfg(target_os = "macos")]
     pub fn at(path: &Path) -> Option<Self> {
-        #[cfg(target_os = "macos")]
-        let identify = disktree_scanner::mounts::volume_uuid;
-        #[cfg(not(target_os = "macos"))]
-        let identify = device_for;
-        let volume = identify(path)?;
+        let (space, fsid, uuid) =
+            disktree_scanner::mounts::raw_checkpoint(path)?;
+        Some(Self {
+            volume: (fsid, uuid),
+            available: space.available,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at(path: &Path) -> Option<Self> {
+        let volume = device_for(path)?;
         let available = space_info(path).ok()?.available;
-        (identify(path)? == volume).then_some(Self { volume, available })
+        (device_for(path)? == volume).then_some(Self { volume, available })
     }
 
     pub fn change(&self, after: &Self) -> Option<i128> {
@@ -1018,13 +1025,36 @@ portal /run/user/1000/doc fuse.portal rw 0 0
     #[test]
     fn removal_delta_uses_raw_checkpoints_on_the_same_uuid() {
         let raw = |disk, available| RemovalReading {
-            volume: [disk; 16],
+            volume: (1, Some([disk; 16])),
             available,
         };
         let before = raw(1, 30);
         assert_eq!(before.change(&raw(1, 45)), Some(15));
         assert_eq!(before.change(&raw(1, 20)), Some(-10));
         assert_eq!(before.change(&raw(2, 45)), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn devfs_supports_raw_removal_checkpoints() {
+        // devfs has no persistent volume UUID on macOS. Reading checkpoints
+        // exercises its actual statvfs identity without modifying the mount.
+        let dev = Path::new("/dev");
+        let before = RemovalReading::at(dev).expect("raw devfs checkpoint");
+        let after = RemovalReading::at(dev).expect("second devfs checkpoint");
+        assert!(before.change(&after).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uuid_less_removal_requires_matching_filesystem_ids() {
+        let reading = |id, available| RemovalReading {
+            volume: (id, None),
+            available,
+        };
+        let before = reading(7, 20);
+        assert_eq!(before.change(&reading(7, 25)), Some(5));
+        assert_eq!(before.change(&reading(8, 25)), None);
     }
 
     #[test]

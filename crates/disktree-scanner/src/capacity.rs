@@ -25,7 +25,9 @@ impl Sample {
         (report >= before.min(after) && report <= total && after <= total)
             .then_some(Self {
                 raw: after,
-                purgeable: report.saturating_sub(after),
+                // Writes during the query can already be reflected in
+                // `after` while Foundation still includes those free blocks.
+                purgeable: report.saturating_sub(before.max(after)),
             })
     }
 
@@ -228,8 +230,17 @@ mod tests {
                 Sample::from_report(before, after, TOTAL, report)
             });
             let valid = report <= TOTAL && (report >= before || report >= after);
-            prop_assert_eq!(result, valid.then_some(after.max(report)));
+            // Account for writes that may have landed after Foundation
+            // sampled the volume. Raw blocks remain available either way.
+            let lower_bound = after.max(report.saturating_sub(before.saturating_sub(after)));
+            prop_assert_eq!(result, valid.then_some(lower_bound));
         }
+    }
+
+    #[test]
+    fn concurrent_write_on_disk_without_purgeable_data() {
+        let sample = Sample::from_report(100, 20, 200, 100).unwrap();
+        assert_eq!(sample.raw + sample.purgeable, 20);
     }
 
     #[test]
