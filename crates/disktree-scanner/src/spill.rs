@@ -1388,6 +1388,20 @@ impl<T: SpillPod> Buf<T> {
         }
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if let Self::Spilled(mapped) = self {
+            if len >= mapped.len() {
+                return;
+            }
+            let copy = copied(&mapped.as_slice()[..len]);
+            *self = Self::Ram(copy);
+            return;
+        }
+        if let Self::Ram(v) = self {
+            v.truncate(len);
+        }
+    }
+
     pub(crate) fn par_clone(&self) -> Self {
         match self {
             Self::Ram(v) => Self::Ram(copied(v)),

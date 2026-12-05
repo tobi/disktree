@@ -29,7 +29,9 @@ use crate::spill::{
     Buf, ByteChunk, MappedSlice, MappedStrSlice, ReadMapping, SpillPod,
     StrChunk,
 };
-use crate::tree::{DirSlot, HardlinkEntry, NO_DIR, NodeId, TreeArena};
+use crate::tree::{
+    DIR_COUNT_OVERFLOW, DirSlot, HardlinkEntry, NO_DIR, NodeId, TreeArena,
+};
 use crate::types::{
     CachePolicy, CacheStats, FallbackReason, Freshness, HostKey, Metric,
     ScanOptions,
@@ -41,7 +43,7 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"DTSNAP01";
 /// Windows so SWR refreshes never rename over an actively mapped `.dtsnap`).
 const POINTER_PREFIX: &[u8] = b"DTSNAPPTR1\n";
 /// Current on-disk snapshot format version.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 /// Header length in bytes: 8B magic + 4B version + 4B flags.
 const HEADER_LEN: usize = 16;
 /// Trailer length in bytes: 8B `meta_offset` + 8B `meta_len` + 32B sha256.
@@ -69,6 +71,14 @@ struct SectionSpan {
     offset: u64,
     #[prost(uint64, tag = "2")]
     len: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+struct U32U32Pair {
+    #[prost(uint32, tag = "1")]
+    key: u32,
+    #[prost(uint32, tag = "2")]
+    value: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -169,6 +179,12 @@ struct SnapshotMeta {
     aggregated_include_hidden: bool,
     #[prost(message, repeated, tag = "31")]
     leaf_file_overrides: Vec<U64U64Pair>,
+    #[prost(message, repeated, tag = "32")]
+    overflow_dirs: Vec<U32U32Pair>,
+    #[prost(message, repeated, tag = "33")]
+    overflow_leaf_counts: Vec<U32U32Pair>,
+    #[prost(message, repeated, tag = "34")]
+    overflow_child_dir_counts: Vec<U32U32Pair>,
 }
 
 /// Loaded compact snapshot returned by [`load_snapshot`].
@@ -695,6 +711,21 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
         .into_iter()
         .map(|p| (p.key, p.value))
         .collect();
+    let overflow_dirs: FxHashMap<u32, u32> = meta
+        .overflow_dirs
+        .into_iter()
+        .map(|p| (p.key, p.value))
+        .collect();
+    let overflow_leaf_counts: FxHashMap<u32, u32> = meta
+        .overflow_leaf_counts
+        .into_iter()
+        .map(|p| (p.key, p.value))
+        .collect();
+    let overflow_child_dir_counts: FxHashMap<u32, u32> = meta
+        .overflow_child_dir_counts
+        .into_iter()
+        .map(|p| (p.key, p.value))
+        .collect();
     let overflow_times: FxHashMap<u32, i64> = meta
         .overflow_times
         .into_iter()
@@ -743,6 +774,28 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
             ));
         }
     }
+    let resolve_child_dir_count = |dir_idx: usize, slot: &DirSlot| -> u32 {
+        let inline = slot.child_dir_count_inline();
+        if inline == DIR_COUNT_OVERFLOW {
+            overflow_child_dir_counts
+                .get(&(dir_idx as u32))
+                .copied()
+                .unwrap_or(DIR_COUNT_OVERFLOW)
+        } else {
+            inline
+        }
+    };
+    let resolve_leaf_count = |dir_idx: usize, slot: &DirSlot| -> u32 {
+        let inline = slot.leaf_count_inline();
+        if inline == DIR_COUNT_OVERFLOW {
+            overflow_leaf_counts
+                .get(&(dir_idx as u32))
+                .copied()
+                .unwrap_or(DIR_COUNT_OVERFLOW)
+        } else {
+            inline
+        }
+    };
     let mut visited = vec![false; dir_count];
     visited[0] = true;
     let mut counted_leaves = 0usize;
@@ -774,9 +827,10 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
                 "directory name dictionary index out of bounds in snapshot",
             ));
         }
-        if slot.child_dir_count > 0 {
+        let child_dir_count = resolve_child_dir_count(i, slot);
+        if child_dir_count > 0 {
             let start = slot.first_child_dir as usize;
-            let count = slot.child_dir_count as usize;
+            let count = child_dir_count as usize;
             let Some(end) = start.checked_add(count) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -800,7 +854,8 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
                 *seen = true;
             }
         }
-        if slot.leaf_count > 0 {
+        let leaf_count = resolve_leaf_count(i, slot);
+        if leaf_count > 0 {
             let Some(block) = leaves.validate_loc(slot.leaf_block) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -817,8 +872,8 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
                 ));
             }
             let hdr = BlockHeader::parse(block);
-            if slot.leaf_count > SKIP_STRIDE {
-                let num_cp = ((slot.leaf_count - 1) / SKIP_STRIDE) as usize;
+            if leaf_count > SKIP_STRIDE {
+                let num_cp = ((leaf_count - 1) / SKIP_STRIDE) as usize;
                 let Some(table_bytes) = num_cp.checked_mul(4) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -848,7 +903,7 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
                 }
             }
             counted_leaves = counted_leaves
-                .checked_add(slot.leaf_count as usize)
+                .checked_add(leaf_count as usize)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -877,7 +932,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
                 "snapshot NodeId dir_index out of bounds",
             ));
         }
-        if !id.is_dir() && id.leaf_index() >= dirs_slice[d].leaf_count {
+        if !id.is_dir()
+            && id.leaf_index() >= resolve_leaf_count(d, &dirs_slice[d])
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot NodeId leaf_index out of bounds",
@@ -908,6 +965,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
     }
     for &k in overflow_files
         .keys()
+        .chain(overflow_dirs.keys())
+        .chain(overflow_leaf_counts.keys())
+        .chain(overflow_child_dir_counts.keys())
         .chain(overflow_times.keys())
         .chain(scanned_at_overrides.keys())
     {
@@ -931,6 +991,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<CompactSnapshot> {
         deduped_links,
         meta.overflow_bytes,
         overflow_files,
+        overflow_dirs,
+        overflow_leaf_counts,
+        overflow_child_dir_counts,
         overflow_times,
         leaf_file_overrides,
         meta.base_scanned_at,
@@ -1172,6 +1235,21 @@ fn write_snapshot_file(
                 key: key.to_raw(),
                 value,
             })
+            .collect(),
+        overflow_dirs: arena
+            .overflow_dirs()
+            .iter()
+            .map(|(&key, &value)| U32U32Pair { key, value })
+            .collect(),
+        overflow_leaf_counts: arena
+            .overflow_leaf_counts()
+            .iter()
+            .map(|(&key, &value)| U32U32Pair { key, value })
+            .collect(),
+        overflow_child_dir_counts: arena
+            .overflow_child_dir_counts()
+            .iter()
+            .map(|(&key, &value)| U32U32Pair { key, value })
             .collect(),
     };
     let meta_bytes = meta.encode_to_vec();
@@ -1496,10 +1574,17 @@ mod tests {
         // (`first_child_dir = 0, child_dir_count = 1`) with a valid SHA-256.
         let mut raw = fs::read(&gen_path).expect("read valid");
         let dirs_off = SECTION_ALIGN as usize;
-        // DirSlot layout: name (0..4), parent (4..8), first_child_dir (8..12),
-        // child_dir_count (12..16).
+        // 36-byte DirSlot layout: name (0..4), parent (4..8),
+        // first_child_dir (8..12), ..., meta (32..36; child_dir_count in bits 12..24).
         raw[dirs_off + 8..dirs_off + 12].copy_from_slice(&0u32.to_le_bytes());
-        raw[dirs_off + 12..dirs_off + 16].copy_from_slice(&1u32.to_le_bytes());
+        let old_meta = u32::from_le_bytes(
+            raw[dirs_off + 32..dirs_off + 36]
+                .try_into()
+                .expect("4B meta"),
+        );
+        let cyclic_meta = (old_meta & !(0x0FFF << 12)) | (1u32 << 12);
+        raw[dirs_off + 32..dirs_off + 36]
+            .copy_from_slice(&cyclic_meta.to_le_bytes());
         let digest_pos = raw.len() - 32;
         let digest = Sha256::digest(&raw[..digest_pos]);
         raw[digest_pos..].copy_from_slice(&digest);

@@ -529,6 +529,7 @@ pub fn walk_parallel(
 
     let scanned_at = unix_now();
     let cancelled = ctx.cancel.load(Ordering::Relaxed);
+    let progress = Arc::clone(&ctx.progress);
     let mut arena = std::mem::replace(
         &mut *ctx
             .arena
@@ -540,15 +541,27 @@ pub fn walk_parallel(
     if cancelled {
         // Drop partial arena immediately (releasing any unlinked Stage 1
         // scratch files) and skip aggregation, sorting, and Stage 2 sealing.
+        let root_path = root_pending.path.clone();
         drop(arena);
-        let stats = ctx.progress.snapshot(started.elapsed().as_millis() as u64);
+        drop(root_pending);
+        drop(ctx);
+        drop(pool);
+        let stats = progress.snapshot(started.elapsed().as_millis() as u64);
         return Ok(WalkOutcome {
-            arena: TreeArena::new(root_pending.path.clone(), &root_name),
+            arena: TreeArena::new(root_path, &root_name),
             stats,
             scanned_at,
             cancelled: true,
         });
     }
+
+    // Free worker threads, visited-dir sets, and pending frontier before
+    // finalization/aggregation so build-time structures never overlap with
+    // post-walk passes in peak RSS/footprint.
+    drop(root_pending);
+    drop(ctx);
+    drop(pool);
+    crate::spill::release_allocator_cache();
 
     arena.finish_building();
     arena.aggregate(
@@ -557,9 +570,10 @@ pub fn walk_parallel(
     );
     arena.sort_children(config.options.byte_metric());
     arena.seal_cold_buffers();
+    crate::spill::release_allocator_cache();
 
     let root_node = arena.node(arena.root());
-    let mut stats = ctx.progress.snapshot(started.elapsed().as_millis() as u64);
+    let mut stats = progress.snapshot(started.elapsed().as_millis() as u64);
     stats.files = root_node.files;
     stats.dirs = u64::from(root_node.dirs);
     stats.allocated_bytes = root_node.allocated_bytes;
@@ -1390,48 +1404,58 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
             || !local_subdirs.is_empty()
             || !graft_specs.is_empty()
         {
-            let mut arena = ctx
-                .arena
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if read_err {
-                arena.set_dir_flag(frame.node_id, NodeFlags::READ_ERROR, true);
+            let mut added_subs = Vec::with_capacity(local_subdirs.len());
+            {
+                let mut arena = ctx
+                    .arena
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if read_err {
+                    arena.set_dir_flag(
+                        frame.node_id,
+                        NodeFlags::READ_ERROR,
+                        true,
+                    );
+                }
+                if !local_leaves.is_empty() {
+                    arena.commit_dir_leaves(
+                        frame.node_id,
+                        &local_leaves,
+                        sorted_flags,
+                        &mut scratch,
+                    );
+                }
+                for graft in graft_specs {
+                    let gid = arena.graft_subtree(
+                        frame.node_id,
+                        &graft.arena,
+                        Some(&graft.name),
+                    );
+                    arena.set_dir_flag(gid, NodeFlags::HIDDEN, graft.hidden);
+                    arena.set_dir_flag(
+                        gid,
+                        NodeFlags::LOSSY_NAME,
+                        graft.lossy_name,
+                    );
+                }
+                for sub in local_subdirs {
+                    let mut flags = NodeFlags::new(NodeKind::Directory);
+                    flags.set(NodeFlags::HIDDEN, sub.hidden);
+                    flags.set(NodeFlags::LOSSY_NAME, sub.lossy_name);
+                    flags.set_status_tag(fresh_tag);
+                    let cid = arena.add_dir(
+                        frame.node_id,
+                        &sub.name,
+                        sub.modified,
+                        flags,
+                        ctx.started_unix,
+                    );
+                    added_subs.push((cid, sub.raw_bytes));
+                }
             }
-            if !local_leaves.is_empty() {
-                arena.commit_dir_leaves(
-                    frame.node_id,
-                    &local_leaves,
-                    sorted_flags,
-                    &mut scratch,
-                );
-            }
-            for graft in graft_specs {
-                let gid = arena.graft_subtree(
-                    frame.node_id,
-                    &graft.arena,
-                    Some(&graft.name),
-                );
-                arena.set_dir_flag(gid, NodeFlags::HIDDEN, graft.hidden);
-                arena.set_dir_flag(
-                    gid,
-                    NodeFlags::LOSSY_NAME,
-                    graft.lossy_name,
-                );
-            }
-            for sub in local_subdirs {
-                let mut flags = NodeFlags::new(NodeKind::Directory);
-                flags.set(NodeFlags::HIDDEN, sub.hidden);
-                flags.set(NodeFlags::LOSSY_NAME, sub.lossy_name);
-                flags.set_status_tag(fresh_tag);
-                let cid = arena.add_dir(
-                    frame.node_id,
-                    &sub.name,
-                    sub.modified,
-                    flags,
-                    ctx.started_unix,
-                );
+            for (cid, raw_bytes) in added_subs {
                 let name_start = name_buf.len();
-                name_buf.extend_from_slice(&sub.raw_bytes);
+                name_buf.extend_from_slice(&raw_bytes);
                 let name_end = name_buf.len();
                 stack.push(Frame {
                     node_id: cid,

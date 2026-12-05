@@ -1,7 +1,7 @@
 //! Compact arena-backed filesystem tree.
 //!
 //! Roughly 85 % of entries on a real disk are leaves. Keeping only directories
-//! in a flat 48-byte [`DirSlot`] buffer and packing each directory's direct
+//! in a flat 36-byte [`DirSlot`] buffer and packing each directory's direct
 //! leaves into variable-width byte blocks inside 4 MiB [`ChunkedBytes`] chunks
 //! (with Bloom-filtered repeated-name interning via [`NameDict`]) cuts peak
 //! and steady-state memory by ~8× while remaining 100 % lossless for both
@@ -9,7 +9,6 @@
 //! UTF-8 names.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -156,7 +155,67 @@ impl NodeFlags {
 /// Sentinel for absent directory links (`parent`, `first_child_dir`, etc.).
 pub(crate) const NO_DIR: u32 = u32::MAX;
 
-/// Compact 48-byte directory record stored in [`TreeArena::dirs`].
+/// Overflow sentinel for the 16-bit packed `files` and `dirs` halves of
+/// [`DirSlot::files_dirs`].
+pub(crate) const FILES_DIRS_OVERFLOW: u32 = u16::MAX as u32;
+
+/// Overflow sentinel for the 12-bit packed `leaf_count` and `child_dir_count`
+/// fields of [`DirSlot::meta`] (inline range `0..=4094`).
+pub(crate) const DIR_COUNT_OVERFLOW: u32 = 0x0FFF;
+const CHILD_DIR_COUNT_SHIFT: u32 = 12;
+const DIR_FLAGS_SHIFT: u32 = 24;
+
+/// Pack the 8 directory-applicable bits of [`NodeFlags`] into a single byte.
+pub(crate) const fn pack_dir_flags(flags: NodeFlags) -> u8 {
+    let mut b = 0u8;
+    if flags.has(NodeFlags::READ_ERROR) {
+        b |= 1 << 0;
+    }
+    if flags.has(NodeFlags::MOUNT_BOUNDARY) {
+        b |= 1 << 1;
+    }
+    if flags.has(NodeFlags::LOSSY_NAME) {
+        b |= 1 << 2;
+    }
+    if flags.has(NodeFlags::HIDDEN) {
+        b |= 1 << 3;
+    }
+    if flags.has(NodeFlags::EXTERNAL_SHARD_REF) {
+        b |= 1 << 4;
+    }
+    b |= ((flags.status_tag() & 0b11) as u8) << 5;
+    if flags.has(NodeFlags::SCANNED_AT_OVERRIDE) {
+        b |= 1 << 7;
+    }
+    b
+}
+
+/// Unpack a directory's 8 packed flag bits back into full [`NodeFlags`].
+pub(crate) const fn unpack_dir_flags(packed: u8) -> NodeFlags {
+    let mut flags = NodeFlags::new(NodeKind::Directory);
+    if packed & (1 << 0) != 0 {
+        flags.0 |= NodeFlags::READ_ERROR;
+    }
+    if packed & (1 << 1) != 0 {
+        flags.0 |= NodeFlags::MOUNT_BOUNDARY;
+    }
+    if packed & (1 << 2) != 0 {
+        flags.0 |= NodeFlags::LOSSY_NAME;
+    }
+    if packed & (1 << 3) != 0 {
+        flags.0 |= NodeFlags::HIDDEN;
+    }
+    if packed & (1 << 4) != 0 {
+        flags.0 |= NodeFlags::EXTERNAL_SHARD_REF;
+    }
+    flags.set_status_tag(((packed >> 5) & 0b11) as u32);
+    if packed & (1 << 7) != 0 {
+        flags.0 |= NodeFlags::SCANNED_AT_OVERRIDE;
+    }
+    flags
+}
+
+/// Compact 36-byte directory record stored in [`TreeArena::dirs`].
 ///
 /// Naturally 4-byte aligned with zero padding bytes so it implements
 /// [`SpillPod`] cleanly for Stage 2 spilling and mmap-able snapshots.
@@ -168,23 +227,96 @@ pub(crate) struct DirSlot {
     /// When finalized: start index of contiguous child directories.
     /// While building: head of singly-linked child directory list (`NO_DIR` = empty).
     pub(crate) first_child_dir: u32,
-    /// When finalized: number of direct child directories.
-    /// While building: next sibling directory index (`NO_DIR` = end).
-    pub(crate) child_dir_count: u32,
     pub(crate) allocated_bytes: CompactBytes,
     pub(crate) apparent_bytes: CompactBytes,
-    /// Subtree file count (`u32::MAX` signals lookup in `overflow_files`).
-    pub(crate) files: u32,
-    pub(crate) dirs: u32,
+    /// Low 16 bits: subtree `files` (`u16::MAX` signals `overflow_files`).
+    /// High 16 bits: subtree `dirs` (`u16::MAX` signals `overflow_dirs`).
+    pub(crate) files_dirs: u32,
     pub(crate) modified: CompactTime,
     pub(crate) leaf_block: BlockLoc,
-    pub(crate) leaf_count: u32,
-    pub(crate) flags: u32,
+    /// Bit-packed `leaf_count` (bits 0..12, `0xFFF` = `overflow_leaf_counts`),
+    /// `child_dir_count` (bits 12..24, `0xFFF` = `overflow_child_dir_counts`),
+    /// and 8 directory flag bits (bits 24..32).
+    pub(crate) meta: u32,
+}
+
+impl DirSlot {
+    #[inline]
+    pub(crate) const fn pack_files_dirs(files_lo: u32, dirs_hi: u32) -> u32 {
+        (files_lo & 0xFFFF) | ((dirs_hi & 0xFFFF) << 16)
+    }
+
+    #[inline]
+    pub(crate) const fn pack_meta(
+        leaf_count_lo: u32,
+        child_dir_count_lo: u32,
+        flags: NodeFlags,
+    ) -> u32 {
+        (leaf_count_lo & DIR_COUNT_OVERFLOW)
+            | ((child_dir_count_lo & DIR_COUNT_OVERFLOW)
+                << CHILD_DIR_COUNT_SHIFT)
+            | ((pack_dir_flags(flags) as u32) << DIR_FLAGS_SHIFT)
+    }
+
+    #[inline]
+    pub(crate) const fn files_inline(self) -> u32 {
+        self.files_dirs & 0xFFFF
+    }
+
+    #[inline]
+    pub(crate) const fn dirs_inline(self) -> u32 {
+        self.files_dirs >> 16
+    }
+
+    #[inline]
+    pub(crate) const fn set_files_inline(&mut self, value: u32) {
+        self.files_dirs = (self.files_dirs & 0xFFFF_0000) | (value & 0xFFFF);
+    }
+
+    #[inline]
+    pub(crate) const fn set_dirs_inline(&mut self, value: u32) {
+        self.files_dirs =
+            (self.files_dirs & 0x0000_FFFF) | ((value & 0xFFFF) << 16);
+    }
+
+    #[inline]
+    pub(crate) const fn leaf_count_inline(self) -> u32 {
+        self.meta & DIR_COUNT_OVERFLOW
+    }
+
+    #[inline]
+    pub(crate) const fn child_dir_count_inline(self) -> u32 {
+        (self.meta >> CHILD_DIR_COUNT_SHIFT) & DIR_COUNT_OVERFLOW
+    }
+
+    #[inline]
+    pub(crate) const fn set_leaf_count_inline(&mut self, value: u32) {
+        self.meta =
+            (self.meta & !DIR_COUNT_OVERFLOW) | (value & DIR_COUNT_OVERFLOW);
+    }
+
+    #[inline]
+    pub(crate) const fn set_child_dir_count_inline(&mut self, value: u32) {
+        self.meta = (self.meta
+            & !(DIR_COUNT_OVERFLOW << CHILD_DIR_COUNT_SHIFT))
+            | ((value & DIR_COUNT_OVERFLOW) << CHILD_DIR_COUNT_SHIFT);
+    }
+
+    #[inline]
+    pub(crate) const fn flags(self) -> NodeFlags {
+        unpack_dir_flags((self.meta >> DIR_FLAGS_SHIFT) as u8)
+    }
+
+    #[inline]
+    pub(crate) const fn set_flags(&mut self, flags: NodeFlags) {
+        self.meta = (self.meta & 0x00FF_FFFF)
+            | ((pack_dir_flags(flags) as u32) << DIR_FLAGS_SHIFT);
+    }
 }
 
 #[allow(
     unsafe_code,
-    reason = "DirSlot is #[repr(C)] with twelve 4-byte fields and zero padding"
+    reason = "DirSlot is #[repr(C)] with nine 4-byte fields and zero padding"
 )]
 unsafe impl SpillPod for DirSlot {
     fn write_all_initialized(
@@ -192,10 +324,10 @@ unsafe impl SpillPod for DirSlot {
         file: &mut std::fs::File,
     ) -> std::io::Result<()> {
         const {
-            assert!(size_of::<Self>() == 48);
+            assert!(size_of::<Self>() == 36);
             assert!(align_of::<Self>() == 4);
         }
-        // SAFETY: `DirSlot` is `#[repr(C)]` of twelve 4-byte fields (48 bytes
+        // SAFETY: `DirSlot` is `#[repr(C)]` of nine 4-byte fields (36 bytes
         // total, 4-byte aligned) with zero uninitialized padding bytes.
         unsafe { write_zero_pad_pod(slice, file) }
     }
@@ -204,7 +336,7 @@ unsafe impl SpillPod for DirSlot {
         slice: &[Self],
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
-        // SAFETY: `DirSlot` is `#[repr(C)]` of twelve 4-byte fields with zero
+        // SAFETY: `DirSlot` is `#[repr(C)]` of nine 4-byte fields with zero
         // uninitialized padding bytes.
         unsafe { write_zero_pad_pod_to(slice, out) }
     }
@@ -337,6 +469,9 @@ pub struct RawLeafRef<'a> {
 pub struct TreeArena {
     pub root_path: PathBuf,
     dirs: Buf<DirSlot>,
+    /// Build-time next-sibling pointer per directory; cleared once
+    /// `dir_children_finalized == true`.
+    next_sibling_dir: Vec<u32>,
     /// Build-time tail pointer per directory for O(1) child-dir append;
     /// cleared once `dir_children_finalized == true`.
     last_child_dir: Vec<u32>,
@@ -354,6 +489,9 @@ pub struct TreeArena {
     deduped_links: Vec<NodeId>,
     overflow_bytes: Vec<u64>,
     overflow_files: FxHashMap<u32, u64>,
+    overflow_dirs: FxHashMap<u32, u32>,
+    overflow_leaf_counts: FxHashMap<u32, u32>,
+    overflow_child_dir_counts: FxHashMap<u32, u32>,
     overflow_times: FxHashMap<u32, i64>,
     /// Sparse per-leaf file count overrides for synthetic summary leaves
     /// (remote `--connected` pruned nodes and scan preview buckets). Always
@@ -377,6 +515,7 @@ impl Clone for TreeArena {
         Self {
             root_path: self.root_path.clone(),
             dirs,
+            next_sibling_dir: self.next_sibling_dir.clone(),
             last_child_dir: self.last_child_dir.clone(),
             dir_children_finalized: self.dir_children_finalized,
             leaves,
@@ -387,6 +526,9 @@ impl Clone for TreeArena {
             deduped_links: self.deduped_links.clone(),
             overflow_bytes: self.overflow_bytes.clone(),
             overflow_files: self.overflow_files.clone(),
+            overflow_dirs: self.overflow_dirs.clone(),
+            overflow_leaf_counts: self.overflow_leaf_counts.clone(),
+            overflow_child_dir_counts: self.overflow_child_dir_counts.clone(),
             overflow_times: self.overflow_times.clone(),
             leaf_file_overrides: self.leaf_file_overrides.clone(),
             base_scanned_at: self.base_scanned_at,
@@ -417,20 +559,18 @@ impl TreeArena {
             name: name_ref,
             parent: NO_DIR,
             first_child_dir: NO_DIR,
-            child_dir_count: NO_DIR,
             allocated_bytes: CompactBytes::default(),
             apparent_bytes: CompactBytes::default(),
-            files: 0,
-            dirs: 1,
+            files_dirs: DirSlot::pack_files_dirs(0, 1),
             modified: CompactTime::ZERO,
             leaf_block: BlockLoc::EMPTY,
-            leaf_count: 0,
-            flags: NodeFlags::new(NodeKind::Directory).0,
+            meta: DirSlot::pack_meta(0, 0, NodeFlags::new(NodeKind::Directory)),
         };
         let leaves = ChunkedBytes::for_policy(&policy);
         Self {
             root_path,
             dirs: Buf::from(vec![root]),
+            next_sibling_dir: vec![NO_DIR],
             last_child_dir: vec![NO_DIR],
             dir_children_finalized: false,
             leaves,
@@ -441,6 +581,9 @@ impl TreeArena {
             deduped_links: Vec::new(),
             overflow_bytes: Vec::new(),
             overflow_files: FxHashMap::default(),
+            overflow_dirs: FxHashMap::default(),
+            overflow_leaf_counts: FxHashMap::default(),
+            overflow_child_dir_counts: FxHashMap::default(),
             overflow_times: FxHashMap::default(),
             leaf_file_overrides: FxHashMap::default(),
             base_scanned_at: 0,
@@ -461,6 +604,9 @@ impl TreeArena {
         // Roughly 12-15% of filesystem nodes are directories.
         let expected_dirs = (expected_nodes / 6).max(1);
         arena.dirs.reserve(expected_dirs.saturating_sub(1));
+        arena
+            .next_sibling_dir
+            .reserve(expected_dirs.saturating_sub(1));
         arena
             .last_child_dir
             .reserve(expected_dirs.saturating_sub(1));
@@ -492,6 +638,9 @@ impl TreeArena {
         deduped_links: Vec<NodeId>,
         overflow_bytes: Vec<u64>,
         overflow_files: FxHashMap<u32, u64>,
+        overflow_dirs: FxHashMap<u32, u32>,
+        overflow_leaf_counts: FxHashMap<u32, u32>,
+        overflow_child_dir_counts: FxHashMap<u32, u32>,
         overflow_times: FxHashMap<u32, i64>,
         leaf_file_overrides: FxHashMap<NodeId, u64>,
         base_scanned_at: u64,
@@ -502,6 +651,7 @@ impl TreeArena {
         Self {
             root_path,
             dirs,
+            next_sibling_dir: Vec::new(),
             last_child_dir: Vec::new(),
             dir_children_finalized: true,
             leaves,
@@ -512,6 +662,9 @@ impl TreeArena {
             deduped_links,
             overflow_bytes,
             overflow_files,
+            overflow_dirs,
+            overflow_leaf_counts,
+            overflow_child_dir_counts,
             overflow_times,
             leaf_file_overrides,
             base_scanned_at,
@@ -582,16 +735,16 @@ impl TreeArena {
         let Some(slot) = self.dirs.get(dir_idx as usize) else {
             return;
         };
-        let kind = if leaf_idx < slot.leaf_count {
+        let leaf_count = self.dir_leaf_count(dir_idx, slot);
+        let kind = if leaf_idx < leaf_count {
             let block = self.leaves.get_maybe_staged(slot.leaf_block);
-            let Some(rec) =
-                LeafCursor::decode_at(&block, slot.leaf_count, leaf_idx)
+            let Some(rec) = LeafCursor::decode_at(&block, leaf_count, leaf_idx)
             else {
                 return;
             };
             rec.kind()
         } else if let Some(pending) = self.pending_leaves.get(&dir_idx)
-            && let Some(p) = pending.get((leaf_idx - slot.leaf_count) as usize)
+            && let Some(p) = pending.get((leaf_idx - leaf_count) as usize)
         {
             p.flags.kind()
         } else {
@@ -673,6 +826,20 @@ impl TreeArena {
         &self.overflow_files
     }
 
+    pub(crate) const fn overflow_dirs(&self) -> &FxHashMap<u32, u32> {
+        &self.overflow_dirs
+    }
+
+    pub(crate) const fn overflow_leaf_counts(&self) -> &FxHashMap<u32, u32> {
+        &self.overflow_leaf_counts
+    }
+
+    pub(crate) const fn overflow_child_dir_counts(
+        &self,
+    ) -> &FxHashMap<u32, u32> {
+        &self.overflow_child_dir_counts
+    }
+
     pub(crate) const fn overflow_times(&self) -> &FxHashMap<u32, i64> {
         &self.overflow_times
     }
@@ -714,13 +881,104 @@ impl TreeArena {
 
     #[inline]
     fn dir_files(&self, dir_idx: u32, slot: &DirSlot) -> u64 {
-        if slot.files == u32::MAX {
+        let inline = slot.files_inline();
+        if inline == FILES_DIRS_OVERFLOW {
             self.overflow_files
                 .get(&dir_idx)
                 .copied()
-                .unwrap_or_else(|| u64::from(u32::MAX))
+                .unwrap_or_else(|| u64::from(FILES_DIRS_OVERFLOW))
         } else {
-            u64::from(slot.files)
+            u64::from(inline)
+        }
+    }
+
+    #[inline]
+    fn dir_dirs(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let inline = slot.dirs_inline();
+        if inline == FILES_DIRS_OVERFLOW {
+            self.overflow_dirs
+                .get(&dir_idx)
+                .copied()
+                .unwrap_or(FILES_DIRS_OVERFLOW)
+        } else {
+            inline
+        }
+    }
+
+    #[inline]
+    fn dir_leaf_count(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let inline = slot.leaf_count_inline();
+        if inline == DIR_COUNT_OVERFLOW {
+            self.overflow_leaf_counts
+                .get(&dir_idx)
+                .copied()
+                .unwrap_or(DIR_COUNT_OVERFLOW)
+        } else {
+            inline
+        }
+    }
+
+    #[inline]
+    fn dir_child_dir_count(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let inline = slot.child_dir_count_inline();
+        if inline == DIR_COUNT_OVERFLOW {
+            self.overflow_child_dir_counts
+                .get(&dir_idx)
+                .copied()
+                .unwrap_or(DIR_COUNT_OVERFLOW)
+        } else {
+            inline
+        }
+    }
+
+    #[inline]
+    fn set_dir_leaf_count(&mut self, dir_idx: u32, count: u32) {
+        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
+        if count < DIR_COUNT_OVERFLOW {
+            slot.set_leaf_count_inline(count);
+            if !self.overflow_leaf_counts.is_empty() {
+                self.overflow_leaf_counts.remove(&dir_idx);
+            }
+        } else {
+            slot.set_leaf_count_inline(DIR_COUNT_OVERFLOW);
+            self.overflow_leaf_counts.insert(dir_idx, count);
+        }
+    }
+
+    #[inline]
+    fn set_dir_child_dir_count(&mut self, dir_idx: u32, count: u32) {
+        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
+        if count < DIR_COUNT_OVERFLOW {
+            slot.set_child_dir_count_inline(count);
+            if !self.overflow_child_dir_counts.is_empty() {
+                self.overflow_child_dir_counts.remove(&dir_idx);
+            }
+        } else {
+            slot.set_child_dir_count_inline(DIR_COUNT_OVERFLOW);
+            self.overflow_child_dir_counts.insert(dir_idx, count);
+        }
+    }
+
+    #[inline]
+    fn set_dir_files_dirs(&mut self, dir_idx: u32, files: u64, dirs: u32) {
+        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
+        if files < u64::from(FILES_DIRS_OVERFLOW) {
+            slot.set_files_inline(files as u32);
+            if !self.overflow_files.is_empty() {
+                self.overflow_files.remove(&dir_idx);
+            }
+        } else {
+            slot.set_files_inline(FILES_DIRS_OVERFLOW);
+            self.overflow_files.insert(dir_idx, files);
+        }
+        if dirs < FILES_DIRS_OVERFLOW {
+            slot.set_dirs_inline(dirs);
+            if !self.overflow_dirs.is_empty() {
+                self.overflow_dirs.remove(&dir_idx);
+            }
+        } else {
+            slot.set_dirs_inline(FILES_DIRS_OVERFLOW);
+            self.overflow_dirs.insert(dir_idx, dirs);
         }
     }
 
@@ -735,7 +993,7 @@ impl TreeArena {
 
     #[inline]
     fn dir_scanned_at(&self, dir_idx: u32, slot: &DirSlot) -> u64 {
-        if NodeFlags(slot.flags).has(NodeFlags::SCANNED_AT_OVERRIDE) {
+        if slot.flags().has(NodeFlags::SCANNED_AT_OVERRIDE) {
             self.scanned_at_overrides
                 .get(&dir_idx)
                 .copied()
@@ -767,8 +1025,10 @@ impl TreeArena {
                     .apparent_bytes
                     .decode(&self.overflow_bytes),
                 files: self.dir_files(idx, slot),
-                dirs: slot.dirs,
-                flags: NodeFlags(slot.flags & !NodeFlags::SCANNED_AT_OVERRIDE),
+                dirs: self.dir_dirs(idx, slot),
+                flags: NodeFlags(
+                    slot.flags().0 & !NodeFlags::SCANNED_AT_OVERRIDE,
+                ),
                 modified: self.dir_modified(idx, slot),
                 scanned_at: self.dir_scanned_at(idx, slot),
             }
@@ -776,15 +1036,15 @@ impl TreeArena {
             let dir_idx = id.dir_index();
             let leaf_idx = id.leaf_index();
             let slot = &self.dirs[dir_idx as usize];
-            if leaf_idx < slot.leaf_count {
+            let leaf_count = self.dir_leaf_count(dir_idx, slot);
+            if leaf_idx < leaf_count {
                 let block = self.leaves.get(slot.leaf_block);
-                let rec =
-                    LeafCursor::decode_at(block, slot.leaf_count, leaf_idx)
-                        .expect("leaf index in bounds");
+                let rec = LeafCursor::decode_at(block, leaf_count, leaf_idx)
+                    .expect("leaf index in bounds");
                 self.leaf_record_to_arena_node(dir_idx, leaf_idx, rec)
             } else {
                 let pending = &self.pending_leaves[&dir_idx];
-                let p = &pending[(leaf_idx - slot.leaf_count) as usize];
+                let p = &pending[(leaf_idx - leaf_count) as usize];
                 let mut flags = p.flags;
                 if self.is_deduped(id) {
                     flags.set(NodeFlags::DEDUPED_LINK, true);
@@ -837,15 +1097,15 @@ impl TreeArena {
             let dir_idx = id.dir_index();
             let leaf_idx = id.leaf_index();
             let slot = &self.dirs[dir_idx as usize];
-            if leaf_idx < slot.leaf_count {
+            let leaf_count = self.dir_leaf_count(dir_idx, slot);
+            if leaf_idx < leaf_count {
                 let block = self.leaves.get(slot.leaf_block);
-                let rec =
-                    LeafCursor::decode_at(block, slot.leaf_count, leaf_idx)
-                        .expect("leaf index in bounds");
+                let rec = LeafCursor::decode_at(block, leaf_count, leaf_idx)
+                    .expect("leaf index in bounds");
                 rec.name.as_str(&self.names)
             } else {
                 let pending = &self.pending_leaves[&dir_idx];
-                &pending[(leaf_idx - slot.leaf_count) as usize].name
+                &pending[(leaf_idx - leaf_count) as usize].name
             }
         }
     }
@@ -876,10 +1136,10 @@ impl TreeArena {
         }
         let is_override = scanned_at != self.base_scanned_at;
         let slot = &mut self.dirs.make_mut_slice()[idx as usize];
-        let mut flags = NodeFlags(slot.flags);
+        let mut flags = slot.flags();
         flags.set_status_tag(status.tag());
         flags.set(NodeFlags::SCANNED_AT_OVERRIDE, is_override);
-        slot.flags = flags.0;
+        slot.set_flags(flags);
         if is_override {
             self.scanned_at_overrides.insert(idx, scanned_at);
         } else {
@@ -907,9 +1167,9 @@ impl TreeArena {
         debug_assert!(id.is_dir());
         let idx = id.dir_index();
         let slot = &mut self.dirs.make_mut_slice()[idx as usize];
-        let mut flags = NodeFlags(slot.flags);
+        let mut flags = slot.flags();
         flags.set(bit, value);
-        slot.flags = flags.0;
+        slot.set_flags(flags);
         if bit == NodeFlags::HIDDEN {
             self.last_aggregate = None;
             self.sorted_metric = None;
@@ -939,16 +1199,7 @@ impl TreeArena {
             apparent_bytes,
             &mut self.overflow_bytes,
         );
-        if let Ok(f32) = u32::try_from(files)
-            && f32 != u32::MAX
-        {
-            slot.files = f32;
-            self.overflow_files.remove(&idx);
-        } else {
-            slot.files = u32::MAX;
-            self.overflow_files.insert(idx, files);
-        }
-        slot.dirs = dirs;
+        self.set_dir_files_dirs(idx, files, dirs);
         self.last_aggregate = None;
         self.sorted_metric = None;
     }
@@ -965,7 +1216,7 @@ impl TreeArena {
         let mut lasts = vec![NO_DIR; n];
         for idx in 0..n {
             let slot = &self.dirs[idx];
-            let count = slot.child_dir_count;
+            let count = self.dir_child_dir_count(idx as u32, slot);
             if count > 0 {
                 let start = slot.first_child_dir;
                 firsts[idx] = start;
@@ -978,8 +1229,10 @@ impl TreeArena {
         let dirs = self.dirs.make_mut_slice();
         for idx in 0..n {
             dirs[idx].first_child_dir = firsts[idx];
-            dirs[idx].child_dir_count = nexts[idx];
+            dirs[idx].set_child_dir_count_inline(0);
         }
+        self.overflow_child_dir_counts.clear();
+        self.next_sibling_dir = nexts;
         self.last_child_dir = lasts;
         self.dir_children_finalized = false;
         self.last_aggregate = None;
@@ -1018,16 +1271,14 @@ impl TreeArena {
             name: name_ref,
             parent: NO_DIR,
             first_child_dir: NO_DIR,
-            child_dir_count: NO_DIR,
             allocated_bytes: CompactBytes::default(),
             apparent_bytes: CompactBytes::default(),
-            files: 0,
-            dirs: 1,
+            files_dirs: DirSlot::pack_files_dirs(0, 1),
             modified: compact_mod,
             leaf_block: BlockLoc::EMPTY,
-            leaf_count: 0,
-            flags: dir_flags.0,
+            meta: DirSlot::pack_meta(0, 0, dir_flags),
         });
+        self.next_sibling_dir.push(NO_DIR);
         self.last_child_dir.push(NO_DIR);
         self.last_aggregate = None;
         self.sorted_metric = None;
@@ -1050,11 +1301,10 @@ impl TreeArena {
         debug_assert!(!self.dir_children_finalized);
         let p = parent_idx as usize;
         let prev = self.last_child_dir[p];
-        let dirs = self.dirs.make_mut_slice();
         if prev == NO_DIR {
-            dirs[p].first_child_dir = child_idx;
+            self.dirs.make_mut_slice()[p].first_child_dir = child_idx;
         } else {
-            dirs[prev as usize].child_dir_count = child_idx;
+            self.next_sibling_dir[prev as usize] = child_idx;
         }
         self.last_child_dir[p] = child_idx;
     }
@@ -1091,16 +1341,14 @@ impl TreeArena {
             name: name_ref,
             parent: parent_idx,
             first_child_dir: NO_DIR,
-            child_dir_count: NO_DIR,
             allocated_bytes: CompactBytes::default(),
             apparent_bytes: CompactBytes::default(),
-            files: 0,
-            dirs: 1,
+            files_dirs: DirSlot::pack_files_dirs(0, 1),
             modified: compact_mod,
             leaf_block: BlockLoc::EMPTY,
-            leaf_count: 0,
-            flags: dir_flags.0,
+            meta: DirSlot::pack_meta(0, 0, dir_flags),
         });
+        self.next_sibling_dir.push(NO_DIR);
         self.last_child_dir.push(NO_DIR);
         self.link_child_dir(parent_idx, idx);
         NodeId::dir(idx)
@@ -1124,7 +1372,8 @@ impl TreeArena {
         }
         let dir_idx = dir_id.dir_index();
         debug_assert_eq!(
-            self.dirs[dir_idx as usize].leaf_count, 0,
+            self.dir_leaf_count(dir_idx, &self.dirs[dir_idx as usize]),
+            0,
             "commit_dir_leaves called on directory that already has leaves"
         );
         let mut dict_ids: Vec<u32> = Vec::with_capacity(raw_leaves.len());
@@ -1163,9 +1412,8 @@ impl TreeArena {
         });
         encode_block_iter(iter, sorted_flags, scratch);
         let loc = self.leaves.push(scratch);
-        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
-        slot.leaf_block = loc;
-        slot.leaf_count = raw_leaves.len() as u32;
+        self.dirs.make_mut_slice()[dir_idx as usize].leaf_block = loc;
+        self.set_dir_leaf_count(dir_idx, raw_leaves.len() as u32);
         self.total_leaves += raw_leaves.len();
         self.last_aggregate = None;
         self.sorted_metric = None;
@@ -1194,7 +1442,8 @@ impl TreeArena {
         }
         let dir_idx = dir_id.dir_index();
         debug_assert_eq!(
-            self.dirs[dir_idx as usize].leaf_count, 0,
+            self.dir_leaf_count(dir_idx, &self.dirs[dir_idx as usize]),
+            0,
             "commit_dir_leaves_ref called on directory that already has leaves"
         );
         let mut dict_ids: Vec<u32> = Vec::with_capacity(count);
@@ -1244,9 +1493,8 @@ impl TreeArena {
         });
         encode_block_iter(iter, sorted_flags, scratch);
         let loc = self.leaves.push(scratch);
-        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
-        slot.leaf_block = loc;
-        slot.leaf_count = count as u32;
+        self.dirs.make_mut_slice()[dir_idx as usize].leaf_block = loc;
+        self.set_dir_leaf_count(dir_idx, count as u32);
         self.total_leaves += count;
         self.last_aggregate = None;
         self.sorted_metric = None;
@@ -1271,7 +1519,8 @@ impl TreeArena {
             return self.add_dir(parent, name, modified, flags, 0);
         }
         let dir_idx = parent.dir_index();
-        let base_count = self.dirs[dir_idx as usize].leaf_count;
+        let base_count =
+            self.dir_leaf_count(dir_idx, &self.dirs[dir_idx as usize]);
         let pending = self.pending_leaves.entry(dir_idx).or_default();
         let leaf_idx = base_count + pending.len() as u32;
         pending.push(PendingLeaf {
@@ -1318,7 +1567,8 @@ impl TreeArena {
         } else {
             let dir_idx = node.dir_index();
             let leaf_idx = node.leaf_index();
-            let packed_count = self.dirs[dir_idx as usize].leaf_count;
+            let packed_count =
+                self.dir_leaf_count(dir_idx, &self.dirs[dir_idx as usize]);
             if leaf_idx >= packed_count {
                 if let Some(pending) = self.pending_leaves.get_mut(&dir_idx)
                     && let Some(leaf) =
@@ -1333,8 +1583,8 @@ impl TreeArena {
                 let block =
                     self.leaves.get_maybe_staged(slot.leaf_block).into_owned();
                 let header = BlockHeader::parse(&block);
-                let mut recs = Vec::with_capacity(slot.leaf_count as usize);
-                let mut cursor = LeafCursor::new(&block, slot.leaf_count);
+                let mut recs = Vec::with_capacity(packed_count as usize);
+                let mut cursor = LeafCursor::new(&block, packed_count);
                 while let Some((idx, mut rec)) = cursor.next_leaf() {
                     if idx == leaf_idx {
                         rec.flags.set(NodeFlags::HAS_HARDLINK, true);
@@ -1362,7 +1612,7 @@ impl TreeArena {
         let mut scratch = Vec::new();
         for (dir_idx, pending) in pending_map {
             let slot = self.dirs[dir_idx as usize];
-            let existing_count = slot.leaf_count;
+            let existing_count = self.dir_leaf_count(dir_idx, &slot);
             let total_count = existing_count as usize + pending.len();
             if existing_count == 0 {
                 let mut recs = Vec::with_capacity(total_count);
@@ -1380,9 +1630,7 @@ impl TreeArena {
                 }
                 encode_block(&recs, 0, &mut scratch);
                 let loc = self.leaves.push(&scratch);
-                let dst = &mut self.dirs.make_mut_slice()[dir_idx as usize];
-                dst.leaf_block = loc;
-                dst.leaf_count = total_count as u32;
+                self.dirs.make_mut_slice()[dir_idx as usize].leaf_block = loc;
             } else {
                 let old_block =
                     self.leaves.get_maybe_staged(slot.leaf_block).into_owned();
@@ -1435,10 +1683,9 @@ impl TreeArena {
                 }
                 encode_block(&recs, 0, &mut scratch);
                 let loc = self.leaves.replace(slot.leaf_block, &scratch);
-                let dst = &mut self.dirs.make_mut_slice()[dir_idx as usize];
-                dst.leaf_block = loc;
-                dst.leaf_count = total_count as u32;
+                self.dirs.make_mut_slice()[dir_idx as usize].leaf_block = loc;
             }
+            self.set_dir_leaf_count(dir_idx, total_count as u32);
         }
     }
 
@@ -1449,13 +1696,16 @@ impl TreeArena {
     pub fn finish_building_from(&mut self, root: NodeId) {
         debug_assert!(root.is_dir());
         self.flush_pending_leaves();
+        // Seal leaves and drop `NameDict`'s build-time Bloom filter & lookup
+        // table BEFORE BFS directory permutation so they never overlap in peak
+        // RAM.
+        self.leaves.finish_stage1(&mut self.spill);
+        self.leaves.seal();
+        self.names.seal();
         if !self.dir_children_finalized || root != NodeId::ROOT {
             self.ensure_unfinalized();
             self.finalize_bfs_dirs_from(root.dir_index());
         }
-        self.leaves.finish_stage1(&mut self.spill);
-        self.leaves.seal();
-        self.names.seal();
         self.dirs.shrink_to_fit();
     }
 
@@ -1464,72 +1714,129 @@ impl TreeArena {
     /// build-time interning tables.
     pub fn finish_building(&mut self) {
         self.flush_pending_leaves();
-        if !self.dir_children_finalized {
-            self.finalize_bfs_dirs_from(0);
-        }
         self.leaves.finish_stage1(&mut self.spill);
         self.leaves.seal();
         self.names.seal();
+        if !self.dir_children_finalized {
+            self.finalize_bfs_dirs_from(0);
+        }
         self.dirs.shrink_to_fit();
     }
 
-    /// Reorder `dirs` into BFS level order starting from `root_old_idx` so
-    /// every directory's direct child dirs sit contiguously at
-    /// `[first_child_dir .. first_child_dir + count]` and every child index is
-    /// strictly greater than its parent index.
+    /// Reorder `dirs` in place into BFS level order starting from
+    /// `root_old_idx` so every directory's direct child dirs sit contiguously
+    /// at `[first_child_dir .. first_child_dir + count]` and every child index
+    /// is strictly greater than its parent index.
+    ///
+    /// Uses an O(N) cycle-following in-place permutation so we never hold two
+    /// full copies of `dirs` in memory at once.
     fn finalize_bfs_dirs_from(&mut self, root_old_idx: u32) {
         let n = self.dirs.len();
         if n == 0 {
+            self.next_sibling_dir.clear();
+            self.next_sibling_dir.shrink_to_fit();
+            self.last_child_dir.clear();
+            self.last_child_dir.shrink_to_fit();
             self.dir_children_finalized = true;
             return;
         }
-        let old_dirs = self.dirs.as_slice();
+        let next_sibling = std::mem::take(&mut self.next_sibling_dir);
+        drop(std::mem::take(&mut self.last_child_dir));
+
         let mut old_to_new = vec![NO_DIR; n];
-        let mut new_dirs: Vec<DirSlot> = Vec::with_capacity(n);
-        let mut queue: VecDeque<u32> = VecDeque::with_capacity(n.min(4096));
-
+        // Serves as both the BFS queue and the `new_idx -> old_idx` permutation
+        // table.
+        let mut bfs_order: Vec<u32> = Vec::with_capacity(n);
         old_to_new[root_old_idx as usize] = 0;
-        new_dirs.push(old_dirs[root_old_idx as usize]);
-        new_dirs[0].parent = NO_DIR;
-        new_dirs[0].first_child_dir = 0;
-        new_dirs[0].child_dir_count = 0;
-        queue.push_back(root_old_idx);
+        bfs_order.push(root_old_idx);
 
-        while let Some(old_parent) = queue.pop_front() {
-            let new_parent = old_to_new[old_parent as usize];
-            let first = new_dirs.len() as u32;
-            let mut count = 0u32;
-            let mut cur = old_dirs[old_parent as usize].first_child_dir;
+        let mut head = 0usize;
+        while head < bfs_order.len() {
+            let old_parent = bfs_order[head];
+            head += 1;
+            let first_new = bfs_order.len() as u32;
+            let mut cur = self.dirs[old_parent as usize].first_child_dir;
             while cur != NO_DIR {
-                let next_sib = old_dirs[cur as usize].child_dir_count;
-                let new_idx = new_dirs.len() as u32;
+                let new_idx = bfs_order.len() as u32;
                 old_to_new[cur as usize] = new_idx;
-                let mut slot = old_dirs[cur as usize];
-                slot.parent = new_parent;
-                slot.first_child_dir = 0;
-                slot.child_dir_count = 0;
-                new_dirs.push(slot);
-                queue.push_back(cur);
-                count += 1;
-                cur = next_sib;
+                bfs_order.push(cur);
+                cur = next_sibling[cur as usize];
             }
-            new_dirs[new_parent as usize].first_child_dir = first;
-            new_dirs[new_parent as usize].child_dir_count = count;
+            let count = bfs_order.len() as u32 - first_new;
+            self.dirs.make_mut_slice()[old_parent as usize].first_child_dir =
+                if count == 0 { 0 } else { first_new };
+            self.set_dir_child_dir_count(old_parent, count);
+        }
+        drop(next_sibling);
+
+        let reachable_len = bfs_order.len();
+        {
+            let dirs_mut = self.dirs.make_mut_slice();
+            for &old_idx in &bfs_order {
+                let slot = &mut dirs_mut[old_idx as usize];
+                if old_idx == root_old_idx {
+                    slot.parent = NO_DIR;
+                } else {
+                    slot.parent = old_to_new[slot.parent as usize];
+                }
+            }
+        }
+
+        // Complete `bfs_order` into a bijection on `0..n` when unreachable
+        // directories exist (e.g. replaced subtrees or detached placeholder
+        // roots), permute `dirs` in place, then truncate to `reachable_len`.
+        if reachable_len < n {
+            for (old_idx, &mapped) in old_to_new.iter().enumerate() {
+                if mapped == NO_DIR {
+                    bfs_order.push(old_idx as u32);
+                }
+            }
+        }
+        {
+            let dirs_mut = self.dirs.make_mut_slice();
+            for i in 0..n {
+                if bfs_order[i] == NO_DIR || bfs_order[i] as usize == i {
+                    bfs_order[i] = NO_DIR;
+                    continue;
+                }
+                let saved = dirs_mut[i];
+                let mut cur = i;
+                loop {
+                    let src = bfs_order[cur] as usize;
+                    bfs_order[cur] = NO_DIR;
+                    if src == i {
+                        dirs_mut[cur] = saved;
+                        break;
+                    }
+                    dirs_mut[cur] = dirs_mut[src];
+                    cur = src;
+                }
+            }
+        }
+        drop(bfs_order);
+
+        if reachable_len < n {
+            self.dirs.truncate(reachable_len);
         }
 
         // Remap directory indices in sparse side tables, dropping unreachable
         // entries (e.g. replaced subtrees).
-        self.remap_side_tables(&old_to_new);
+        self.remap_side_tables(&old_to_new, true);
+        drop(old_to_new);
 
-        self.total_leaves =
-            new_dirs.iter().map(|s| s.leaf_count as usize).sum();
-        self.dirs = Buf::from(new_dirs);
-        self.last_child_dir.clear();
-        self.last_child_dir.shrink_to_fit();
+        if reachable_len < n {
+            self.total_leaves = (0..reachable_len)
+                .map(|i| self.dir_leaf_count(i as u32, &self.dirs[i]) as usize)
+                .sum();
+        }
         self.dir_children_finalized = true;
     }
 
-    fn remap_side_tables(&mut self, old_to_new: &[u32]) {
+    fn remap_side_tables(
+        &mut self,
+        old_to_new: &[u32],
+        remap_child_dir_counts: bool,
+    ) {
         if !self.hardlinks.is_empty() {
             let mut kept = Vec::with_capacity(self.hardlinks.len());
             for link in &self.hardlinks {
@@ -1579,6 +1886,34 @@ impl TreeArena {
                 }
             }
         }
+        if !self.overflow_dirs.is_empty() {
+            let old = std::mem::take(&mut self.overflow_dirs);
+            for (k, v) in old {
+                let nk = old_to_new.get(k as usize).copied().unwrap_or(NO_DIR);
+                if nk != NO_DIR {
+                    self.overflow_dirs.insert(nk, v);
+                }
+            }
+        }
+        if !self.overflow_leaf_counts.is_empty() {
+            let old = std::mem::take(&mut self.overflow_leaf_counts);
+            for (k, v) in old {
+                let nk = old_to_new.get(k as usize).copied().unwrap_or(NO_DIR);
+                if nk != NO_DIR {
+                    self.overflow_leaf_counts.insert(nk, v);
+                }
+            }
+        }
+        if remap_child_dir_counts && !self.overflow_child_dir_counts.is_empty()
+        {
+            let old = std::mem::take(&mut self.overflow_child_dir_counts);
+            for (k, v) in old {
+                let nk = old_to_new.get(k as usize).copied().unwrap_or(NO_DIR);
+                if nk != NO_DIR {
+                    self.overflow_child_dir_counts.insert(nk, v);
+                }
+            }
+        }
         if !self.overflow_times.is_empty() {
             let old = std::mem::take(&mut self.overflow_times);
             for (k, v) in old {
@@ -1617,18 +1952,20 @@ impl TreeArena {
         if !parent.is_dir() {
             return ChildDirsIter::empty();
         }
-        let slot = &self.dirs[parent.dir_index() as usize];
+        let dir_idx = parent.dir_index();
+        let slot = &self.dirs[dir_idx as usize];
         if self.dir_children_finalized {
+            let count = self.dir_child_dir_count(dir_idx, slot);
             ChildDirsIter {
                 mode: ChildDirsMode::Slice {
                     cur: slot.first_child_dir,
-                    end: slot.first_child_dir + slot.child_dir_count,
+                    end: slot.first_child_dir + count,
                 },
             }
         } else {
             ChildDirsIter {
                 mode: ChildDirsMode::Linked {
-                    dirs: self.dirs.as_slice(),
+                    next_sibling: &self.next_sibling_dir,
                     cur: slot.first_child_dir,
                 },
             }
@@ -1644,12 +1981,13 @@ impl TreeArena {
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
         let dir_len = if self.dir_children_finalized {
-            slot.child_dir_count as usize
+            self.dir_child_dir_count(dir_idx, slot) as usize
         } else {
             self.child_dirs(parent).count()
         };
+        let leaf_len = self.dir_leaf_count(dir_idx, slot) as usize;
         let pending_len = self.pending_leaves.get(&dir_idx).map_or(0, Vec::len);
-        dir_len + slot.leaf_count as usize + pending_len
+        dir_len + leaf_len + pending_len
     }
 
     /// Direct child count split into `(child_dirs, direct_leaves)`.
@@ -1661,15 +1999,16 @@ impl TreeArena {
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
         let dir_len = if self.dir_children_finalized {
-            slot.child_dir_count
+            self.dir_child_dir_count(dir_idx, slot)
         } else {
             self.child_dirs(parent).count() as u32
         };
+        let leaf_len = self.dir_leaf_count(dir_idx, slot);
         let pending_len = self
             .pending_leaves
             .get(&dir_idx)
             .map_or(0, |v| v.len() as u32);
-        (dir_len, slot.leaf_count + pending_len)
+        (dir_len, leaf_len + pending_len)
     }
 
     /// True if `parent` has any hidden direct leaf according to its leaf block
@@ -1681,7 +2020,7 @@ impl TreeArena {
         }
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
-        if slot.leaf_count > 0 {
+        if self.dir_leaf_count(dir_idx, slot) > 0 {
             let hdr = BlockHeader::parse(self.leaves.get(slot.leaf_block));
             if hdr.flags & BLOCK_HAS_HIDDEN != 0 {
                 return true;
@@ -1705,19 +2044,20 @@ impl TreeArena {
         }
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
+        let leaf_count = self.dir_leaf_count(dir_idx, slot);
         let pending_len = self
             .pending_leaves
             .get(&dir_idx)
             .map_or(0, |v| v.len() as u32);
         let dir_iter = self.child_dirs(parent);
-        let leaf_cursor = if slot.leaf_count > 0 {
-            LeafCursor::new(self.leaves.get(slot.leaf_block), slot.leaf_count)
+        let leaf_cursor = if leaf_count > 0 {
+            LeafCursor::new(self.leaves.get(slot.leaf_block), leaf_count)
         } else {
             LeafCursor::new(&[], 0)
         };
         let merge_metric = if self.dir_children_finalized && pending_len == 0 {
             self.sorted_metric.filter(|&m| {
-                slot.leaf_count <= 1
+                leaf_count <= 1
                     || (BlockHeader::parse(self.leaves.get(slot.leaf_block))
                         .flags
                         & metric_block_flag(m)
@@ -1731,7 +2071,7 @@ impl TreeArena {
             dir_idx,
             dir_iter,
             leaf_cursor,
-            slot.leaf_count,
+            leaf_count,
             pending_len,
             merge_metric,
         )
@@ -1750,8 +2090,8 @@ impl TreeArena {
         if !self.dir_children_finalized || pending_len > 0 {
             return self.children(parent).nth(index);
         }
-        let dir_len = slot.child_dir_count as usize;
-        let leaf_len = slot.leaf_count as usize;
+        let dir_len = self.dir_child_dir_count(dir_idx, slot) as usize;
+        let leaf_len = self.dir_leaf_count(dir_idx, slot) as usize;
         if index >= dir_len + leaf_len {
             return None;
         }
@@ -1829,8 +2169,9 @@ impl TreeArena {
         }
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
-        let cursor = if slot.leaf_count > 0 {
-            LeafCursor::new(self.leaves.get(slot.leaf_block), slot.leaf_count)
+        let leaf_count = self.dir_leaf_count(dir_idx, slot);
+        let cursor = if leaf_count > 0 {
+            LeafCursor::new(self.leaves.get(slot.leaf_block), leaf_count)
         } else {
             LeafCursor::new(&[], 0)
         };
@@ -1839,7 +2180,7 @@ impl TreeArena {
             arena: self,
             dir_idx,
             cursor,
-            packed_count: slot.leaf_count,
+            packed_count: leaf_count,
             pending: pending.unwrap_or(&[]),
             pending_pos: 0,
         }
@@ -1898,8 +2239,9 @@ impl TreeArena {
                 old_dirs_set.insert(d);
             }
             let slot = &self.dirs[d as usize];
+            let leaf_count = self.dir_leaf_count(d, slot);
             self.total_leaves =
-                self.total_leaves.saturating_sub(slot.leaf_count as usize);
+                self.total_leaves.saturating_sub(leaf_count as usize);
             if let Some(pending) = self.pending_leaves.remove(&d) {
                 self.total_leaves =
                     self.total_leaves.saturating_sub(pending.len());
@@ -1907,7 +2249,7 @@ impl TreeArena {
             let mut cur = slot.first_child_dir;
             while cur != NO_DIR {
                 stack.push(cur);
-                cur = self.dirs[cur as usize].child_dir_count;
+                cur = self.next_sibling_dir[cur as usize];
             }
         }
         old_dirs_set.insert(target_idx);
@@ -1917,6 +2259,9 @@ impl TreeArena {
             .retain(|id| !old_dirs_set.contains(&id.dir_index()));
         self.leaf_file_overrides
             .retain(|id, _| !old_dirs_set.contains(&id.dir_index()));
+        self.overflow_leaf_counts
+            .retain(|d, _| !old_dirs_set.contains(d));
+        self.overflow_dirs.retain(|d, _| !old_dirs_set.contains(d));
 
         let src_root = replacement.root();
         let src_node = replacement.node(src_root);
@@ -1924,8 +2269,8 @@ impl TreeArena {
             let dst = &mut self.dirs.make_mut_slice()[target_idx as usize];
             dst.first_child_dir = NO_DIR;
             dst.leaf_block = BlockLoc::EMPTY;
-            dst.leaf_count = 0;
-            dst.flags = src_node.flags.0;
+            dst.set_leaf_count_inline(0);
+            dst.set_flags(src_node.flags);
         }
         self.last_child_dir[target_idx as usize] = NO_DIR;
         self.set_dir_modified(target, src_node.modified);
@@ -2057,7 +2402,7 @@ impl TreeArena {
         let src_node = self.node(sub_root);
         let out_root = out.root();
         out.set_dir_modified(out_root, src_node.modified);
-        out.dirs.make_mut_slice()[0].flags = src_node.flags.0;
+        out.dirs.make_mut_slice()[0].set_flags(src_node.flags);
         out.set_dir_status(out_root, src_node.status());
         out.set_dir_totals(
             out_root,
@@ -2084,7 +2429,7 @@ impl TreeArena {
         let src_node = self.node(sub_root);
         let out_root = out.root();
         out.set_dir_modified(out_root, src_node.modified);
-        out.dirs.make_mut_slice()[0].flags = src_node.flags.0;
+        out.dirs.make_mut_slice()[0].set_flags(src_node.flags);
         out.set_dir_status(out_root, src_node.status());
         out.set_dir_totals(
             out_root,
@@ -2124,11 +2469,12 @@ impl TreeArena {
             let src_dir_idx = src_dir.dir_index();
             let dst_dir_idx = dst_dir.dir_index();
             let slot = self.dirs[src_dir_idx as usize];
+            let leaf_count = self.dir_leaf_count(src_dir_idx, &slot);
             let mut raw_leaves = Vec::new();
-            if slot.leaf_count > 0 {
+            if leaf_count > 0 {
                 let block =
                     self.leaves.get_maybe_staged(slot.leaf_block).into_owned();
-                let mut cursor = LeafCursor::new(&block, slot.leaf_count);
+                let mut cursor = LeafCursor::new(&block, leaf_count);
                 while let Some((_, rec)) = cursor.next_leaf() {
                     raw_leaves.push(RawLeaf {
                         name: rec.name.as_str(&self.names).to_owned(),
@@ -2224,10 +2570,11 @@ impl TreeArena {
             }
             let idx = id.dir_index();
             let slot = &self.dirs[idx as usize];
+            let leaf_count = self.dir_leaf_count(idx, slot);
             let pending = self.pending_leaves.get(&idx).map_or(0, Vec::len);
             count = count
                 .saturating_add(1)
-                .saturating_add(slot.leaf_count as usize)
+                .saturating_add(leaf_count as usize)
                 .saturating_add(pending);
             if count >= threshold {
                 return true;
@@ -2298,19 +2645,19 @@ impl TreeArena {
 
         // Precompute per-dir hidden ancestry when `include_hidden == false`
         // (strict BFS order guarantees parent < child).
-        let dir_under_hidden: Vec<bool> =
-            if !include_hidden && !self.hardlinks.is_empty() {
-                let dirs = self.dirs.as_slice();
-                let mut hidden = vec![false; n];
-                for i in 1..n {
-                    let p = dirs[i].parent as usize;
-                    hidden[i] = NodeFlags(dirs[i].flags).has(NodeFlags::HIDDEN)
-                        || hidden[p];
-                }
-                hidden
-            } else {
-                Vec::new()
-            };
+        let dir_under_hidden: Vec<bool> = if !include_hidden
+            && !self.hardlinks.is_empty()
+        {
+            let dirs = self.dirs.as_slice();
+            let mut hidden = vec![false; n];
+            for i in 1..n {
+                let p = dirs[i].parent as usize;
+                hidden[i] = dirs[i].flags().has(NodeFlags::HIDDEN) || hidden[p];
+            }
+            hidden
+        } else {
+            Vec::new()
+        };
 
         // Mark duplicate hardlink leaves out-of-line in `deduped_links` so
         // packed leaf blocks (and Stage 1 spill mappings) stay immutable.
@@ -2337,124 +2684,159 @@ impl TreeArena {
             self.deduped_links.sort_unstable();
             self.deduped_links.dedup();
         }
+        drop(dir_under_hidden);
 
-        // Pass 1: Compute direct leaf totals per directory in parallel!
-        let dirs_slice = self.dirs.as_slice();
-        let leaves_ref = &self.leaves;
-        let deduped_ref = &self.deduped_links;
-        let compute_dir_leaves = |dir_idx: usize| -> (u64, u64, u64, i64) {
-            let slot = &dirs_slice[dir_idx];
-            if slot.leaf_count == 0 {
-                return (0, 0, 0, i64::MIN);
-            }
-            let block = leaves_ref.get(slot.leaf_block);
-            let hdr = BlockHeader::parse(block);
-            let check_hidden =
-                !include_hidden && (hdr.flags & BLOCK_HAS_HIDDEN != 0);
-            let check_dedup = !deduped_ref.is_empty()
-                && (hdr.flags & BLOCK_HAS_HARDLINKS != 0);
-            let mut alloc = 0u64;
-            let mut app = 0u64;
-            let mut files = 0u64;
-            let mut newest = i64::MIN;
-            let mut cursor = LeafCursor::new(block, slot.leaf_count);
-            while let Some((leaf_idx, rec)) = cursor.next_leaf() {
-                if check_hidden && rec.hidden() {
-                    continue;
-                }
-                let leaf_id = NodeId::leaf(dir_idx as u32, leaf_idx);
-                let is_dup = check_dedup
-                    && rec.has_hardlink()
-                    && deduped_ref.binary_search(&leaf_id).is_ok();
-                if !is_dup {
-                    alloc = alloc.saturating_add(rec.allocated_bytes);
-                    app = app.saturating_add(rec.apparent_bytes);
-                }
-                let f = self.leaf_files(leaf_id, rec.kind());
-                files = files.saturating_add(f);
-                if rec.modified > newest {
-                    newest = rec.modified;
-                }
-            }
-            (alloc, app, files, newest)
-        };
-
-        let leaf_totals: Vec<(u64, u64, u64, i64)> = if n >= 2048 {
-            (0..n).into_par_iter().map(compute_dir_leaves).collect()
-        } else {
-            (0..n).map(compute_dir_leaves).collect()
-        };
-
-        // Pass 2: Bottom-up directory roll-up in strict reverse BFS order
-        // (every child dir index > parent dir index).
-        let mut alloc_totals = vec![0u64; n];
-        let mut app_totals = vec![0u64; n];
-        let mut file_totals = vec![0u64; n];
-        let mut dir_totals = vec![1u32; n];
-        let mut mod_totals = vec![0i64; n];
-
-        for i in (0..n).rev() {
-            let slot = &self.dirs[i];
-            let (mut alloc, mut app, mut files, leaf_mod) = leaf_totals[i];
-            let mut dirs_cnt = 1u32;
-            let mut newest = self.dir_modified(i as u32, slot).max(leaf_mod);
-            let start = slot.first_child_dir as usize;
-            let end = start + slot.child_dir_count as usize;
-            for child_idx in start..end {
-                let child = &self.dirs[child_idx];
-                if !include_hidden
-                    && NodeFlags(child.flags).has(NodeFlags::HIDDEN)
-                {
-                    continue;
-                }
-                alloc = alloc.saturating_add(alloc_totals[child_idx]);
-                app = app.saturating_add(app_totals[child_idx]);
-                files = files.saturating_add(file_totals[child_idx]);
-                dirs_cnt = dirs_cnt.saturating_add(dir_totals[child_idx]);
-                if mod_totals[child_idx] > newest {
-                    newest = mod_totals[child_idx];
-                }
-            }
-            alloc_totals[i] = alloc;
-            app_totals[i] = app;
-            file_totals[i] = files;
-            dir_totals[i] = dirs_cnt;
-            mod_totals[i] = newest;
-        }
-
-        // Write derived totals back into `dirs` in one pass.
-        let dirs_mut = self.dirs.make_mut_slice();
-        for i in 0..n {
-            let slot = &mut dirs_mut[i];
-            slot.allocated_bytes = CompactBytes::replace(
-                slot.allocated_bytes,
-                alloc_totals[i],
-                &mut self.overflow_bytes,
-            );
-            slot.apparent_bytes = CompactBytes::replace(
-                slot.apparent_bytes,
-                app_totals[i],
-                &mut self.overflow_bytes,
-            );
-            let f = file_totals[i];
-            if let Ok(f32) = u32::try_from(f)
-                && f32 != u32::MAX
+        // Materialize `dirs` once up front if spilled, then roll up bottom-up
+        // in 64K-dir reverse BFS chunks so peak temporary RAM stays bounded at
+        // ~2 MiB regardless of tree size (instead of ~68 B/dir across the whole
+        // arena). Every child index is strictly > parent index in BFS order, so
+        // every child directory already has its final derived totals stored in
+        // `self.dirs[child_idx]` before its parent is processed.
+        let _ = self.dirs.make_mut_slice();
+        let agg_chunk: usize = 65_536;
+        let mut chunk_leaves: Vec<(u64, u64, u64, i64)> =
+            Vec::with_capacity(n.min(agg_chunk));
+        let mut chunk_end = n;
+        while chunk_end > 0 {
+            let chunk_start = chunk_end.saturating_sub(agg_chunk);
+            let chunk_len = chunk_end - chunk_start;
             {
-                slot.files = f32;
-                self.overflow_files.remove(&(i as u32));
-            } else {
-                slot.files = u32::MAX;
-                self.overflow_files.insert(i as u32, f);
+                let dirs_slice = self.dirs.as_slice();
+                let leaves_ref = &self.leaves;
+                let deduped_ref = &self.deduped_links;
+                let overflow_leaf_counts = &self.overflow_leaf_counts;
+                let leaf_file_overrides = &self.leaf_file_overrides;
+                let compute_dir_leaves =
+                    |dir_idx: usize| -> (u64, u64, u64, i64) {
+                        let slot = &dirs_slice[dir_idx];
+                        let leaf_count = {
+                            let inline = slot.leaf_count_inline();
+                            if inline == DIR_COUNT_OVERFLOW {
+                                overflow_leaf_counts
+                                    .get(&(dir_idx as u32))
+                                    .copied()
+                                    .unwrap_or(DIR_COUNT_OVERFLOW)
+                            } else {
+                                inline
+                            }
+                        };
+                        if leaf_count == 0 {
+                            return (0, 0, 0, i64::MIN);
+                        }
+                        let block = leaves_ref.get(slot.leaf_block);
+                        let hdr = BlockHeader::parse(block);
+                        let check_hidden = !include_hidden
+                            && (hdr.flags & BLOCK_HAS_HIDDEN != 0);
+                        let check_dedup = !deduped_ref.is_empty()
+                            && (hdr.flags & BLOCK_HAS_HARDLINKS != 0);
+                        let mut alloc = 0u64;
+                        let mut app = 0u64;
+                        let mut files = 0u64;
+                        let mut newest = i64::MIN;
+                        let mut cursor = LeafCursor::new(block, leaf_count);
+                        while let Some((leaf_idx, rec)) = cursor.next_leaf() {
+                            if check_hidden && rec.hidden() {
+                                continue;
+                            }
+                            let leaf_id =
+                                NodeId::leaf(dir_idx as u32, leaf_idx);
+                            let is_dup = check_dedup
+                                && rec.has_hardlink()
+                                && deduped_ref.binary_search(&leaf_id).is_ok();
+                            if !is_dup {
+                                alloc =
+                                    alloc.saturating_add(rec.allocated_bytes);
+                                app = app.saturating_add(rec.apparent_bytes);
+                            }
+                            let f = if !leaf_file_overrides.is_empty()
+                                && let Some(&count) =
+                                    leaf_file_overrides.get(&leaf_id)
+                            {
+                                count
+                            } else {
+                                u64::from(rec.kind() == NodeKind::File)
+                            };
+                            files = files.saturating_add(f);
+                            if rec.modified > newest {
+                                newest = rec.modified;
+                            }
+                        }
+                        (alloc, app, files, newest)
+                    };
+
+                chunk_leaves.clear();
+                if chunk_len >= 2048 {
+                    (chunk_start..chunk_end)
+                        .into_par_iter()
+                        .map(compute_dir_leaves)
+                        .collect_into_vec(&mut chunk_leaves);
+                } else {
+                    chunk_leaves.extend(
+                        (chunk_start..chunk_end).map(compute_dir_leaves),
+                    );
+                }
             }
-            slot.dirs = dir_totals[i];
-            let m = mod_totals[i];
-            if let Some(ct) = CompactTime::try_inline(m) {
-                slot.modified = ct;
-                self.overflow_times.remove(&(i as u32));
-            } else {
-                slot.modified = CompactTime::from_raw(CompactTime::OVERFLOW);
-                self.overflow_times.insert(i as u32, m);
+
+            for i in (chunk_start..chunk_end).rev() {
+                let slot = self.dirs[i];
+                let (mut alloc, mut app, mut files, leaf_mod) =
+                    chunk_leaves[i - chunk_start];
+                let mut dirs_cnt = 1u32;
+                let mut newest =
+                    self.dir_modified(i as u32, &slot).max(leaf_mod);
+                let start = slot.first_child_dir as usize;
+                let end =
+                    start + self.dir_child_dir_count(i as u32, &slot) as usize;
+                for child_idx in start..end {
+                    let child = &self.dirs[child_idx];
+                    if !include_hidden && child.flags().has(NodeFlags::HIDDEN) {
+                        continue;
+                    }
+                    alloc = alloc.saturating_add(
+                        child.allocated_bytes.decode(&self.overflow_bytes),
+                    );
+                    app = app.saturating_add(
+                        child.apparent_bytes.decode(&self.overflow_bytes),
+                    );
+                    files = files.saturating_add(
+                        self.dir_files(child_idx as u32, child),
+                    );
+                    dirs_cnt = dirs_cnt
+                        .saturating_add(self.dir_dirs(child_idx as u32, child));
+                    let child_mod = self.dir_modified(child_idx as u32, child);
+                    if child_mod > newest {
+                        newest = child_mod;
+                    }
+                }
+                let dir_idx = i as u32;
+                let alloc_cb = CompactBytes::replace(
+                    slot.allocated_bytes,
+                    alloc,
+                    &mut self.overflow_bytes,
+                );
+                let app_cb = CompactBytes::replace(
+                    slot.apparent_bytes,
+                    app,
+                    &mut self.overflow_bytes,
+                );
+                let mod_ct = if let Some(ct) = CompactTime::try_inline(newest) {
+                    if !self.overflow_times.is_empty() {
+                        self.overflow_times.remove(&dir_idx);
+                    }
+                    ct
+                } else {
+                    self.overflow_times.insert(dir_idx, newest);
+                    CompactTime::from_raw(CompactTime::OVERFLOW)
+                };
+                {
+                    let dst = &mut self.dirs.make_mut_slice()[i];
+                    dst.allocated_bytes = alloc_cb;
+                    dst.apparent_bytes = app_cb;
+                    dst.modified = mod_ct;
+                }
+                self.set_dir_files_dirs(dir_idx, files, dirs_cnt);
             }
+            chunk_end = chunk_start;
         }
         self.last_aggregate = Some((dedup_hardlinks, include_hidden));
         self.sorted_metric = None;
@@ -2473,76 +2855,97 @@ impl TreeArena {
             return;
         }
 
-        // 1. Sort each directory's contiguous child-dir slice in place,
-        //    recording `old_to_new` for any permuted slice.
-        let mut old_to_new: Vec<u32> = (0..n as u32).collect();
-        let mut any_dir_moved = false;
-        let mut order_scratch: Vec<u32> = Vec::new();
+        // 1. Sort each directory's contiguous child-dir slice in place without
+        //    materializing full-arena `dir_keys` or `ranges` arrays. Because
+        //    `dirs` is in BFS order (`parent < start`), each child slice
+        //    `start..start + count` is still at its original pre-sort indices
+        //    when visited by its parent; we only keep `overflow_child_dir_counts`
+        //    in sync on the fly for moved slices and lazily allocate
+        //    `old_to_new` only if at least one slice actually reorders.
+        let mut old_to_new: Option<Vec<u32>> = None;
+        let mut keys_scratch: Vec<(u32, u64)> = Vec::new();
+        let mut moved_slots: Vec<DirSlot> = Vec::new();
+        let mut moved_child_over: Vec<(u32, u32)> = Vec::new();
 
-        // Snapshot dir sort keys once before mutating `dirs`.
-        let dir_keys: Vec<u64> = (0..n)
-            .map(|i| {
-                let slot = &self.dirs[i];
-                match metric {
+        for parent_idx in 0..n {
+            let parent_slot = self.dirs[parent_idx];
+            let count = self
+                .dir_child_dir_count(parent_idx as u32, &parent_slot)
+                as usize;
+            if count <= 1 {
+                continue;
+            }
+            let start = parent_slot.first_child_dir as usize;
+            keys_scratch.clear();
+            for idx in start..start + count {
+                let slot = &self.dirs[idx];
+                let key = match metric {
                     Metric::Bytes => {
                         slot.allocated_bytes.decode(&self.overflow_bytes)
                     }
                     Metric::ApparentBytes => {
                         slot.apparent_bytes.decode(&self.overflow_bytes)
                     }
-                    Metric::Files => self.dir_files(i as u32, slot),
-                }
-            })
-            .collect();
-
-        // Collect sibling ranges `(start, count)` that have > 1 child dir.
-        let ranges: Vec<(usize, usize)> = (0..n)
-            .filter_map(|i| {
-                let count = self.dirs[i].child_dir_count as usize;
-                (count > 1)
-                    .then_some((self.dirs[i].first_child_dir as usize, count))
-            })
-            .collect();
-
-        let mut moved_slots: Vec<DirSlot> = Vec::new();
-        for (start, count) in ranges {
-            order_scratch.clear();
-            order_scratch.extend(start as u32..(start + count) as u32);
-            order_scratch.sort_unstable_by(|&a, &b| {
-                let ka = dir_keys[a as usize];
-                let kb = dir_keys[b as usize];
+                    Metric::Files => self.dir_files(idx as u32, slot),
+                };
+                keys_scratch.push((idx as u32, key));
+            }
+            let dirs_slice = self.dirs.as_slice();
+            let names = &self.names;
+            keys_scratch.sort_unstable_by(|&(a, ka), &(b, kb)| {
                 kb.cmp(&ka).then_with(|| {
-                    let na = self.names.get_dir(self.dirs[a as usize].name);
-                    let nb = self.names.get_dir(self.dirs[b as usize].name);
+                    let na = names.get_dir(dirs_slice[a as usize].name);
+                    let nb = names.get_dir(dirs_slice[b as usize].name);
                     na.cmp(nb)
                 })
             });
-            let already_sorted = order_scratch
+            let already_sorted = keys_scratch
                 .iter()
                 .enumerate()
-                .all(|(off, &old)| old as usize == start + off);
+                .all(|(off, &(old, _))| old as usize == start + off);
             if already_sorted {
                 continue;
             }
-            any_dir_moved = true;
+
+            let map = old_to_new.get_or_insert_with(|| (0..n as u32).collect());
             moved_slots.clear();
-            for (off, &old) in order_scratch.iter().enumerate() {
+            let track_child_over = !self.overflow_child_dir_counts.is_empty();
+            if track_child_over {
+                moved_child_over.clear();
+            }
+            for (off, &(old, _)) in keys_scratch.iter().enumerate() {
                 let new_pos = (start + off) as u32;
-                old_to_new[old as usize] = new_pos;
-                moved_slots.push(self.dirs[old as usize]);
+                map[old as usize] = new_pos;
+                let slot = self.dirs[old as usize];
+                if track_child_over
+                    && slot.child_dir_count_inline() == DIR_COUNT_OVERFLOW
+                    && let Some(cnt) =
+                        self.overflow_child_dir_counts.remove(&old)
+                {
+                    moved_child_over.push((new_pos, cnt));
+                }
+                moved_slots.push(slot);
             }
             self.dirs.make_mut_slice()[start..start + count]
                 .copy_from_slice(&moved_slots);
+            if track_child_over {
+                for &(new_pos, cnt) in &moved_child_over {
+                    self.overflow_child_dir_counts.insert(new_pos, cnt);
+                }
+            }
         }
+        drop(keys_scratch);
+        drop(moved_slots);
+        drop(moved_child_over);
 
-        if any_dir_moved {
+        if let Some(old_to_new) = old_to_new {
             let dirs_mut = self.dirs.make_mut_slice();
             for slot in dirs_mut.iter_mut().skip(1) {
                 if slot.parent != NO_DIR {
                     slot.parent = old_to_new[slot.parent as usize];
                 }
             }
-            self.remap_side_tables(&old_to_new);
+            self.remap_side_tables(&old_to_new, false);
         }
 
         // 2. Sort packed leaf blocks that are not already marked sorted for
@@ -2571,7 +2974,8 @@ impl TreeArena {
 
         for dir_idx in 0..n as u32 {
             let slot = self.dirs[dir_idx as usize];
-            if slot.leaf_count <= 1 {
+            let leaf_count = self.dir_leaf_count(dir_idx, &slot);
+            if leaf_count <= 1 {
                 continue;
             }
             let block = self.leaves.get(slot.leaf_block);
@@ -2587,8 +2991,8 @@ impl TreeArena {
             // Copy block bytes so we can borrow names cleanly while re-encoding.
             let owned_block = block.to_vec();
             let mut items: Vec<(u32, LeafRecord<'_>, u64)> =
-                Vec::with_capacity(slot.leaf_count as usize);
-            let mut cursor = LeafCursor::new(&owned_block, slot.leaf_count);
+                Vec::with_capacity(leaf_count as usize);
+            let mut cursor = LeafCursor::new(&owned_block, leaf_count);
             while let Some((leaf_idx, rec)) = cursor.next_leaf() {
                 let leaf_id = NodeId::leaf(dir_idx, leaf_idx);
                 let is_dup = rec.has_hardlink() && self.is_deduped(leaf_id);
@@ -2639,7 +3043,7 @@ impl TreeArena {
                 let need_remap = links_by_dir.contains_key(&dir_idx)
                     || overrides_by_dir.contains_key(&dir_idx);
                 if need_remap {
-                    let mut leaf_remap = vec![0u32; slot.leaf_count as usize];
+                    let mut leaf_remap = vec![0u32; leaf_count as usize];
                     for (new_i, &(old_i, _, _)) in items.iter().enumerate() {
                         leaf_remap[old_i as usize] = new_i as u32;
                     }
@@ -2705,10 +3109,10 @@ impl TreeArena {
         self.scanned_at_overrides.clear();
         let fresh_tag = SubtreeStatus::Fresh { scanned_at }.tag();
         for slot in self.dirs.make_mut_slice() {
-            let mut flags = NodeFlags(slot.flags);
+            let mut flags = slot.flags();
             flags.set_status_tag(fresh_tag);
             flags.set(NodeFlags::SCANNED_AT_OVERRIDE, false);
-            slot.flags = flags.0;
+            slot.set_flags(flags);
         }
     }
 
@@ -2726,9 +3130,9 @@ impl TreeArena {
             } else {
                 SubtreeStatus::Stale { scanned_at: ts }
             };
-            let mut flags = NodeFlags(slot.flags);
+            let mut flags = slot.flags();
             flags.set_status_tag(status.tag());
-            self.dirs.make_mut_slice()[i].flags = flags.0;
+            self.dirs.make_mut_slice()[i].set_flags(flags);
         }
     }
 
@@ -2741,9 +3145,11 @@ impl TreeArena {
         if self.is_finalized() {
             for i in (0..n).rev() {
                 let slot = &self.dirs[i];
-                let mut total = 1u32.saturating_add(slot.leaf_count);
+                let leaf_count = self.dir_leaf_count(i as u32, slot);
+                let child_dir_count = self.dir_child_dir_count(i as u32, slot);
+                let mut total = 1u32.saturating_add(leaf_count);
                 let start = slot.first_child_dir as usize;
-                let end = start + slot.child_dir_count as usize;
+                let end = start + child_dir_count as usize;
                 for &count in &counts[start..end] {
                     total = total.saturating_add(count);
                 }
@@ -2760,11 +3166,11 @@ impl TreeArena {
             }
             for &d in order.iter().rev() {
                 let slot = &self.dirs[d as usize];
+                let leaf_count = self.dir_leaf_count(d, slot);
                 let pending =
                     self.pending_leaves.get(&d).map_or(0, |v| v.len() as u32);
-                let mut total = 1u32
-                    .saturating_add(slot.leaf_count)
-                    .saturating_add(pending);
+                let mut total =
+                    1u32.saturating_add(leaf_count).saturating_add(pending);
                 for kid in self.child_dirs(NodeId::dir(d)) {
                     total =
                         total.saturating_add(counts[kid.dir_index() as usize]);
@@ -2875,7 +3281,7 @@ pub struct ChildDirsIter<'a> {
 #[derive(Clone, Debug)]
 enum ChildDirsMode<'a> {
     Slice { cur: u32, end: u32 },
-    Linked { dirs: &'a [DirSlot], cur: u32 },
+    Linked { next_sibling: &'a [u32], cur: u32 },
 }
 
 impl ChildDirsIter<'_> {
@@ -2900,12 +3306,12 @@ impl Iterator for ChildDirsIter<'_> {
                 *cur += 1;
                 Some(id)
             }
-            ChildDirsMode::Linked { dirs, cur } => {
+            ChildDirsMode::Linked { next_sibling, cur } => {
                 if *cur == NO_DIR {
                     return None;
                 }
                 let id = NodeId::dir(*cur);
-                *cur = dirs[*cur as usize].child_dir_count;
+                *cur = next_sibling[*cur as usize];
                 Some(id)
             }
         }
@@ -3129,8 +3535,89 @@ mod tests {
 
     #[test]
     fn dir_slot_stays_compact() {
-        assert_eq!(size_of::<DirSlot>(), 48);
+        assert_eq!(size_of::<DirSlot>(), 36);
         assert_eq!(align_of::<DirSlot>(), 4);
+    }
+
+    #[test]
+    fn packed_dir_counts_overflow_roundtrip_and_sort() {
+        let mut arena = TreeArena::new(PathBuf::from("/root"), "root");
+        let root = arena.root();
+        // Exercise `child_dir_count >= DIR_COUNT_OVERFLOW` (4095) and
+        // `leaf_count >= DIR_COUNT_OVERFLOW` (4095) plus `files >= u16::MAX`
+        // via synthetic totals and real directories/leaves.
+        let big_parent = arena.add_dir(
+            root,
+            "big_parent",
+            10,
+            NodeFlags::new(NodeKind::Directory),
+            100,
+        );
+        let tiny_sibling = arena.add_dir(
+            root,
+            "tiny_sibling",
+            10,
+            NodeFlags::new(NodeKind::Directory),
+            100,
+        );
+        let total_sub_dirs = DIR_COUNT_OVERFLOW + 5;
+        for i in 0..total_sub_dirs {
+            let sub = arena.add_dir(
+                big_parent,
+                &format!("d{i:04}"),
+                10,
+                NodeFlags::new(NodeKind::Directory),
+                100,
+            );
+            arena.add_child(
+                sub,
+                "f",
+                NodeKind::File,
+                4096,
+                100,
+                10,
+                NodeFlags::new(NodeKind::File),
+            );
+        }
+        // Make `tiny_sibling` larger so `sort_children` swaps `big_parent`
+        // (which has an overflow child_dir_count!) to a new index.
+        let total_leaves = DIR_COUNT_OVERFLOW + 12;
+        let raw_leaves: Vec<RawLeaf> = (0..total_leaves)
+            .map(|i| RawLeaf {
+                name: format!("l{i:04}"),
+                allocated_bytes: 8192,
+                apparent_bytes: 5000,
+                modified: 20,
+                flags: NodeFlags::new(NodeKind::File),
+                hardlink: None,
+            })
+            .collect();
+        let mut scratch = Vec::new();
+        arena.commit_dir_leaves(tiny_sibling, &raw_leaves, 0, &mut scratch);
+
+        arena.aggregate(true, true);
+        arena.sort_children(Metric::Bytes);
+
+        // `tiny_sibling` (8192 * 4107) sorts ahead of `big_parent` (4096 * 4100).
+        let kids: Vec<NodeId> = arena.child_dirs(arena.root()).collect();
+        assert_eq!(kids.len(), 2);
+        assert_eq!(arena.name(kids[0]), "tiny_sibling");
+        assert_eq!(arena.name(kids[1]), "big_parent");
+        assert_eq!(arena.dir_and_leaf_counts(kids[0]), (0, total_leaves));
+        assert_eq!(arena.dir_and_leaf_counts(kids[1]), (total_sub_dirs, 0));
+        assert_eq!(arena.child_dirs(kids[1]).count(), total_sub_dirs as usize);
+        assert_eq!(arena.direct_leaves(kids[0]).count(), total_leaves as usize);
+
+        // Verify `u16::MAX` overflow for `files` and `dirs` via `set_dir_totals`.
+        arena.set_dir_totals(kids[0], 100, 200, 100_000, 70_000);
+        let n0 = arena.node(kids[0]);
+        assert_eq!(n0.files, 100_000);
+        assert_eq!(n0.dirs, 70_000);
+        // Shrinking back below u16::MAX clears overflow cleanly.
+        arena.set_dir_totals(kids[0], 100, 200, 42, 7);
+        let n0 = arena.node(kids[0]);
+        assert_eq!(n0.files, 42);
+        assert_eq!(n0.dirs, 7);
     }
 
     #[test]
