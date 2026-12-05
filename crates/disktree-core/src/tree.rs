@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use disktree_scanner::{
-    ChildrenIter, Metric as ScannerMetric, NodeFlags, NodeId,
+    ArenaNode, ChildEntriesIter, Metric as ScannerMetric, NodeFlags, NodeId,
     NodeKind as ScannerKind, TreeArena,
 };
 use rustc_hash::FxHashSet;
@@ -513,8 +513,18 @@ impl<'a> Node<'a> {
     #[inline]
     pub fn children(self) -> NodeChildren<'a> {
         NodeChildren {
+            inner: self.child_entries(),
+        }
+    }
+
+    /// Zero-allocation iterator over decoded visible direct children in sorted
+    /// order. Carries each child's decoded `ArenaNode` and `&str` name so
+    /// sequential traversals never call `LeafCursor::decode_at`.
+    #[inline]
+    pub fn child_entries(self) -> NodeChildEntries<'a> {
+        NodeChildEntries {
             tree: self.tree,
-            inner: self.tree.arena.children(self.id),
+            inner: self.tree.arena.child_entries(self.id),
             include_hidden: self.tree.include_hidden,
         }
     }
@@ -639,19 +649,19 @@ impl<'a> Node<'a> {
         }
         let mut queue = VecDeque::from([(Vec::new(), self)]);
         while let Some((crumbs, node)) = queue.pop_front() {
-            for (index, child) in node.children().enumerate() {
+            for (index, child) in node.child_entries().enumerate() {
                 if child.name().to_lowercase().contains(&needle) {
                     let found: Vec<usize> = crumbs
                         .iter()
                         .copied()
                         .chain(std::iter::once(index))
                         .collect();
-                    return Some((found, child));
+                    return Some((found, child.node()));
                 }
                 if child.is_dir() && child.has_children() {
                     let mut next = crumbs.clone();
                     next.push(index);
-                    queue.push_back((next, child));
+                    queue.push_back((next, child.node()));
                 }
             }
         }
@@ -659,17 +669,128 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Decoded visible direct child yielded by [`Node::child_entries`].
+///
+/// Carries the already-decoded `ArenaNode` and `&str` name from the sequential
+/// cursor so full-directory callers avoid `LeafCursor::decode_at`.
+#[derive(Clone, Copy)]
+pub struct ChildEntry<'a> {
+    tree: &'a Tree,
+    id: NodeId,
+    arena_node: ArenaNode,
+    name: &'a str,
+}
+
+impl std::fmt::Debug for ChildEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ChildEntry<'a> {
+    #[inline]
+    pub const fn node(self) -> Node<'a> {
+        Node {
+            tree: self.tree,
+            id: self.id,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> NodeId {
+        self.id
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'a str {
+        self.name
+    }
+
+    #[inline]
+    pub const fn is_dir(self) -> bool {
+        self.id.is_dir()
+    }
+
+    #[inline]
+    pub const fn bytes(self) -> u64 {
+        if self.tree.apparent_size {
+            self.arena_node.effective_apparent_bytes()
+        } else {
+            self.arena_node.effective_allocated_bytes()
+        }
+    }
+
+    #[inline]
+    pub const fn files(self) -> u64 {
+        self.arena_node.files
+    }
+
+    #[inline]
+    pub const fn modified(self) -> i64 {
+        self.arena_node.modified
+    }
+
+    #[inline]
+    pub const fn value(self, metric: Metric) -> u64 {
+        match metric {
+            Metric::Bytes => self.bytes(),
+            Metric::Files => self.files(),
+        }
+    }
+
+    #[inline]
+    pub fn has_children(self) -> bool {
+        self.node().has_children()
+    }
+}
+
+/// Zero-allocation iterator over decoded visible direct children of a [`Node`].
+pub struct NodeChildEntries<'a> {
+    tree: &'a Tree,
+    inner: ChildEntriesIter<'a>,
+    include_hidden: bool,
+}
+
+impl std::fmt::Debug for NodeChildEntries<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeChildEntries")
+            .field("include_hidden", &self.include_hidden)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Iterator for NodeChildEntries<'a> {
+    type Item = ChildEntry<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        for (id, arena_node, name) in self.inner.by_ref() {
+            if !self.include_hidden && arena_node.hidden() {
+                continue;
+            }
+            return Some(ChildEntry {
+                tree: self.tree,
+                id,
+                arena_node,
+                name,
+            });
+        }
+        None
+    }
+}
+
 /// Zero-allocation iterator over visible direct children of a [`Node`].
 pub struct NodeChildren<'a> {
-    tree: &'a Tree,
-    inner: ChildrenIter<'a>,
-    include_hidden: bool,
+    inner: NodeChildEntries<'a>,
 }
 
 impl std::fmt::Debug for NodeChildren<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeChildren")
-            .field("include_hidden", &self.include_hidden)
+            .field("include_hidden", &self.inner.include_hidden)
             .finish_non_exhaustive()
     }
 }
@@ -679,16 +800,7 @@ impl<'a> Iterator for NodeChildren<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        for id in self.inner.by_ref() {
-            if !self.include_hidden && self.tree.arena.node(id).hidden() {
-                continue;
-            }
-            return Some(Node {
-                tree: self.tree,
-                id,
-            });
-        }
-        None
+        self.inner.next().map(ChildEntry::node)
     }
 }
 

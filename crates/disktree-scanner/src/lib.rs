@@ -34,8 +34,8 @@ pub use stream::{
 };
 pub use strings::{NameId, StringPool};
 pub use tree::{
-    ArenaNode, ChildrenIter, DirectLeavesIter, HardlinkEntry, NodeFlags,
-    NodeId, RawLeaf, RawLeafRef, TreeArena,
+    ArenaNode, ChildEntriesIter, ChildrenIter, DirectLeavesIter, HardlinkEntry,
+    NodeFlags, NodeId, RawLeaf, RawLeafRef, TreeArena,
 };
 pub use types::{
     ActiveStorageMode, CachePolicy, CacheStats, DEFAULT_CACHE_TTL,

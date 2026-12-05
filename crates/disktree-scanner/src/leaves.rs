@@ -409,6 +409,22 @@ where
     out[0] = flags;
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DECODE_AT_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn reset_decode_at_calls() {
+    DECODE_AT_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub fn decode_at_calls() -> usize {
+    DECODE_AT_CALLS.with(std::cell::Cell::get)
+}
+
 /// Sequential zero-allocation decoder over one directory's packed leaf block.
 #[derive(Clone, Debug)]
 pub struct LeafCursor<'t> {
@@ -483,6 +499,8 @@ impl<'t> LeafCursor<'t> {
         leaf_len: u32,
         target: u32,
     ) -> Option<LeafRecord<'t>> {
+        #[cfg(test)]
+        DECODE_AT_CALLS.with(|c| c.set(c.get() + 1));
         let mut cursor = Self::seek_to(block, leaf_len, target)?;
         cursor.next_leaf().map(|(_, rec)| rec)
     }

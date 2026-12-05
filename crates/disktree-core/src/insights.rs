@@ -100,7 +100,7 @@ fn visit(
         && (name.eq_ignore_ascii_case("tries")
             || name.eq_ignore_ascii_case("experiments"));
     let mut stale = (0_usize, 0_u64);
-    for (index, child) in node.children().enumerate() {
+    for (index, child) in node.child_entries().enumerate() {
         if !child.is_dir() {
             continue;
         }
@@ -113,7 +113,7 @@ fn visit(
             continue;
         }
         crumbs.push(index);
-        visit(child, crumbs, now, found);
+        visit(child.node(), crumbs, now, found);
         crumbs.pop();
     }
     if stale.0 > 0 {

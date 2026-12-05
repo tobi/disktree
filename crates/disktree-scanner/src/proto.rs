@@ -269,15 +269,48 @@ pub fn encode_subtree_chunk<S: BuildHasher>(
         flags.push(bits);
 
         if node.is_dir() {
-            let kids: Vec<NodeId> = arena.children(node_id).collect();
-            child_counts.push(kids.len() as u32);
+            let dir_kids: Vec<NodeId> = arena.child_dirs(node_id).collect();
+            let child_count_idx = child_counts.len();
+            child_counts.push(0);
             // Derived totals are recomputed on decode; store 0 for dirs to
             // maximize compression and uphold Invariant #2.
             allocated_bytes.push(0);
             apparent_deltas.push(0);
             mtime_deltas.push(node.modified.saturating_sub(prev_mtime));
             prev_mtime = node.modified;
-            for kid in kids.into_iter().rev() {
+
+            // Emit direct leaves inline via `direct_leaves` so each packed leaf
+            // is decoded sequentially once instead of calling `arena.node` and
+            // `arena.name` (`LeafCursor::decode_at`) per leaf.
+            let mut leaf_count = 0u32;
+            for (leaf_id, leaf, leaf_name) in arena.direct_leaves(node_id) {
+                let leaf_preorder_idx = name_ids.len() as u32;
+                let local_leaf_name = local_strings.intern(leaf_name);
+                name_ids.push(local_leaf_name.0);
+                flags.push(leaf.flags.persistent_bits());
+                child_counts.push(0);
+                allocated_bytes.push(leaf.allocated_bytes);
+                let delta = i128::from(leaf.apparent_bytes)
+                    - i128::from(leaf.allocated_bytes);
+                let clamped = delta
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                apparent_deltas.push(clamped);
+                mtime_deltas.push(leaf.modified.saturating_sub(prev_mtime));
+                prev_mtime = leaf.modified;
+
+                if let Some(links) = hardlink_by_node.get(&leaf_id) {
+                    for &(dev, ino) in links {
+                        hardlink_node_idx.push(leaf_preorder_idx);
+                        hardlink_devs.push(dev);
+                        hardlink_inos.push(ino);
+                    }
+                }
+                leaf_count += 1;
+            }
+            child_counts[child_count_idx] = dir_kids.len() as u32 + leaf_count;
+
+            for kid in dir_kids.into_iter().rev() {
                 stack.push(kid);
             }
         } else {
@@ -741,5 +774,64 @@ mod tests {
         let err = decode_subtree_chunk(&chunk, PathBuf::from("/root"))
             .expect_err("leaf with children must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn encode_subtree_chunk_avoids_leaf_decode_at() {
+        let mut arena = TreeArena::new(PathBuf::from("/big"), "big");
+        let root = arena.root();
+        let sub = arena.add_dir(
+            root,
+            "sub",
+            100,
+            NodeFlags::new(NodeKind::Directory),
+            1000,
+        );
+        for i in 0..600u32 {
+            let f = arena.add_child(
+                sub,
+                &format!("file_{i:04}.bin"),
+                NodeKind::File,
+                4096,
+                1000 + u64::from(i),
+                100 + i64::from(i),
+                NodeFlags::new(NodeKind::File),
+            );
+            if i == 10 || i == 20 {
+                arena.record_hardlink(f, 1, 99);
+            }
+        }
+        arena.finish_building();
+        arena.aggregate(true, true);
+
+        crate::leaves::reset_decode_at_calls();
+        let chunk = encode_subtree_chunk(
+            &arena,
+            root,
+            1,
+            1,
+            1000,
+            &FxHashMap::default(),
+        );
+        let calls = crate::leaves::decode_at_calls();
+        assert_eq!(
+            calls, 0,
+            "encode_subtree_chunk must decode packed leaves sequentially via direct_leaves, not LeafCursor::decode_at (saw {calls} calls)"
+        );
+
+        let mut decoded = decode_subtree_chunk(&chunk, PathBuf::from("/big"))
+            .expect("decode");
+        decoded.arena.finish_building();
+        decoded.arena.aggregate(true, true);
+        assert_eq!(decoded.arena.len(), arena.len());
+        assert_eq!(
+            decoded.arena.node(decoded.arena.root()).allocated_bytes,
+            arena.node(root).allocated_bytes
+        );
+        assert_eq!(
+            decoded.arena.node(decoded.arena.root()).files,
+            arena.node(root).files
+        );
+        assert_eq!(decoded.arena.hardlinks().len(), 2);
     }
 }

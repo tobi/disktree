@@ -1872,27 +1872,31 @@ impl TreeArena {
     }
 
     /// Iterate over direct children of `parent`.
+    /// Zero-allocation iterator over a directory's direct children with their
+    /// decoded `(NodeId, ArenaNode, &str)` entries.
     ///
     /// When finalized and sorted by a metric, performs a zero-allocation 2-way
-    /// merge of sorted subdirectories and sorted packed leaves.
-    pub fn children(&self, parent: NodeId) -> ChildrenIter<'_> {
+    /// merge of sorted subdirectories and sorted packed leaves, decoding each
+    /// leaf sequentially once without calling `LeafCursor::decode_at`.
+    pub fn child_entries(&self, parent: NodeId) -> ChildEntriesIter<'_> {
         if !parent.is_dir() {
-            return ChildrenIter::empty(self);
+            return ChildEntriesIter::empty(self);
         }
         let dir_idx = parent.dir_index();
         let slot = &self.dirs[dir_idx as usize];
         let leaf_count = self.dir_leaf_count(dir_idx, slot);
-        let pending_len = self
+        let pending = self
             .pending_leaves
             .get(&dir_idx)
-            .map_or(0, |v| v.len() as u32);
+            .map_or(&[][..], Vec::as_slice);
         let dir_iter = self.child_dirs(parent);
         let leaf_cursor = if leaf_count > 0 {
             LeafCursor::new(self.leaves.get(slot.leaf_block), leaf_count)
         } else {
             LeafCursor::new(&[], 0)
         };
-        let merge_metric = if self.dir_children_finalized && pending_len == 0 {
+        let merge_metric = if self.dir_children_finalized && pending.is_empty()
+        {
             self.sorted_metric.filter(|&m| {
                 leaf_count <= 1
                     || (BlockHeader::parse(self.leaves.get(slot.leaf_block))
@@ -1903,15 +1907,26 @@ impl TreeArena {
         } else {
             None
         };
-        ChildrenIter::new(
+        ChildEntriesIter::new(
             self,
             dir_idx,
             dir_iter,
             leaf_cursor,
             leaf_count,
-            pending_len,
+            pending,
             merge_metric,
         )
+    }
+
+    /// Zero-allocation iterator over a directory's direct children in sorted
+    /// order (or insertion order if not yet sorted).
+    ///
+    /// When finalized and sorted by a metric, performs a zero-allocation 2-way
+    /// merge of sorted subdirectories and sorted packed leaves.
+    pub fn children(&self, parent: NodeId) -> ChildrenIter<'_> {
+        ChildrenIter {
+            inner: self.child_entries(parent),
+        }
     }
 
     /// Look up the `index`-th direct child of `parent` in `O(1)` when dirs-only
@@ -3289,23 +3304,24 @@ impl<'a> Iterator for DirectLeavesIter<'a> {
     }
 }
 
-/// Zero-allocation iterator over a directory's direct children (subdirectories
-/// and direct leaves). Performs a 2-way merge when sorted.
+/// Zero-allocation iterator over a directory's direct children yielding
+/// decoded `(NodeId, ArenaNode, &str)` entries. Performs a 2-way merge when
+/// sorted, decoding each packed leaf once sequentially.
 #[derive(Clone, Debug)]
-pub struct ChildrenIter<'a> {
+pub struct ChildEntriesIter<'a> {
     arena: &'a TreeArena,
     dir_idx: u32,
     dirs: ChildDirsIter<'a>,
     leaves: LeafCursor<'a>,
     packed_leaf_count: u32,
-    pending_idx: u32,
-    pending_len: u32,
+    pending: &'a [PendingLeaf],
+    pending_idx: usize,
     merge_metric: Option<Metric>,
-    peek_dir: Option<(NodeId, u64, &'a str)>,
-    peek_leaf: Option<(NodeId, u64, &'a str)>,
+    peek_dir: Option<(NodeId, ArenaNode, u64, &'a str)>,
+    peek_leaf: Option<(NodeId, ArenaNode, u64, &'a str)>,
 }
 
-impl<'a> ChildrenIter<'a> {
+impl<'a> ChildEntriesIter<'a> {
     fn empty(arena: &'a TreeArena) -> Self {
         Self {
             arena,
@@ -3313,8 +3329,8 @@ impl<'a> ChildrenIter<'a> {
             dirs: ChildDirsIter::empty(),
             leaves: LeafCursor::new(&[], 0),
             packed_leaf_count: 0,
+            pending: &[],
             pending_idx: 0,
-            pending_len: 0,
             merge_metric: None,
             peek_dir: None,
             peek_leaf: None,
@@ -3327,18 +3343,18 @@ impl<'a> ChildrenIter<'a> {
         mut dirs: ChildDirsIter<'a>,
         mut leaves: LeafCursor<'a>,
         packed_leaf_count: u32,
-        pending_len: u32,
+        pending: &'a [PendingLeaf],
         merge_metric: Option<Metric>,
     ) -> Self {
         let (peek_dir, peek_leaf) = if let Some(metric) = merge_metric {
             let pd = dirs.next().map(|id| {
                 let n = arena.node(id);
-                (id, n.value(metric), arena.name(id))
+                (id, n, n.value(metric), arena.name(id))
             });
             let pl = leaves.next_leaf().map(|(leaf_idx, rec)| {
                 let id = NodeId::leaf(dir_idx, leaf_idx);
                 let n = arena.leaf_record_to_arena_node(dir_idx, leaf_idx, rec);
-                (id, n.value(metric), rec.name.as_str(&arena.names))
+                (id, n, n.value(metric), rec.name.as_str(&arena.names))
             });
             (pd, pl)
         } else {
@@ -3350,8 +3366,8 @@ impl<'a> ChildrenIter<'a> {
             dirs,
             leaves,
             packed_leaf_count,
+            pending,
             pending_idx: 0,
-            pending_len,
             merge_metric,
             peek_dir,
             peek_leaf,
@@ -3359,14 +3375,17 @@ impl<'a> ChildrenIter<'a> {
     }
 }
 
-impl Iterator for ChildrenIter<'_> {
-    type Item = NodeId;
+impl<'a> Iterator for ChildEntriesIter<'a> {
+    type Item = (NodeId, ArenaNode, &'a str);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(metric) = self.merge_metric {
             match (self.peek_dir, self.peek_leaf) {
-                (Some((d_id, d_val, d_name)), Some((l_id, l_val, l_name))) => {
+                (
+                    Some((d_id, d_node, d_val, d_name)),
+                    Some((l_id, l_node, l_val, l_name)),
+                ) => {
                     if compare_metric(d_val, d_name, l_val, l_name)
                         == Ordering::Greater
                     {
@@ -3380,27 +3399,28 @@ impl Iterator for ChildrenIter<'_> {
                                 );
                                 (
                                     id,
+                                    n,
                                     n.value(metric),
                                     rec.name.as_str(&self.arena.names),
                                 )
                             });
-                        Some(l_id)
+                        Some((l_id, l_node, l_name))
                     } else {
                         self.peek_dir = self.dirs.next().map(|id| {
                             let n = self.arena.node(id);
-                            (id, n.value(metric), self.arena.name(id))
+                            (id, n, n.value(metric), self.arena.name(id))
                         });
-                        Some(d_id)
+                        Some((d_id, d_node, d_name))
                     }
                 }
-                (Some((d_id, _, _)), None) => {
+                (Some((d_id, d_node, _, d_name)), None) => {
                     self.peek_dir = self.dirs.next().map(|id| {
                         let n = self.arena.node(id);
-                        (id, n.value(metric), self.arena.name(id))
+                        (id, n, n.value(metric), self.arena.name(id))
                     });
-                    Some(d_id)
+                    Some((d_id, d_node, d_name))
                 }
-                (None, Some((l_id, _, _))) => {
+                (None, Some((l_id, l_node, _, l_name))) => {
                     self.peek_leaf =
                         self.leaves.next_leaf().map(|(leaf_idx, rec)| {
                             let id = NodeId::leaf(self.dir_idx, leaf_idx);
@@ -3411,28 +3431,65 @@ impl Iterator for ChildrenIter<'_> {
                             );
                             (
                                 id,
+                                n,
                                 n.value(metric),
                                 rec.name.as_str(&self.arena.names),
                             )
                         });
-                    Some(l_id)
+                    Some((l_id, l_node, l_name))
                 }
                 (None, None) => None,
             }
         } else if let Some(d_id) = self.dirs.next() {
-            Some(d_id)
-        } else if let Some((leaf_idx, _)) = self.leaves.next_leaf() {
-            Some(NodeId::leaf(self.dir_idx, leaf_idx))
-        } else if self.pending_idx < self.pending_len {
-            let id = NodeId::leaf(
+            Some((d_id, self.arena.node(d_id), self.arena.name(d_id)))
+        } else if let Some((leaf_idx, rec)) = self.leaves.next_leaf() {
+            let id = NodeId::leaf(self.dir_idx, leaf_idx);
+            let node = self.arena.leaf_record_to_arena_node(
                 self.dir_idx,
-                self.packed_leaf_count + self.pending_idx,
+                leaf_idx,
+                rec,
             );
+            let name = rec.name.as_str(&self.arena.names);
+            Some((id, node, name))
+        } else if self.pending_idx < self.pending.len() {
+            let p = &self.pending[self.pending_idx];
+            let leaf_idx = self.packed_leaf_count + self.pending_idx as u32;
             self.pending_idx += 1;
-            Some(id)
+            let id = NodeId::leaf(self.dir_idx, leaf_idx);
+            let mut flags = p.flags;
+            if self.arena.is_deduped(id) {
+                flags.set(NodeFlags::DEDUPED_LINK, true);
+            }
+            let node = ArenaNode {
+                parent: Some(NodeId::dir(self.dir_idx)),
+                allocated_bytes: p.allocated_bytes,
+                apparent_bytes: p.apparent_bytes,
+                files: self.arena.leaf_files(id, flags.kind()),
+                dirs: 0,
+                flags,
+                modified: p.modified,
+                scanned_at: 0,
+            };
+            Some((id, node, &p.name))
         } else {
             None
         }
+    }
+}
+
+/// Zero-allocation iterator over a directory's direct children (subdirectories
+/// and direct leaves). Performs a 2-way merge when sorted.
+#[derive(Clone, Debug)]
+pub struct ChildrenIter<'a> {
+    inner: ChildEntriesIter<'a>,
+}
+
+impl Iterator for ChildrenIter<'_> {
+    type Item = NodeId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(id, _, _)| id)
     }
 }
 
@@ -3831,5 +3888,63 @@ mod tests {
             v4 <= 1200,
             "checkpoint extract_subtree_mut must stay linear in hardlinks: n=100->{v1}, n=200->{v2}, n=400->{v4}"
         );
+    }
+
+    #[test]
+    fn child_entries_decodes_packed_leaves_without_decode_at() {
+        let mut arena = TreeArena::new(PathBuf::from("/root"), "root");
+        let root = arena.root();
+        let d1 = arena.add_dir(
+            root,
+            "dir_a",
+            100,
+            NodeFlags::new(NodeKind::Directory),
+            100,
+        );
+        arena.add_child(
+            d1,
+            "inside.bin",
+            NodeKind::File,
+            50_000,
+            50_000,
+            100,
+            NodeFlags::new(NodeKind::File),
+        );
+        for i in 0..600u32 {
+            let mut flags = NodeFlags::new(NodeKind::File);
+            if i % 7 == 0 {
+                flags.set(NodeFlags::HIDDEN, true);
+            }
+            arena.add_child(
+                root,
+                &format!("f_{i:04}.bin"),
+                NodeKind::File,
+                4096 * u64::from(i + 1),
+                1000 + u64::from(i),
+                100 + i64::from(i),
+                flags,
+            );
+        }
+        arena.finish_building();
+        arena.aggregate(true, true);
+        arena.sort_children(Metric::Bytes);
+
+        crate::leaves::reset_decode_at_calls();
+        let entries: Vec<(NodeId, u64, String)> = arena
+            .child_entries(root)
+            .map(|(id, node, name)| (id, node.allocated_bytes, name.to_owned()))
+            .collect();
+        let calls = crate::leaves::decode_at_calls();
+        assert_eq!(
+            calls, 0,
+            "child_entries must decode packed leaves sequentially without LeafCursor::decode_at (saw {calls} calls)"
+        );
+        assert_eq!(entries.len(), 601);
+        for pair in entries.windows(2) {
+            assert!(
+                pair[0].1 >= pair[1].1,
+                "sorted child_entries must preserve descending byte order"
+            );
+        }
     }
 }

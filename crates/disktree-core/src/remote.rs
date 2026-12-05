@@ -741,15 +741,10 @@ pub fn write_arena(
         }
 
         let mut done = frames.pop().expect("checked non-empty");
-        for child_id in arena.children(done.id) {
-            if child_id.is_dir() {
-                continue;
-            }
-            let child = arena.node(child_id);
+        for (child_id, child, name) in arena.direct_leaves(done.id) {
             if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
                 continue;
             }
-            let name = arena.name(child_id);
             if name.is_empty()
                 || name == "."
                 || name == ".."

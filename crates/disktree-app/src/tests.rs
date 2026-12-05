@@ -2652,3 +2652,42 @@ fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
         assert_eq!(app.tile_freshness(&junk_crumbs), TileFreshness::Fresh);
     });
 }
+
+#[gpui_kit::test]
+fn cancel_scan_clears_pending_arena_and_flush_flag(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+
+    let dummy_scan = tempfile::tempdir().expect("dummy scan dir");
+    let stale_pending = std::sync::Arc::new(disktree_scanner::TreeArena::new(
+        temp.path().to_path_buf(),
+        "root",
+    ));
+    update(&view, cx, |app, cx| {
+        app.active_scan = Some(ActiveScan::Local {
+            handle: disktree_core::scan::ScanHandle::spawn(
+                dummy_scan.path().into(),
+                options(),
+            ),
+            intent: ScanIntent::Refresh {
+                metric: app.options.metric,
+                forced: false,
+            },
+        });
+        app.pending_arena = Some(std::sync::Arc::clone(&stale_pending));
+        app.pending_arena_flush = true;
+        app.cancel_scan(cx);
+    });
+
+    read(&view, cx, |app| {
+        assert!(
+            app.pending_arena.is_none(),
+            "cancel_scan must drop pending_arena so a second TreeArena copy is not leaked"
+        );
+        assert!(
+            !app.pending_arena_flush,
+            "cancel_scan must reset pending_arena_flush"
+        );
+    });
+}

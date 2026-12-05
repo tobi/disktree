@@ -209,7 +209,8 @@ fn place_children(
             Vec::with_capacity(options.max_children + 1);
         let mut kept_sum = 0u64;
         let mut positive_seen = 0usize;
-        for (index, child) in node.children().enumerate() {
+        let mut iter = node.child_entries().enumerate();
+        for (index, child) in iter.by_ref() {
             let value = child.value(metric);
             if value == 0 {
                 break;
@@ -217,7 +218,7 @@ fn place_children(
             positive_seen += 1;
             if values.len() < options.max_children {
                 values.push(value as f64);
-                sources.push(Some((index, child)));
+                sources.push(Some((index, child.node())));
                 kept_sum = kept_sum.saturating_add(value);
             } else {
                 break;
@@ -229,17 +230,11 @@ fn place_children(
         let total = node.value(metric);
         let tail_val = total.saturating_sub(kept_sum);
         let tail_count = if positive_seen > options.max_children {
-            // Only query total child count when there is actually a tail; when
-            // `include_hidden == false`, `child_count()` scans all leaves.
-            let total_children = node.child_count();
-            if total_children <= 4096 {
-                node.children()
-                    .skip(values.len())
-                    .filter(|c| c.value(metric) > 0)
-                    .count()
-            } else {
-                total_children.saturating_sub(values.len())
-            }
+            // The loop above already consumed the first positive tail child;
+            // continue scanning the remaining positive children from the same
+            // sequential cursor and stop as soon as values reach 0 so
+            // `Others { count }` excludes zero-value entries at any dir size.
+            1 + iter.take_while(|(_, c)| c.value(metric) > 0).count()
         } else {
             0
         };
@@ -250,7 +245,7 @@ fn place_children(
         (values, sources, if tail_val > 0 { tail_count } else { 0 })
     } else {
         let mut ranked: Vec<(usize, Node<'_>, f64)> = node
-            .children()
+            .child_entries()
             .enumerate()
             .filter_map(|(index, child)| {
                 let value = match place.filter {
@@ -259,10 +254,18 @@ fn place_children(
                         crumbs.push(index);
                         let keep = filter.keep(crumbs);
                         crumbs.pop();
-                        Matches::value(keep?, child, metric)
+                        match keep? {
+                            crate::filter::Keep::Whole => child.value(metric),
+                            crate::filter::Keep::Partial { bytes, files } => {
+                                match metric {
+                                    Metric::Bytes => bytes,
+                                    Metric::Files => files,
+                                }
+                            }
+                        }
                     }
                 };
-                Some((index, child, value as f64))
+                Some((index, child.node(), value as f64))
             })
             .filter(|(_, _, value)| *value > 0.0)
             .collect();
@@ -961,5 +964,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn others_count_excludes_zero_value_children_above_4096() {
+        let mut arena = disktree_scanner::TreeArena::new(
+            std::path::PathBuf::from("/huge"),
+            "huge",
+        );
+        let root = arena.root();
+        // 120 positive-byte files + 4,100 zero-byte files = 4,220 children (> 4096).
+        for i in 0..120u32 {
+            arena.add_child(
+                root,
+                &format!("pos_{i:04}.bin"),
+                disktree_scanner::NodeKind::File,
+                4096 * u64::from(i + 1),
+                4096 * u64::from(i + 1),
+                100,
+                disktree_scanner::NodeFlags::new(
+                    disktree_scanner::NodeKind::File,
+                ),
+            );
+        }
+        for i in 0..4100u32 {
+            arena.add_child(
+                root,
+                &format!("empty_{i:04}.bin"),
+                disktree_scanner::NodeKind::File,
+                0,
+                0,
+                100,
+                disktree_scanner::NodeFlags::new(
+                    disktree_scanner::NodeKind::File,
+                ),
+            );
+        }
+        arena.finish_building();
+        let t = Tree::from_arena(
+            std::sync::Arc::new(arena),
+            false,
+            true,
+            true,
+            Metric::Bytes,
+        );
+        let opts = LayoutOptions {
+            max_children: 20,
+            max_depth: 1,
+            ..LayoutOptions::default()
+        };
+        let match_all = Matches {
+            base: vec![usize::MAX],
+            ..Matches::default()
+        };
+        let fast = layout(t.root(), &[], area(), Metric::Bytes, &opts);
+        let slow = layout_filtered(
+            t.root(),
+            &[],
+            area(),
+            Metric::Bytes,
+            &opts,
+            Some(&match_all),
+        );
+        let fast_others = fast.iter().find_map(|tile| match tile.kind {
+            TileKind::Others { count, .. } => Some(count),
+            TileKind::Node { .. } => None,
+        });
+        let slow_others = slow.iter().find_map(|tile| match tile.kind {
+            TileKind::Others { count, .. } => Some(count),
+            TileKind::Node { .. } => None,
+        });
+        assert_eq!(
+            fast_others,
+            Some(100),
+            "Others count above 4096 entries must exclude zero-value children"
+        );
+        assert_eq!(fast_others, slow_others);
     }
 }

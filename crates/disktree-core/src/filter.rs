@@ -99,7 +99,7 @@ fn visit(
     matches: &mut Matches,
 ) -> (u64, u64) {
     let mut total = (0, 0);
-    for (index, child) in node.children().enumerate() {
+    for (index, child) in node.child_entries().enumerate() {
         crumbs.push(index);
         if contains_ignoring_case(child.name(), &matches.needle) {
             matches.keep.insert(crumbs.clone(), Keep::Whole);
@@ -109,7 +109,7 @@ fn visit(
             total.0 = child.bytes().saturating_add(total.0);
             total.1 += child.files();
         } else if child.is_dir() && child.has_children() {
-            let (bytes, files) = visit(child, crumbs, matches);
+            let (bytes, files) = visit(child.node(), crumbs, matches);
             if bytes > 0 || files > 0 {
                 matches
                     .keep
