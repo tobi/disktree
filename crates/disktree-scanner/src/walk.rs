@@ -2092,7 +2092,17 @@ fn complete_one(ctx: &WalkContext, start: &Arc<PendingDir>) {
             if incomplete {
                 parent.incomplete.store(true, Ordering::Relaxed);
             }
+            // If `parent` is clean and `current` is its very last pending
+            // child (`parent.pending == 1`), `parent` will complete on the next
+            // iteration of this loop — either emitting the enclosing depth-1
+            // checkpoint or ending the walk immediately before final root
+            // persistence. Skip extracting a redundant copy of `current` (e.g.
+            // the largest last-finishing depth-1 directory).
+            let parent_completes_next =
+                !parent.incomplete.load(Ordering::Acquire)
+                    && parent.pending.load(Ordering::Acquire) == 1;
             if !incomplete
+                && !parent_completes_next
                 && !ctx.cancel.load(Ordering::Relaxed)
                 && let Some(hook) = &ctx.on_dir_complete
                 && matches!(current.depth, 1 | 2)
@@ -2436,6 +2446,55 @@ mod tests {
             size_of::<RawLeaf>() <= 80,
             "RawLeaf grew to {} bytes",
             size_of::<RawLeaf>()
+        );
+    }
+
+    #[test]
+    fn complete_one_skips_redundant_checkpoint_when_parent_completes_next() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("single-branch");
+        let d1 = root.join("only_dir");
+        fs::create_dir_all(&d1).expect("mkdir");
+        fs::write(d1.join("a.bin"), vec![1u8; 64]).expect("write");
+
+        let checkpoints: Arc<Mutex<Vec<(PathBuf, usize)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cp_clone = Arc::clone(&checkpoints);
+        let on_dir_complete: DirCompleteHook =
+            Arc::new(move |path, depth, _| {
+                cp_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((path, depth));
+            });
+
+        let options = ScanOptions {
+            threads: Some(1),
+            ..ScanOptions::default()
+        };
+        let outcome = walk_parallel(
+            &root,
+            WalkConfig {
+                options: &options,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(WalkProgress::default()),
+                pause_gate: None,
+                skip_oracle: None,
+                on_dir_start: None,
+                on_dir_tally: None,
+                on_dir_complete: Some(on_dir_complete),
+            },
+        )
+        .expect("walk");
+
+        assert_eq!(outcome.stats.files, 1);
+        let emitted = checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            emitted.is_empty(),
+            "sole depth-1 child completing right before root finishes must not trigger redundant subtree extraction: {emitted:?}"
         );
     }
 }

@@ -1443,7 +1443,7 @@ impl TreeArena {
     }
 
     /// Pack all staged `pending_leaves` into `ChunkedBytes`.
-    fn flush_pending_leaves(&mut self) {
+    pub(crate) fn flush_pending_leaves(&mut self) {
         if self.pending_leaves.is_empty() {
             return;
         }

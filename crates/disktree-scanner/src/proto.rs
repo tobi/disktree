@@ -335,6 +335,43 @@ pub fn decode_subtree_chunk(
     chunk: &SubtreeChunk,
     root_path: PathBuf,
 ) -> io::Result<DecodedChunk> {
+    let (count, strings) = validate_and_decode_chunk_header(chunk)?;
+    let root_name_raw = chunk.name_ids[0];
+
+    let mut arena = TreeArena::with_capacity(
+        root_path,
+        strings.get(NameId(root_name_raw)),
+        count,
+    );
+    if chunk.scanned_at_unix > 0 {
+        arena.set_base_scanned_at(chunk.scanned_at_unix);
+    }
+    let root = arena.root();
+    let external_links =
+        decode_chunk_body_into(chunk, &strings, &mut arena, root)?;
+
+    Ok(DecodedChunk {
+        arena,
+        scanned_at: chunk.scanned_at_unix,
+        external_links,
+    })
+}
+
+/// Decode a columnar [`SubtreeChunk`] directly into an existing [`TreeArena`]
+/// anchored at `target_root`, avoiding temporary per-shard arenas and
+/// re-packing leaf blocks on recursive shard loads.
+pub fn decode_subtree_chunk_into(
+    chunk: &SubtreeChunk,
+    arena: &mut TreeArena,
+    target_root: NodeId,
+) -> io::Result<Vec<(NodeId, u64)>> {
+    let (_count, strings) = validate_and_decode_chunk_header(chunk)?;
+    decode_chunk_body_into(chunk, &strings, arena, target_root)
+}
+
+fn validate_and_decode_chunk_header(
+    chunk: &SubtreeChunk,
+) -> io::Result<(usize, StringPool)> {
     let count = chunk.name_ids.len();
     if count == 0 {
         return Err(io::Error::new(
@@ -377,15 +414,16 @@ pub fn decode_subtree_chunk(
         ));
     }
 
-    let mut arena = TreeArena::with_capacity(
-        root_path,
-        strings.get(NameId(root_name_raw)),
-        count,
-    );
-    if chunk.scanned_at_unix > 0 {
-        arena.set_base_scanned_at(chunk.scanned_at_unix);
-    }
+    Ok((count, strings))
+}
 
+fn decode_chunk_body_into(
+    chunk: &SubtreeChunk,
+    strings: &StringPool,
+    arena: &mut TreeArena,
+    target_root: NodeId,
+) -> io::Result<Vec<(NodeId, u64)>> {
+    let count = chunk.name_ids.len();
     let mut node_ids: Vec<NodeId> = Vec::with_capacity(count);
     let mut external_links = Vec::with_capacity(chunk.external_dir_ids.len());
     let mut ext_cursor = 0usize;
@@ -452,37 +490,36 @@ pub fn decode_subtree_chunk(
         }
 
         let id = if idx == 0 {
-            let root = arena.root();
-            arena.set_dir_modified(root, cur_mtime);
+            arena.set_dir_modified(target_root, cur_mtime);
             arena.set_dir_flag(
-                root,
+                target_root,
                 NodeFlags::READ_ERROR,
                 node_flags.has(NodeFlags::READ_ERROR),
             );
             arena.set_dir_flag(
-                root,
+                target_root,
                 NodeFlags::MOUNT_BOUNDARY,
                 node_flags.has(NodeFlags::MOUNT_BOUNDARY),
             );
             arena.set_dir_flag(
-                root,
+                target_root,
                 NodeFlags::LOSSY_NAME,
                 node_flags.has(NodeFlags::LOSSY_NAME),
             );
             arena.set_dir_flag(
-                root,
+                target_root,
                 NodeFlags::HIDDEN,
                 node_flags.has(NodeFlags::HIDDEN),
             );
             if chunk.scanned_at_unix > 0 {
                 arena.set_dir_status(
-                    root,
+                    target_root,
                     SubtreeStatus::Fresh {
                         scanned_at: chunk.scanned_at_unix,
                     },
                 );
             }
-            root
+            target_root
         } else {
             let parent_id = parent.expect("non-root has parent");
             let name = strings.get(NameId(name_raw));
@@ -556,11 +593,11 @@ pub fn decode_subtree_chunk(
         arena.record_hardlink(node, dev, ino);
     }
 
-    Ok(DecodedChunk {
-        arena,
-        scanned_at: chunk.scanned_at_unix,
-        external_links,
-    })
+    // Pack this shard's staged leaves immediately so multi-shard loads never
+    // accumulate unpacked `PendingLeaf` heap strings across the whole disk.
+    arena.flush_pending_leaves();
+
+    Ok(external_links)
 }
 
 #[cfg(test)]

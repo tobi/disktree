@@ -24,8 +24,8 @@ use crate::mounts::check_cache_headroom;
 #[cfg(feature = "cache-db")]
 use crate::proto::{
     CODEC_LZ4, Coverage, DbHeader, DirIndexEntry, FORMAT_VERSION, HostRecord,
-    SubtreeChunk, decode_framed, decode_subtree_chunk, encode_framed,
-    encode_subtree_chunk,
+    SubtreeChunk, decode_framed, decode_subtree_chunk,
+    decode_subtree_chunk_into, encode_framed, encode_subtree_chunk,
 };
 #[cfg(feature = "cache-db")]
 use crate::tree::NodeId;
@@ -35,6 +35,13 @@ use crate::types::{
 };
 #[cfg(feature = "cache-db")]
 use crate::types::{SubtreeStatus, unix_now};
+
+/// Cap `redb`'s userspace page cache at 32 MiB instead of its 1 GiB default
+/// (`~921 MiB` read + `~102 MiB` write heap cache). The OS page cache already
+/// caches `scan-cache.redb` in reclaimable kernel memory; pinning 1 GiB in
+/// process heap more than doubles peak RSS/footprint on full-disk scans.
+#[cfg(feature = "cache-db")]
+const REDB_CACHE_SIZE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Directories with at least this many nodes become independent shards so
 /// partial updates never rewrite unrelated subtrees.
@@ -130,7 +137,10 @@ impl CacheDb {
             return Err(classify_io_error(&err));
         }
 
-        let db = match Database::create(&path) {
+        let db = match Database::builder()
+            .set_cache_size(REDB_CACHE_SIZE_BYTES)
+            .create(&path)
+        {
             Ok(db) => db,
             Err(err) => return Err(classify_redb_error(&err.into())),
         };
@@ -557,10 +567,12 @@ impl CacheDb {
                     &chunks,
                     &mut tracker,
                 )?;
+                arena.finish_building();
                 arena
                     .aggregate(options.dedup_hardlinks, options.include_hidden);
                 arena.sort_children(options.byte_metric());
                 arena.refresh_statuses(now, ttl_secs);
+                crate::tree::release_allocator_cache();
                 return Ok(Some(CachedSubtree {
                     arena,
                     freshness: tracker.finish(),
@@ -598,12 +610,14 @@ impl CacheDb {
                     &mut newest,
                 )?;
                 if grafted > 0 {
+                    partial.finish_building();
                     partial.aggregate(
                         options.dedup_hardlinks,
                         options.include_hidden,
                     );
                     partial.sort_children(options.byte_metric());
                     partial.refresh_statuses(now, ttl_secs);
+                    crate::tree::release_allocator_cache();
                     return Ok(Some(CachedSubtree {
                         arena: partial,
                         freshness: Freshness::Partial {
@@ -653,13 +667,16 @@ impl CacheDb {
                     .find_relative(rel_parts.iter().map(String::as_str))
                 {
                     let mut sub = anc_arena.extract_subtree(target_node);
+                    drop(anc_arena);
                     sub.root_path = root_path.to_path_buf();
+                    sub.finish_building();
                     sub.aggregate(
                         options.dedup_hardlinks,
                         options.include_hidden,
                     );
                     sub.sort_children(options.byte_metric());
                     sub.refresh_statuses(now, ttl_secs);
+                    crate::tree::release_allocator_cache();
                     return Ok(Some(CachedSubtree {
                         arena: sub,
                         freshness: tracker.finish(),
@@ -1218,6 +1235,8 @@ fn load_shard_recursive(
                 detail: format!("invalid chunk {}: {e}", entry.chunk_id),
             }
         })?;
+    drop(proto_chunk);
+    drop(raw);
 
     tracker.observe(entry.scanned_at_unix, now, ttl_secs);
     let root_id = decoded.arena.root();
@@ -1230,7 +1249,13 @@ fn load_shard_recursive(
         );
     }
 
-    for (stub_node_id, ext_dir_id) in decoded.external_links {
+    // Decode nested shards iteratively directly into `decoded.arena` so each
+    // shard's leaves are packed once without O(depth) temporary `TreeArena`
+    // copies or recursion-stack risk on deep shard chains.
+    let mut stack: Vec<(NodeId, u64)> =
+        decoded.external_links.into_iter().rev().collect();
+
+    while let Some((stub_node_id, ext_dir_id)) = stack.pop() {
         let Some(child_entry) =
             read_dir_entry(dir_index, host_key, ext_dir_id)?
         else {
@@ -1243,20 +1268,45 @@ fn load_shard_recursive(
             tracker.observe(0, now, ttl_secs);
             continue;
         }
-        let child_path = decoded.arena.path_of(stub_node_id);
-        let child_arena = load_shard_recursive(
-            host_key,
-            &child_entry,
-            child_path,
-            now,
-            ttl_secs,
-            dir_index,
-            chunks,
-            tracker,
-        )?;
-        decoded
-            .arena
-            .replace_node_contents(stub_node_id, &child_arena);
+        let raw = chunks
+            .get((host_key, child_entry.chunk_id))
+            .map_err(|e| classify_redb_error(&e.into()))?
+            .ok_or_else(|| FallbackReason::DatabaseUnavailable {
+                detail: format!("missing chunk {}", child_entry.chunk_id),
+            })?;
+        let proto_chunk: SubtreeChunk =
+            decode_framed(raw.value()).map_err(|e| {
+                FallbackReason::DatabaseUnavailable {
+                    detail: format!(
+                        "corrupt chunk {}: {e}",
+                        child_entry.chunk_id
+                    ),
+                }
+            })?;
+        let external_links = decode_subtree_chunk_into(
+            &proto_chunk,
+            &mut decoded.arena,
+            stub_node_id,
+        )
+        .map_err(|e| FallbackReason::DatabaseUnavailable {
+            detail: format!("invalid chunk {}: {e}", child_entry.chunk_id),
+        })?;
+        drop(proto_chunk);
+        drop(raw);
+
+        tracker.observe(child_entry.scanned_at_unix, now, ttl_secs);
+        if child_entry.scanned_at_unix > 0 {
+            decoded.arena.set_dir_status(
+                stub_node_id,
+                SubtreeStatus::Fresh {
+                    scanned_at: child_entry.scanned_at_unix,
+                },
+            );
+        }
+
+        for link in external_links.into_iter().rev() {
+            stack.push(link);
+        }
     }
 
     Ok(decoded.arena)
@@ -1961,5 +2011,119 @@ mod tests {
             )
             .expect("after");
         assert!(after.is_none());
+    }
+
+    #[test]
+    fn load_subtree_finalizes_arena_and_preserves_sharded_hardlinks_and_timestamps()
+     {
+        use crate::tree::NodeFlags;
+        use crate::types::NodeKind;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = CacheDb::open(temp.path().join("sharded.redb"), 0, false)
+            .expect("open db");
+
+        // Build a tree large enough to trigger multiple nested shards
+        // (shallow shard at depth 1 + nested shard at depth 2 with >= 64 nodes)
+        // plus cross-shard hardlinks and hidden entries.
+        let mut arena =
+            TreeArena::new(PathBuf::from("/fake/sharded"), "sharded");
+        arena.set_base_scanned_at(1_000);
+        let root = arena.root();
+        let d1 = arena.add_dir(
+            root,
+            "d1",
+            10,
+            NodeFlags::new(NodeKind::Directory),
+            1_000,
+        );
+        let d2 = arena.add_dir(
+            d1,
+            "d2",
+            20,
+            NodeFlags::new(NodeKind::Directory),
+            1_000,
+        );
+        let sibling = arena.add_dir(
+            root,
+            "sib",
+            30,
+            NodeFlags::new(NodeKind::Directory),
+            1_000,
+        );
+
+        for i in 0..70u32 {
+            let mut flags = NodeFlags::new(NodeKind::File);
+            if i % 10 == 0 {
+                flags.set(NodeFlags::HIDDEN, true);
+            }
+            let f = arena.add_child(
+                d2,
+                &format!("f{i:03}.bin"),
+                NodeKind::File,
+                4096,
+                1000 + u64::from(i),
+                100 + i64::from(i),
+                flags,
+            );
+            if i == 1 {
+                arena.record_hardlink(f, 7, 42);
+            }
+        }
+        // Cross-shard hardlink duplicate in `sibling`.
+        let dup = arena.add_child(
+            sibling,
+            "dup.bin",
+            NodeKind::File,
+            4096,
+            1001,
+            101,
+            NodeFlags::new(NodeKind::File),
+        );
+        arena.record_hardlink(dup, 7, 42);
+        arena.finish_building();
+        arena.aggregate(true, true);
+
+        let opts = ScanOptions::default();
+        db.store_subtree(&HostKey::Local, &arena, &opts, 1_000)
+            .expect("store sharded");
+
+        // Confirm multiple shards were actually written.
+        assert!(db.stats().expect("stats").chunks >= 2);
+
+        let policy = CachePolicy::default();
+        let loaded = db
+            .load_subtree(
+                &HostKey::Local,
+                Path::new("/fake/sharded"),
+                &opts,
+                1_050,
+                &policy,
+            )
+            .expect("load")
+            .expect("hit");
+
+        assert!(
+            loaded.arena.is_finalized(),
+            "loaded arena must be finalized (BFS-packed, pending_leaves flushed, Bloom dropped)"
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).allocated_bytes,
+            arena.node(arena.root()).allocated_bytes,
+            "deduped allocated bytes must match across shards"
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).apparent_bytes,
+            arena.node(arena.root()).apparent_bytes,
+            "deduped apparent bytes must match across shards"
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).files,
+            arena.node(arena.root()).files,
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).dirs,
+            arena.node(arena.root()).dirs,
+        );
     }
 }
