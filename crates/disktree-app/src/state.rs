@@ -877,6 +877,10 @@ pub enum ScanIntent {
 
 /// Exclusive handle to at most one in-flight scan: local OR remote, never both.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "only one ActiveScan exists on Disktree at a time"
+)]
 pub enum ActiveScan {
     Local {
         handle: ScanHandle,

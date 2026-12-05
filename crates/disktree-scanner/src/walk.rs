@@ -1093,7 +1093,8 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::too_many_lines,
-    reason = "strategy-invariant zero-alloc iterative subtree walker"
+    clippy::significant_drop_tightening,
+    reason = "strategy-invariant zero-alloc iterative subtree walker holding arena lock across per-dir commits"
 )]
 fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
     use std::ffi::OsStr;
@@ -1405,10 +1406,6 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
             || !graft_specs.is_empty()
         {
             let mut added_subs = Vec::with_capacity(local_subdirs.len());
-            #[allow(
-                clippy::significant_drop_tightening,
-                reason = "arena lock is used on every iteration of the commit loop and released immediately after"
-            )]
             {
                 let mut arena = ctx
                     .arena

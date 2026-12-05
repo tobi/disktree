@@ -286,7 +286,9 @@ fn open_failure_and_missing_dir_fall_back_to_ram() {
     let oracle = build_rich_arena(SpillPolicy::Off, 20);
 
     let budget_open = permissive_budget(0, 64 * 1024 * 1024, true);
-    let failed_open = fault::with(fault::Plan::fail_open(), || {
+    let mut open_plan = fault::Plan::fail_open();
+    open_plan.space = Some(ample_space());
+    let failed_open = fault::with(open_plan, || {
         build_rich_arena(SpillPolicy::Bounded(budget_open), 20)
     });
     assert_eq!(failed_open.spill_stats().bytes_written, 0);
