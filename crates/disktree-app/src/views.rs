@@ -104,6 +104,9 @@ pub fn root(
                     .flatten().any(|input| input.read(cx).focus_handle(cx).is_focused(window));
                 if editing && event.keystroke.key != "escape" { return; }
             }
+            if this.on_window_key(event, window, cx) {
+                return;
+            }
             this.on_key_down(event, cx);
             this.apply_focus(window, cx);
         }))
@@ -1185,9 +1188,55 @@ fn top_bar(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(trail(app, theme, cx)),
+                .map(|place| match app.path_input.clone() {
+                    Some(input) if app.path_open => place.child(
+                        div()
+                            .id("path-field")
+                            .debug_selector(|| "path-field".into())
+                            .flex_1()
+                            .min_w_0()
+                            // Framed in the accent, so the row plainly
+                            // became a field to type in: the input's own
+                            // border is the bar's colour.
+                            .border_1()
+                            .border_color(theme.accent)
+                            .child(gpui_omarchy::input(
+                                "path-input",
+                                &input,
+                                window,
+                                cx,
+                            )),
+                    ),
+                    _ => place
+                        .child(trail(app, theme, cx))
+                        .child(path_space(cx)),
+                }),
         )
         .child(view_settings(app, window, cx))
+}
+
+/// The empty part of the trail's row. A click there turns the trail into a
+/// text field holding the path, as the same spot does in a file manager's
+/// address bar: to copy it, or to type or paste another.
+fn path_space(cx: &Context<'_, Disktree>) -> Stateful<Div> {
+    with_tooltip(
+        div()
+            .id("path-space")
+            .debug_selector(|| "path-space".into())
+            .flex_1()
+            // The row centres its children, and an empty one has no
+            // height of its own to click on.
+            .self_stretch()
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_path_bar(window, cx);
+            })),
+        if cfg!(target_os = "macos") {
+            "Type or paste a path \u{00b7} \u{2318}L"
+        } else {
+            "Type or paste a path \u{00b7} ctrl l"
+        },
+    )
 }
 
 /// The trail, from `/`. Above the scanned root, a crumb widens the scan;
@@ -4372,6 +4421,11 @@ const MODIFIER_OPEN: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-o"
 };
+const MODIFIER_PATH: &str = if cfg!(target_os = "macos") {
+    "\u{2318}L"
+} else {
+    "ctrl-l"
+};
 
 fn help_overlay(app: &Disktree, cx: &Context<'_, Disktree>) -> Stateful<Div> {
     let theme = cx.omarchy().clone();
@@ -4410,6 +4464,10 @@ fn help_overlay(app: &Disktree, cx: &Context<'_, Disktree>) -> Stateful<Div> {
         ("esc", "Stop a scan in progress"),
         ("v", "Scan another volume"),
         (MODIFIER_OPEN, "Choose another directory to scan"),
+        (
+            MODIFIER_PATH,
+            "Type or paste a path; a click beside the trail does too",
+        ),
         ("g", "The whole disk; click any directory above to widen"),
         ("d", "Disk usage or apparent size"),
         ("i", "Include or skip hidden entries"),
