@@ -257,7 +257,9 @@ pub struct MountView {
 }
 
 impl MountView {
-    #[cfg(any(target_os = "linux", test))]
+    // Linux reads the table; elsewhere only the test below parses one, and
+    // that test is not built on Windows.
+    #[cfg(any(target_os = "linux", all(test, not(windows))))]
     fn parse(line: &str) -> Option<Self> {
         let (left, right) = line.split_once(" - ")?;
         let mut left = left.split_whitespace().skip(3);
