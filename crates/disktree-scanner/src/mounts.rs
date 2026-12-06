@@ -337,6 +337,10 @@ fn unescape_octal(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    // Not on Windows, where a Btrfs root such as `/@home` has no drive and
+    // so is not absolute, which the subvolume rule requires. Only Linux has
+    // these tables.
+    #[cfg(not(windows))]
     #[test]
     fn btrfs_home_is_included_without_entering_network_or_aliases() {
         let mounts = "\

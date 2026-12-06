@@ -1134,6 +1134,10 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         );
     }
 
+    // Not on Windows: the subvolume rule asks whether a Btrfs root such as
+    // `/@home` is absolute, and no path without a drive is there. Only
+    // Linux has these tables, so nothing is lost.
+    #[cfg(not(windows))]
     #[test]
     fn local_btrfs_scan_keeps_distinct_subvolumes_but_not_aliases_or_network() {
         let mounts = parse_mounts(
