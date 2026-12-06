@@ -23,9 +23,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::mounts::check_cache_headroom;
 #[cfg(feature = "cache-db")]
 use crate::proto::{
-    CODEC_LZ4, Coverage, DbHeader, DirIndexEntry, FORMAT_VERSION, HostRecord,
-    SubtreeChunk, decode_framed, decode_subtree_chunk,
-    decode_subtree_chunk_into, encode_framed, encode_subtree_chunk,
+    CODEC_LZ4, Coverage, DbHeader, DirIndexEntry, FORMAT_VERSION,
+    HardlinkIndex, HostRecord, SubtreeChunk, decode_framed,
+    decode_subtree_chunk, decode_subtree_chunk_into, encode_framed,
+    encode_subtree_chunk_with_hardlinks,
 };
 #[cfg(feature = "cache-db")]
 use crate::tree::NodeId;
@@ -330,12 +331,15 @@ impl CacheDb {
                 .map_or(0, |d| d.min(u32::MAX as usize) as u32);
 
             for (canonical_root, shard_nodes, arena) in planned {
+                let mut known_dirs: FxHashMap<String, u64> =
+                    FxHashMap::default();
                 // Ensure ancestor chain exists from filesystem root down to
                 // `canonical_root`.
                 let root_dir_id = ensure_ancestor_chain(
                     &host_key,
                     &canonical_root,
                     &mut next_id,
+                    &mut known_dirs,
                     &mut path_to_dir,
                     &mut dir_index,
                     &mut dir_children,
@@ -345,6 +349,7 @@ impl CacheDb {
                 // so deleted directories never linger as ghost shards.
                 purge_descendants(
                     &host_key,
+                    &canonical_root,
                     root_dir_id,
                     &mut path_to_dir,
                     &mut dir_index,
@@ -352,20 +357,45 @@ impl CacheDb {
                     &mut chunks,
                 )?;
 
+                // Index hardlinks once per arena instead of rebuilding a map
+                // over all hardlinks for every shard (`O(shards * hardlinks)`).
+                let hardlink_index = HardlinkIndex::from_arena(arena);
+
+                // Resolve normalized shard paths top-down from `canonical_root`
+                // once without running `fs::canonicalize` per shard.
+                let mut node_paths: FxHashMap<NodeId, String> =
+                    FxHashMap::with_capacity_and_hasher(
+                        shard_nodes.len(),
+                        rustc_hash::FxBuildHasher,
+                    );
+                node_paths.insert(arena.root(), canonical_root);
+
                 // Allocate deterministic dir_ids and chunk_ids for every shard
                 // root in this arena.
                 let mut node_to_dir_id: FxHashMap<NodeId, u64> =
-                    FxHashMap::default();
+                    FxHashMap::with_capacity_and_hasher(
+                        shard_nodes.len(),
+                        rustc_hash::FxBuildHasher,
+                    );
                 let mut node_to_chunk_id: FxHashMap<NodeId, u64> =
-                    FxHashMap::default();
+                    FxHashMap::with_capacity_and_hasher(
+                        shard_nodes.len(),
+                        rustc_hash::FxBuildHasher,
+                    );
                 node_to_dir_id.insert(arena.root(), root_dir_id);
                 node_to_chunk_id.insert(arena.root(), alloc_id(&mut next_id));
 
+                let canonical_root_ref = node_paths[&arena.root()].clone();
                 for &shard_node in &shard_nodes {
                     if shard_node == arena.root() {
                         continue;
                     }
-                    let shard_path = normalize_path(&arena.path_of(shard_node));
+                    let shard_path = normalized_node_path(
+                        arena,
+                        shard_node,
+                        &canonical_root_ref,
+                        &mut node_paths,
+                    );
                     let dir_id = if let Some(existing) = path_to_dir
                         .get((host_key.as_str(), shard_path.as_str()))
                         .map_err(|e| classify_redb_error(&e.into()))?
@@ -390,17 +420,18 @@ impl CacheDb {
                 for &shard_node in &shard_nodes {
                     let dir_id = node_to_dir_id[&shard_node];
                     let chunk_id = node_to_chunk_id[&shard_node];
-                    let shard_path = normalize_path(&arena.path_of(shard_node));
+                    let shard_path = &node_paths[&shard_node];
 
                     let parent_dir_id = if shard_node == arena.root() {
                         root_parent_id
                     } else {
-                        let parent_path = parent_normalized_path(&shard_path);
+                        let parent_path = parent_normalized_path(shard_path);
                         match parent_path {
                             Some(p) => ensure_ancestor_chain(
                                 &host_key,
                                 &p,
                                 &mut next_id,
+                                &mut known_dirs,
                                 &mut path_to_dir,
                                 &mut dir_index,
                                 &mut dir_children,
@@ -410,13 +441,14 @@ impl CacheDb {
                     };
 
                     // Encode chunk stopping at nested shard roots.
-                    let chunk = encode_subtree_chunk(
+                    let chunk = encode_subtree_chunk_with_hardlinks(
                         arena,
                         shard_node,
                         chunk_id,
                         dir_id,
                         scanned_at,
                         &node_to_dir_id,
+                        &hardlink_index,
                     );
                     let chunk_bytes = encode_framed(&chunk);
                     chunks
@@ -435,7 +467,7 @@ impl CacheDb {
                     let entry = DirIndexEntry {
                         dir_id,
                         parent_id: parent_dir_id,
-                        name: leaf_name(&shard_path).to_owned(),
+                        name: leaf_name(shard_path).to_owned(),
                         scanned_at_unix: dir_ts,
                         coverage,
                         scanned_max_depth: max_depth_u32,
@@ -457,6 +489,7 @@ impl CacheDb {
                             dir_id,
                         )
                         .map_err(|e| classify_redb_error(&e.into()))?;
+                    known_dirs.insert(shard_path.clone(), dir_id);
                     dir_index
                         .insert(
                             (host_key.as_str(), dir_id),
@@ -936,6 +969,7 @@ impl CacheDb {
                 if exact_match {
                     let removed = purge_descendants(
                         &host_key,
+                        &normalized,
                         dir_id,
                         &mut path_to_dir,
                         &mut dir_index,
@@ -1436,67 +1470,157 @@ where
     Ok(Some(entry))
 }
 
+#[cfg(all(test, feature = "cache-db"))]
+thread_local! {
+    static PURGE_PATH_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static ANCESTOR_PATH_GETS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "cache-db")]
+#[allow(clippy::too_many_arguments, reason = "transaction table handles")]
 fn ensure_ancestor_chain(
     host_key: &str,
     normalized_path: &str,
     next_id: &mut u64,
+    known_dirs: &mut FxHashMap<String, u64>,
     path_to_dir: &mut redb::Table<'_, (&str, &str), u64>,
     dir_index: &mut redb::Table<'_, (&str, u64), &[u8]>,
     dir_children: &mut redb::Table<'_, (&str, u64, u64), ()>,
 ) -> Result<u64, FallbackReason> {
-    let ancestors = ancestor_paths(normalized_path);
-    let mut parent_id = 0u64;
+    if let Some(&id) = known_dirs.get(normalized_path) {
+        return Ok(id);
+    }
 
-    for anc in ancestors {
-        let dir_id = if let Some(existing) = path_to_dir
-            .get((host_key, anc.as_str()))
+    // Walk up only until hitting an ancestor already cached in `known_dirs` or
+    // stored in `path_to_dir`, avoiding `O(shards * depth)` B-tree probes.
+    let mut missing: Vec<String> = Vec::new();
+    let mut cur = normalized_path.to_owned();
+    let mut parent_id = 0u64;
+    loop {
+        if let Some(&id) = known_dirs.get(&cur) {
+            parent_id = id;
+            break;
+        }
+        #[cfg(test)]
+        ANCESTOR_PATH_GETS.with(|c| c.set(c.get() + 1));
+        if let Some(existing) = path_to_dir
+            .get((host_key, cur.as_str()))
             .map_err(|e| classify_redb_error(&e.into()))?
             .map(|v| v.value())
         {
-            existing
-        } else {
-            let id = alloc_id(next_id);
-            let stub = DirIndexEntry {
-                dir_id: id,
-                parent_id,
-                name: leaf_name(&anc).to_owned(),
-                scanned_at_unix: 0,
-                coverage: Coverage::Stub as u32,
-                scanned_max_depth: 0,
-                options_mask: 0,
-                mount_dev: 0,
-                dir_mtime: 0,
-                chunk_id: 0,
-                allocated_bytes: 0,
-                apparent_bytes: 0,
-                files: 0,
-                dirs: 0,
-                newest_mtime: 0,
-            };
-            let bytes = encode_framed(&stub);
-            path_to_dir
-                .insert((host_key, anc.as_str()), id)
-                .map_err(|e| classify_redb_error(&e.into()))?;
-            dir_index
-                .insert((host_key, id), bytes.as_slice())
-                .map_err(|e| classify_redb_error(&e.into()))?;
-            if parent_id != 0 {
-                dir_children
-                    .insert((host_key, parent_id, id), ())
-                    .map_err(|e| classify_redb_error(&e.into()))?;
-            }
-            id
+            known_dirs.insert(cur, existing);
+            parent_id = existing;
+            break;
+        }
+        let next_parent = parent_normalized_path(&cur);
+        missing.push(cur);
+        match next_parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+
+    for anc in missing.into_iter().rev() {
+        let id = alloc_id(next_id);
+        let stub = DirIndexEntry {
+            dir_id: id,
+            parent_id,
+            name: leaf_name(&anc).to_owned(),
+            scanned_at_unix: 0,
+            coverage: Coverage::Stub as u32,
+            scanned_max_depth: 0,
+            options_mask: 0,
+            mount_dev: 0,
+            dir_mtime: 0,
+            chunk_id: 0,
+            allocated_bytes: 0,
+            apparent_bytes: 0,
+            files: 0,
+            dirs: 0,
+            newest_mtime: 0,
         };
-        parent_id = dir_id;
+        let bytes = encode_framed(&stub);
+        path_to_dir
+            .insert((host_key, anc.as_str()), id)
+            .map_err(|e| classify_redb_error(&e.into()))?;
+        dir_index
+            .insert((host_key, id), bytes.as_slice())
+            .map_err(|e| classify_redb_error(&e.into()))?;
+        if parent_id != 0 {
+            dir_children
+                .insert((host_key, parent_id, id), ())
+                .map_err(|e| classify_redb_error(&e.into()))?;
+        }
+        known_dirs.insert(anc, id);
+        parent_id = id;
     }
 
     Ok(parent_id)
 }
 
 #[cfg(feature = "cache-db")]
+fn normalized_node_path(
+    arena: &TreeArena,
+    node_id: NodeId,
+    canonical_root: &str,
+    cache: &mut FxHashMap<NodeId, String>,
+) -> String {
+    if let Some(existing) = cache.get(&node_id) {
+        return existing.clone();
+    }
+    let mut tail: Vec<NodeId> = Vec::new();
+    let mut cur = node_id;
+    let base = loop {
+        if cur == arena.root() {
+            break canonical_root.to_owned();
+        }
+        if let Some(existing) = cache.get(&cur) {
+            break existing.clone();
+        }
+        tail.push(cur);
+        match arena.node(cur).parent {
+            Some(parent) => cur = parent,
+            None => break canonical_root.to_owned(),
+        }
+    };
+    let sep = if canonical_root.contains('\\') && !canonical_root.contains('/')
+    {
+        '\\'
+    } else if canonical_root.contains('/') && !canonical_root.contains('\\') {
+        '/'
+    } else {
+        MAIN_SEPARATOR
+    };
+    let mut path = base;
+    for id in tail.into_iter().rev() {
+        if !path.ends_with(sep) {
+            path.push(sep);
+        }
+        path.push_str(arena.name(id));
+        cache.insert(id, path.clone());
+    }
+    path
+}
+
+#[cfg(feature = "cache-db")]
+fn child_path_prefix(normalized_root: &str) -> String {
+    if normalized_root.ends_with('/') || normalized_root.ends_with('\\') {
+        normalized_root.to_owned()
+    } else if normalized_root.contains('\\') && !normalized_root.contains('/') {
+        format!("{normalized_root}\\")
+    } else if normalized_root.contains('/') && !normalized_root.contains('\\') {
+        format!("{normalized_root}/")
+    } else {
+        format!("{normalized_root}{MAIN_SEPARATOR}")
+    }
+}
+
+#[cfg(feature = "cache-db")]
 fn purge_descendants(
     host_key: &str,
+    root_path: &str,
     root_dir_id: u64,
     path_to_dir: &mut redb::Table<'_, (&str, &str), u64>,
     dir_index: &mut redb::Table<'_, (&str, u64), &[u8]>,
@@ -1562,18 +1686,22 @@ fn purge_descendants(
         removed_count += 1;
     }
 
-    // Clean stale `path_to_dir` entries pointing to removed dir_ids.
+    // Clean stale `path_to_dir` entries strictly beneath `root_path` so
+    // purging one subtree never scans unrelated directories in the host table.
     if !remove_set.is_empty() {
+        let prefix = child_path_prefix(root_path);
         let mut stale_paths = Vec::new();
         {
             let iter = path_to_dir
-                .range((host_key, "")..)
+                .range((host_key, prefix.as_str())..)
                 .map_err(|e| classify_redb_error(&e.into()))?;
             for item in iter {
+                #[cfg(test)]
+                PURGE_PATH_SCANS.with(|c| c.set(c.get() + 1));
                 let (key, val) =
                     item.map_err(|e| classify_redb_error(&e.into()))?;
                 let (h, p) = key.value();
-                if h != host_key {
+                if h != host_key || !p.starts_with(&prefix) {
                     break;
                 }
                 if remove_set.contains(&val.value()) {
@@ -1742,7 +1870,7 @@ fn parent_normalized_path(path: &str) -> Option<String> {
     Some(parent.to_string_lossy().into_owned())
 }
 
-#[cfg(feature = "cache-db")]
+#[cfg(all(test, feature = "cache-db"))]
 fn ancestor_paths(path: &str) -> Vec<String> {
     let mut chain = vec![path.to_owned()];
     let mut cur = path.to_owned();
@@ -2136,6 +2264,243 @@ mod tests {
         assert_eq!(
             loaded.arena.node(loaded.arena.root()).dirs,
             arena.node(arena.root()).dirs,
+        );
+    }
+
+    #[test]
+    fn store_subtree_indexes_hardlinks_once_across_shards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = CacheDb::open(dir.path().join("hl-scale.redb"), 0, false)
+            .expect("open db");
+        let base = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let hl_root = base.join("hl");
+
+        // 16 shallow depth-1 shards (each >= SHALLOW_SHARD_MIN_NODES = 64) +
+        // root = 17 shards total, with 512 hardlink entries spread across them
+        // including cross-shard aliases.
+        let shard_count = 16u32;
+        let files_per_shard = 64u32;
+        let mut arena = TreeArena::new(hl_root.clone(), "hl");
+        let mut hardlink_count = 0usize;
+        for s in 0..shard_count {
+            let sub = arena.add_child(
+                arena.root(),
+                &format!("shard_{s:02}"),
+                NodeKind::Directory,
+                0,
+                0,
+                100,
+                NodeFlags::new(NodeKind::Directory),
+            );
+            for f in 0..files_per_shard {
+                let file = arena.add_child(
+                    sub,
+                    &format!("f_{f:03}.bin"),
+                    NodeKind::File,
+                    4096,
+                    1000,
+                    100 + i64::from(f),
+                    NodeFlags::new(NodeKind::File),
+                );
+                if f < 32 {
+                    // Pair hardlinks across shards so dedup spans shards.
+                    arena.record_hardlink(file, 7, u64::from(f) + 1);
+                    hardlink_count += 1;
+                }
+            }
+        }
+        arena.finish_building();
+        arena.aggregate(true, true);
+
+        let opts = ScanOptions::default();
+        let policy = CachePolicy::default();
+        crate::proto::reset_hardlink_index_visits();
+        db.store_subtree(&HostKey::Local, &arena, &opts, 1_000)
+            .expect("store");
+        let visits = crate::proto::hardlink_index_visits();
+        assert!(
+            visits <= hardlink_count,
+            "hardlinks must be indexed at most once per arena, not once per \
+             shard: visits={visits}, hardlinks={hardlink_count}"
+        );
+
+        let loaded = db
+            .load_subtree(&HostKey::Local, &hl_root, &opts, 1_100, &policy)
+            .expect("load")
+            .expect("hit");
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).allocated_bytes,
+            arena.node(arena.root()).allocated_bytes
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).apparent_bytes,
+            arena.node(arena.root()).apparent_bytes
+        );
+        assert_eq!(
+            loaded.arena.node(loaded.arena.root()).files,
+            arena.node(arena.root()).files
+        );
+        assert_eq!(loaded.arena.hardlinks().len(), hardlink_count);
+    }
+
+    #[test]
+    fn purge_descendants_scans_only_target_prefix_not_whole_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = CacheDb::open(dir.path().join("purge-scale.redb"), 0, false)
+            .expect("open db");
+        let base = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf())
+            .join("siblings");
+        let opts = ScanOptions::default();
+        let policy = CachePolicy::default();
+
+        // Populate 64 sibling subtrees, each containing a shallow child shard
+        // so `path_to_dir` holds ~192 entries for this host.
+        for s in 0..64usize {
+            let name = format!("s{s:02}");
+            let root_path = base.join(&name);
+            let mut arena = TreeArena::new(root_path, &name);
+            let child = arena.add_child(
+                arena.root(),
+                "inner",
+                NodeKind::Directory,
+                0,
+                0,
+                100,
+                NodeFlags::new(NodeKind::Directory),
+            );
+            for f in 0..64 {
+                arena.add_child(
+                    child,
+                    &format!("f{f}.txt"),
+                    NodeKind::File,
+                    4096,
+                    100,
+                    100,
+                    NodeFlags::new(NodeKind::File),
+                );
+            }
+            arena.finish_building();
+            arena.aggregate(true, true);
+            db.store_subtree(&HostKey::Local, &arena, &opts, 1_000)
+                .expect("store sibling");
+        }
+
+        // Replace just one sibling (`s00`, which has 1 descendant shard).
+        let s00_path = base.join("s00");
+        let mut replacement = TreeArena::new(s00_path.clone(), "s00");
+        replacement.add_child(
+            replacement.root(),
+            "fresh.txt",
+            NodeKind::File,
+            4096,
+            55,
+            200,
+            NodeFlags::new(NodeKind::File),
+        );
+        replacement.finish_building();
+        replacement.aggregate(true, true);
+
+        PURGE_PATH_SCANS.with(|c| c.set(0));
+        db.store_subtree(&HostKey::Local, &replacement, &opts, 1_100)
+            .expect("replace s00");
+        let store_scans = PURGE_PATH_SCANS.with(std::cell::Cell::get);
+        assert!(
+            store_scans <= 4,
+            "store_subtree purge must scan only the target prefix, not the \
+             whole host table: scanned={store_scans}"
+        );
+
+        // Invalidate a second sibling (`s01`) and check its prefix scan too.
+        PURGE_PATH_SCANS.with(|c| c.set(0));
+        let report = db
+            .invalidate(&HostKey::Local, &[base.join("s01")])
+            .expect("invalidate s01");
+        let inv_scans = PURGE_PATH_SCANS.with(std::cell::Cell::get);
+        assert!(report.invalidated_dirs >= 2);
+        assert!(
+            inv_scans <= 4,
+            "invalidate purge must scan only the target prefix, not the \
+             whole host table: scanned={inv_scans}"
+        );
+
+        // Verify untouched sibling `s63` is still intact and `s00` updated.
+        let s00 = db
+            .load_subtree(&HostKey::Local, &s00_path, &opts, 1_150, &policy)
+            .expect("load s00")
+            .expect("s00 hit");
+        assert_eq!(s00.arena.node(s00.arena.root()).apparent_bytes, 55);
+        let s63 = db
+            .load_subtree(
+                &HostKey::Local,
+                &base.join("s63"),
+                &opts,
+                1_150,
+                &policy,
+            )
+            .expect("load s63")
+            .expect("s63 hit");
+        assert_eq!(s63.arena.node(s63.arena.root()).files, 64);
+    }
+
+    #[test]
+    fn nested_shard_chain_stores_with_linear_ancestor_lookups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = CacheDb::open(dir.path().join("chain-store.redb"), 0, false)
+            .expect("open db");
+        let base = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let chain_root = base.join("chain");
+        let opts = ScanOptions::default();
+
+        // A 20-deep chain of nested shard directories where the leaf holds
+        // SHARD_NODE_THRESHOLD files so every ancestor becomes its own shard.
+        let depth = 20u32;
+        let mut arena = TreeArena::new(chain_root.clone(), "chain");
+        let mut cur = arena.root();
+        for d in 0..depth {
+            cur = arena.add_child(
+                cur,
+                &format!("d{d:02}"),
+                NodeKind::Directory,
+                0,
+                0,
+                100 + i64::from(d),
+                NodeFlags::new(NodeKind::Directory),
+            );
+        }
+        for f in 0..(SHARD_NODE_THRESHOLD as usize) {
+            arena.add_child(
+                cur,
+                &format!("leaf_{f:04}.dat"),
+                NodeKind::File,
+                4096,
+                128,
+                200,
+                NodeFlags::new(NodeKind::File),
+            );
+        }
+        arena.finish_building();
+        arena.aggregate(true, true);
+
+        let root_components =
+            ancestor_paths(&normalize_path(&chain_root)).len();
+        ANCESTOR_PATH_GETS.with(|c| c.set(0));
+        db.store_subtree(&HostKey::Local, &arena, &opts, 1_000)
+            .expect("store chain");
+        let ancestor_gets = ANCESTOR_PATH_GETS.with(std::cell::Cell::get);
+        assert!(
+            ancestor_gets <= root_components + (depth as usize) + 2,
+            "store_subtree must not re-probe full ancestor chains for every \
+             shard: gets={ancestor_gets}, root_components={root_components}, \
+             depth={depth}"
         );
     }
 }
