@@ -1561,6 +1561,17 @@ fn ensure_ancestor_chain(
 }
 
 #[cfg(feature = "cache-db")]
+fn path_separator(path: &str) -> char {
+    if path.contains('\\') && !path.contains('/') {
+        '\\'
+    } else if path.contains('/') && !path.contains('\\') {
+        '/'
+    } else {
+        MAIN_SEPARATOR
+    }
+}
+
+#[cfg(feature = "cache-db")]
 fn normalized_node_path(
     arena: &TreeArena,
     node_id: NodeId,
@@ -1585,14 +1596,7 @@ fn normalized_node_path(
             None => break canonical_root.to_owned(),
         }
     };
-    let sep = if canonical_root.contains('\\') && !canonical_root.contains('/')
-    {
-        '\\'
-    } else if canonical_root.contains('/') && !canonical_root.contains('\\') {
-        '/'
-    } else {
-        MAIN_SEPARATOR
-    };
+    let sep = path_separator(canonical_root);
     let mut path = base;
     for id in tail.into_iter().rev() {
         if !path.ends_with(sep) {
@@ -1606,14 +1610,11 @@ fn normalized_node_path(
 
 #[cfg(feature = "cache-db")]
 fn child_path_prefix(normalized_root: &str) -> String {
-    if normalized_root.ends_with('/') || normalized_root.ends_with('\\') {
+    let sep = path_separator(normalized_root);
+    if normalized_root.ends_with(sep) {
         normalized_root.to_owned()
-    } else if normalized_root.contains('\\') && !normalized_root.contains('/') {
-        format!("{normalized_root}\\")
-    } else if normalized_root.contains('/') && !normalized_root.contains('\\') {
-        format!("{normalized_root}/")
     } else {
-        format!("{normalized_root}{MAIN_SEPARATOR}")
+        format!("{normalized_root}{sep}")
     }
 }
 
@@ -2346,6 +2347,48 @@ mod tests {
         assert_eq!(loaded.arena.hardlinks().len(), hardlink_count);
     }
 
+    fn path_to_dir_id(
+        db: &CacheDb,
+        host: &HostKey,
+        path: &Path,
+    ) -> Option<u64> {
+        let host_key = host.as_db_key();
+        let norm = normalize_path(path);
+        let txn = db.db.begin_read().expect("begin_read");
+        let table = txn.open_table(PATH_TO_DIR_TABLE).expect("open table");
+        table
+            .get((host_key.as_str(), norm.as_str()))
+            .expect("get path")
+            .map(|v| v.value())
+    }
+
+    fn has_dir_child_edge(
+        db: &CacheDb,
+        host: &HostKey,
+        parent_id: u64,
+        child_id: u64,
+    ) -> bool {
+        let host_key = host.as_db_key();
+        let txn = db.db.begin_read().expect("begin_read");
+        let table = txn.open_table(DIR_CHILDREN_TABLE).expect("open table");
+        table
+            .get((host_key.as_str(), parent_id, child_id))
+            .expect("get edge")
+            .is_some()
+    }
+
+    #[test]
+    fn child_path_prefix_matches_path_separator() {
+        assert_eq!(child_path_prefix("/"), "/");
+        assert_eq!(child_path_prefix("/tmp/dir"), "/tmp/dir/");
+        assert_eq!(child_path_prefix("/tmp/dir/"), "/tmp/dir/");
+        assert_eq!(child_path_prefix("C:\\"), "C:\\");
+        assert_eq!(child_path_prefix("C:\\Users\\demo"), "C:\\Users\\demo\\");
+        assert_eq!(child_path_prefix("C:\\Users\\demo\\"), "C:\\Users\\demo\\");
+        #[cfg(unix)]
+        assert_eq!(child_path_prefix("/tmp/dir\\"), "/tmp/dir\\/");
+    }
+
     #[test]
     fn purge_descendants_scans_only_target_prefix_not_whole_host() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2393,6 +2436,20 @@ mod tests {
 
         // Replace just one sibling (`s00`, which has 1 descendant shard).
         let s00_path = base.join("s00");
+        let s00_inner = s00_path.join("inner");
+        let s01_path = base.join("s01");
+        let s01_inner = s01_path.join("inner");
+        let s63_path = base.join("s63");
+        let s63_inner = s63_path.join("inner");
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s00_inner).is_some(),
+            "s00/inner should exist in path_to_dir before replacement"
+        );
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s01_inner).is_some(),
+            "s01/inner should exist in path_to_dir before invalidation"
+        );
+
         let mut replacement = TreeArena::new(s00_path.clone(), "s00");
         replacement.add_child(
             replacement.root(),
@@ -2411,22 +2468,40 @@ mod tests {
             .expect("replace s00");
         let store_scans = PURGE_PATH_SCANS.with(std::cell::Cell::get);
         assert!(
-            store_scans <= 4,
+            (1..=4).contains(&store_scans),
             "store_subtree purge must scan only the target prefix, not the \
-             whole host table: scanned={store_scans}"
+             whole host table (and must actually visit purged descendants): \
+             scanned={store_scans}"
+        );
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s00_inner).is_none(),
+            "replaced s00/inner must be removed from path_to_dir"
+        );
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s00_path).is_some(),
+            "replaced s00 root must remain in path_to_dir"
         );
 
         // Invalidate a second sibling (`s01`) and check its prefix scan too.
         PURGE_PATH_SCANS.with(|c| c.set(0));
         let report = db
-            .invalidate(&HostKey::Local, &[base.join("s01")])
+            .invalidate(&HostKey::Local, std::slice::from_ref(&s01_path))
             .expect("invalidate s01");
         let inv_scans = PURGE_PATH_SCANS.with(std::cell::Cell::get);
         assert!(report.invalidated_dirs >= 2);
         assert!(
-            inv_scans <= 4,
+            (1..=4).contains(&inv_scans),
             "invalidate purge must scan only the target prefix, not the \
-             whole host table: scanned={inv_scans}"
+             whole host table (and must actually visit purged descendants): \
+             scanned={inv_scans}"
+        );
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s01_inner).is_none(),
+            "invalidated s01/inner must be removed from path_to_dir"
+        );
+        assert!(
+            path_to_dir_id(&db, &HostKey::Local, &s63_inner).is_some(),
+            "untouched sibling s63/inner must remain in path_to_dir"
         );
 
         // Verify untouched sibling `s63` is still intact and `s00` updated.
@@ -2436,13 +2511,7 @@ mod tests {
             .expect("s00 hit");
         assert_eq!(s00.arena.node(s00.arena.root()).apparent_bytes, 55);
         let s63 = db
-            .load_subtree(
-                &HostKey::Local,
-                &base.join("s63"),
-                &opts,
-                1_150,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &s63_path, &opts, 1_150, &policy)
             .expect("load s63")
             .expect("s63 hit");
         assert_eq!(s63.arena.node(s63.arena.root()).files, 64);
@@ -2459,22 +2528,29 @@ mod tests {
             .unwrap_or_else(|_| dir.path().to_path_buf());
         let chain_root = base.join("chain");
         let opts = ScanOptions::default();
+        let policy = CachePolicy::default();
 
         // A 20-deep chain of nested shard directories where the leaf holds
         // SHARD_NODE_THRESHOLD files so every ancestor becomes its own shard.
         let depth = 20u32;
         let mut arena = TreeArena::new(chain_root.clone(), "chain");
         let mut cur = arena.root();
+        let mut shard_paths = Vec::with_capacity((depth as usize) + 1);
+        shard_paths.push(chain_root.clone());
+        let mut cur_path = chain_root.clone();
         for d in 0..depth {
+            let name = format!("d{d:02}");
             cur = arena.add_child(
                 cur,
-                &format!("d{d:02}"),
+                &name,
                 NodeKind::Directory,
                 0,
                 0,
                 100 + i64::from(d),
                 NodeFlags::new(NodeKind::Directory),
             );
+            cur_path = cur_path.join(&name);
+            shard_paths.push(cur_path.clone());
         }
         for f in 0..(SHARD_NODE_THRESHOLD as usize) {
             arena.add_child(
@@ -2501,6 +2577,86 @@ mod tests {
             "store_subtree must not re-probe full ancestor chains for every \
              shard: gets={ancestor_gets}, root_components={root_components}, \
              depth={depth}"
+        );
+
+        // Verify every nested shard path is persisted in `path_to_dir` and
+        // linked to its parent in `dir_children`.
+        let mut prev_id = path_to_dir_id(&db, &HostKey::Local, &chain_root)
+            .expect("chain_root must be in path_to_dir");
+        for shard_path in &shard_paths[1..] {
+            let child_id = path_to_dir_id(&db, &HostKey::Local, shard_path)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "nested shard {} must be in path_to_dir",
+                        shard_path.display()
+                    )
+                });
+            assert!(
+                has_dir_child_edge(&db, &HostKey::Local, prev_id, child_id),
+                "missing dir_children edge {prev_id} -> {child_id} for {}",
+                shard_path.display()
+            );
+            prev_id = child_id;
+        }
+
+        // Verify `cached_subtrees_below` sees all 20 nested shards.
+        let catalog = db
+            .cached_subtrees_below(
+                &HostKey::Local,
+                &chain_root,
+                &opts,
+                1_100,
+                policy.ttl.as_secs(),
+                &FxHashSet::default(),
+            )
+            .expect("cached_subtrees_below");
+        assert_eq!(catalog.fresh.len(), depth as usize);
+
+        // Verify loading from `chain_root`, a middle shard (`d10`), and the
+        // deepest nested shard (`d19`) directly by path.
+        let expected_files = u64::from(SHARD_NODE_THRESHOLD);
+        let expected_apparent = expected_files * 128;
+
+        let root_hit = db
+            .load_subtree(&HostKey::Local, &chain_root, &opts, 1_100, &policy)
+            .expect("load chain_root")
+            .expect("chain_root hit");
+        assert_eq!(root_hit.arena.len(), arena.len());
+        assert_eq!(
+            root_hit.arena.node(root_hit.arena.root()).files,
+            expected_files
+        );
+        assert_eq!(
+            root_hit.arena.node(root_hit.arena.root()).apparent_bytes,
+            expected_apparent
+        );
+
+        let mid_path = &shard_paths[11];
+        let mid_hit = db
+            .load_subtree(&HostKey::Local, mid_path, &opts, 1_100, &policy)
+            .expect("load mid shard")
+            .expect("mid shard hit");
+        assert_eq!(
+            mid_hit.arena.node(mid_hit.arena.root()).files,
+            expected_files
+        );
+        assert_eq!(
+            mid_hit.arena.node(mid_hit.arena.root()).apparent_bytes,
+            expected_apparent
+        );
+
+        let deepest_path = shard_paths.last().expect("deepest shard");
+        let deep_hit = db
+            .load_subtree(&HostKey::Local, deepest_path, &opts, 1_100, &policy)
+            .expect("load deepest shard")
+            .expect("deepest shard hit");
+        assert_eq!(
+            deep_hit.arena.node(deep_hit.arena.root()).files,
+            expected_files
+        );
+        assert_eq!(
+            deep_hit.arena.node(deep_hit.arena.root()).apparent_bytes,
+            expected_apparent
         );
     }
 }
