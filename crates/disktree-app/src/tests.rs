@@ -318,7 +318,13 @@ fn entering_a_directory_scans_only_that_explicit_root(cx: &mut TestAppContext) {
         dunce::canonicalize(selected.path()).unwrap()
     );
     assert!(!read(&view, cx, |app| app.awaiting_root || app.volumes_open));
-    finish_scan(&view, cx);
+    // The fixture is a handful of files: the scan Enter started can finish,
+    // and the frame drawn after the key apply it, before this line runs.
+    // `finish_scan` insists on a scan in flight, so only wait for one.
+    if read(&view, cx, Disktree::is_indexing) {
+        finish_scan(&view, cx);
+    }
+    assert!(read(&view, cx, |app| app.tree().is_some()));
 }
 
 #[gpui_kit::test]
