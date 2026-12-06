@@ -146,3 +146,39 @@ fn streaming_mode_emits_valid_ndjson_records() {
     );
     assert!(lines.iter().any(|v| v["event"] == "leave_dir"));
 }
+
+#[test]
+fn spill_flags_complete_scan_and_leave_zero_temp_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let spill_dir = temp.path().join("spill");
+    fs::create_dir_all(&spill_dir).expect("mkdir spill");
+    let tree_dir = temp.path().join("tree");
+    let sub = tree_dir.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(sub.join("payload.bin"), vec![3u8; 4096]).expect("write");
+
+    let out = cli_bin()
+        .args([
+            "--mode",
+            "memory",
+            "--spill-dir",
+            spill_dir.to_str().unwrap(),
+            "--spill-max-bytes",
+            "64MiB",
+            "--json",
+            "-a",
+            tree_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spill scan run");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["storage"]["mode"], "in_memory");
+    assert_eq!(doc["freshness"]["status"], "live");
+    assert_eq!(doc["tree"]["apparent_bytes"], 4096);
+    assert_eq!(fs::read_dir(&spill_dir).expect("read spill dir").count(), 0);
+}

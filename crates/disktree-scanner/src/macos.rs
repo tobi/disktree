@@ -88,7 +88,7 @@ unsafe extern "C" {
 }
 
 /// Ask macOS libmalloc to release unused magazines and large-cache pages back
-/// to the kernel after dropping temporary walk buffers.
+/// to the kernel after dropping spilled buffers.
 pub(crate) fn release_unused_memory() {
     // SAFETY: Passing NULL for `zone` and `0` for `goal` instructs libmalloc
     // to purge free pages from all zones. Thread-safe and advisory.

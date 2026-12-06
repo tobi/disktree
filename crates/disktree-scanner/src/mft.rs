@@ -1109,7 +1109,11 @@ impl Table<'_> {
         root_name: &str,
         started_unix: u64,
     ) -> Result<TreeArena, Stop> {
-        let mut arena = TreeArena::new(root_path, root_name);
+        let mut arena = TreeArena::with_spill_policy(
+            root_path,
+            root_name,
+            self.options.spill.clone(),
+        );
         arena.set_base_scanned_at(started_unix);
         let root_id = arena.root();
         let root_modified = self

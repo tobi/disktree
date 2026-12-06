@@ -466,6 +466,7 @@ impl Scanner {
         {
             let storage = Arc::downgrade(&self.storage);
             let host = host.clone();
+            let options = options.clone();
             let cancel = Arc::clone(&cancel);
             let pause_gate = Arc::clone(&pause_gate);
             let completed_immediate = Arc::clone(&completed_immediate);
@@ -680,7 +681,7 @@ impl Scanner {
             let storage = Arc::clone(&self.storage);
             let host = host.clone();
             let arena = Arc::clone(arena);
-            let options = *options;
+            let options = options.clone();
             let _ = thread::Builder::new()
                 .name("disktree-cache-write".into())
                 .spawn(move || {
@@ -1062,11 +1063,15 @@ fn run_background_walk(
     // in `scan-cache.redb` and skipped on the next resume.
     let (cp_tx, cp_rx) = mpsc::channel::<(PathBuf, usize, Arc<TreeArena>)>();
     // Only checkpoint completed subtrees during the walk when a cache DB is
-    // active (in-memory/one-shot runs avoid double-materializing depth-1 dirs).
-    let checkpoint_worker = if db_opt.is_some() {
+    // active and disk spill is off (when `--spill` is enabled, mid-walk
+    // checkpoint extraction would pull Stage 1 spilled leaf chunks back into
+    // RAM under the arena lock, defeating the bounded-memory spill guarantee).
+    let checkpoint_worker = if db_opt.is_some()
+        && matches!(options.spill, crate::spill::SpillPolicy::Off)
+    {
         let storage = Arc::clone(storage);
         let host = host.clone();
-        let options = *options;
+        let options = options.clone();
         let event_tx = event_tx.clone();
         thread::Builder::new()
             .name("disktree-checkpoint".into())

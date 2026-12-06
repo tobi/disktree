@@ -10,7 +10,8 @@
 //!   pass (Invariant #1), and hidden entries flagged rather than dropped from
 //!   raw storage so `-a` and `-H` toggle instantly without rescanning.
 //! - Direct leaves are pre-sorted off-lock and packed straight into
-//!   [`TreeArena`] leaf blocks, eliminating intermediate `BuiltNode` trees.
+//!   [`TreeArena`] leaf blocks (streaming Stage 1 spill chunks to disk when
+//!   configured), eliminating intermediate `BuiltNode` trees.
 //! - Lock-free `SkipOracle` checks fresh subtrees before touching disk,
 //!   and `PauseGate` parks background workers cleanly whenever a user-focused
 //!   `Priority::Immediate` subtree preempts the refresh.
@@ -343,7 +344,7 @@ pub const fn default_worker_threads(cpus: usize) -> usize {
 }
 
 /// Pre-sort a directory's direct leaves off-lock so `sort_children` can skip
-/// decoding and rewriting packed leaf blocks.
+/// decoding and rewriting packed leaf blocks (and preserve Stage 1 spill pages).
 pub(crate) fn presort_raw_leaves(leaves: &mut [RawLeaf], metric: Metric) -> u8 {
     if leaves.len() <= 1 {
         return BLOCK_SORTED_ALLOC | BLOCK_SORTED_APPARENT | BLOCK_SORTED_FILES;
@@ -436,7 +437,11 @@ pub fn walk_parallel(
         crate::windows::walk_volume(&canonical_root)
     };
 
-    let mut initial_arena = TreeArena::new(canonical_root.clone(), &root_name);
+    let mut initial_arena = TreeArena::with_spill_policy(
+        canonical_root.clone(),
+        &root_name,
+        config.options.spill.clone(),
+    );
     initial_arena.set_base_scanned_at(started_unix);
     let root_id = initial_arena.root();
     initial_arena.set_dir_modified(root_id, modified_seconds(&root_meta));
@@ -448,7 +453,7 @@ pub fn walk_parallel(
     );
 
     let ctx = Arc::new(WalkContext {
-        options: *config.options,
+        options: config.options.clone(),
         #[cfg(target_os = "linux")]
         backend: config.options.backend.resolve(),
         started_unix,
@@ -534,7 +539,8 @@ pub fn walk_parallel(
     );
 
     if cancelled {
-        // Drop partial arena immediately and skip aggregation and sorting.
+        // Drop partial arena immediately (releasing any unlinked Stage 1
+        // scratch files) and skip aggregation, sorting, and Stage 2 sealing.
         let root_path = root_pending.path.clone();
         drop(arena);
         drop(root_pending);
@@ -555,7 +561,7 @@ pub fn walk_parallel(
     drop(root_pending);
     drop(ctx);
     drop(pool);
-    crate::tree::release_allocator_cache();
+    crate::spill::release_allocator_cache();
 
     arena.finish_building();
     arena.aggregate(
@@ -563,7 +569,8 @@ pub fn walk_parallel(
         config.options.include_hidden,
     );
     arena.sort_children(config.options.byte_metric());
-    crate::tree::release_allocator_cache();
+    arena.seal_cold_buffers();
+    crate::spill::release_allocator_cache();
 
     let root_node = arena.node(arena.root());
     let mut stats = progress.snapshot(started.elapsed().as_millis() as u64);
@@ -2104,6 +2111,7 @@ fn complete_one(ctx: &WalkContext, start: &Arc<PendingDir>) {
             if !incomplete
                 && !parent_completes_next
                 && !ctx.cancel.load(Ordering::Relaxed)
+                && matches!(ctx.options.spill, crate::spill::SpillPolicy::Off)
                 && let Some(hook) = &ctx.on_dir_complete
                 && matches!(current.depth, 1 | 2)
             {

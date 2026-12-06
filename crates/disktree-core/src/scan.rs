@@ -2,8 +2,9 @@
 //!
 //! `disktree-scanner` owns parallel traversal, platform fast paths
 //! (`getattrlistbulk` on macOS, `GetFileInformationByHandleEx` + NTFS MFT on
-//! Windows), compact arena storage, and stale-while-revalidate (SWR)
-//! sessions. This module wraps `TreeArena` snapshots directly in classified [`Tree`] views for the treemap without
+//! Windows), compact arena storage, bounded-write disk spill, snapshots, and
+//! stale-while-revalidate (SWR) sessions. This module wraps `TreeArena`
+//! snapshots directly in classified [`Tree`] views for the treemap without
 //! copying into a second tree, and exposes [`ScanHandle`] for UI polling.
 
 use std::io;
@@ -14,14 +15,14 @@ use std::thread;
 
 use disktree_scanner::{
     CachePolicy, DirTallyHook, Freshness, HostKey, ScanEvent, ScanSession,
-    Scanner, SkipOracle, TreeArena, WalkConfig, WalkProgress,
+    Scanner, SkipOracle, SpillPolicy, TreeArena, WalkConfig, WalkProgress,
     walk::walk_parallel,
 };
 
 use crate::tree::{Metric, Tree};
 
 /// How a scan measures and filters the tree.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ScanOptions {
     /// Measure apparent length instead of allocated blocks. Both values are
     /// stored in every `TreeArena`, so toggling this in the UI needs no rescan.
@@ -44,6 +45,11 @@ pub struct ScanOptions {
     /// Optional fixed worker count; `None` uses available parallelism.
     #[serde(default)]
     pub threads: Option<usize>,
+    /// Optional bounded-write ephemeral disk spill policy for local walks.
+    /// Skipped on the SSH wire format so remote helpers never inherit local
+    /// spill paths and older helpers see no unknown fields.
+    #[serde(skip)]
+    pub spill: SpillPolicy,
 }
 
 impl Default for ScanOptions {
@@ -57,6 +63,7 @@ impl Default for ScanOptions {
             dedup_hardlinks: true,
             metric: Metric::Bytes,
             threads: None,
+            spill: SpillPolicy::default(),
         }
     }
 }
@@ -64,7 +71,7 @@ impl Default for ScanOptions {
 impl ScanOptions {
     /// Convert to the underlying `disktree-scanner` traversal options.
     #[must_use]
-    pub const fn to_scanner(&self) -> disktree_scanner::ScanOptions {
+    pub fn to_scanner(&self) -> disktree_scanner::ScanOptions {
         disktree_scanner::ScanOptions {
             apparent_size: self.apparent_size,
             follow_links: self.follow_links,
@@ -74,6 +81,7 @@ impl ScanOptions {
             dedup_hardlinks: self.dedup_hardlinks,
             threads: self.threads,
             backend: disktree_scanner::ScanBackend::Auto,
+            spill: self.spill.clone(),
         }
     }
 }
@@ -569,7 +577,7 @@ mod tests {
     use crate::tree::{Draft, NodeKind};
 
     fn scan_dir(path: &Path, options: &ScanOptions) -> Tree {
-        scan(path, *options).expect("scan succeeds")
+        scan(path, options.clone()).expect("scan succeeds")
     }
 
     fn apparent() -> ScanOptions {

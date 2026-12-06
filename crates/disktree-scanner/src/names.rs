@@ -19,6 +19,7 @@ use std::hash::{Hash as _, Hasher as _};
 use rustc_hash::FxHasher;
 
 use crate::compact::ChunkedStrings;
+use crate::spill::{Buf, StrChunk};
 
 /// Maximum repeated names kept in the dictionary (2M names fits inside 3-byte
 /// IDs and bounds the temporary lookup table dropped at `seal()` to 16 MiB).
@@ -121,7 +122,7 @@ pub fn hash_name(name: &str) -> u64 {
 /// Repeated-name dictionary plus inline directory names.
 pub struct NameDict {
     strings: ChunkedStrings,
-    ids: Vec<u32>,
+    ids: Buf<u32>,
     dir_inline: ChunkedStrings,
     intern: Option<InternState>,
 }
@@ -141,7 +142,7 @@ impl Default for NameDict {
     fn default() -> Self {
         Self {
             strings: ChunkedStrings::default(),
-            ids: Vec::new(),
+            ids: Buf::default(),
             dir_inline: ChunkedStrings::default(),
             intern: Some(InternState::new()),
         }
@@ -152,7 +153,7 @@ impl Clone for NameDict {
     fn clone(&self) -> Self {
         let (strings, (ids, dir_inline)) = rayon::join(
             || self.strings.clone(),
-            || rayon::join(|| self.ids.clone(), || self.dir_inline.clone()),
+            || rayon::join(|| self.ids.par_clone(), || self.dir_inline.clone()),
         );
         Self {
             strings,
@@ -270,6 +271,22 @@ impl NameDict {
         }
         self.strings.seal();
         self.dir_inline.seal();
+    }
+
+    pub(crate) fn stage2_parts_mut(
+        &mut self,
+    ) -> (&mut [StrChunk], &mut [StrChunk], &mut Buf<u32>) {
+        (
+            self.strings.chunks_mut(),
+            self.dir_inline.chunks_mut(),
+            &mut self.ids,
+        )
+    }
+
+    pub(crate) fn spilled_bytes(&self) -> u64 {
+        self.strings.spilled_bytes()
+            + self.dir_inline.spilled_bytes()
+            + self.ids.spilled_bytes()
     }
 
     pub(crate) fn bytes(&self) -> (usize, usize) {
