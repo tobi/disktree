@@ -16,7 +16,7 @@ use crate::remote_progress::{INTERVAL, Progress, Shared, Stage, stage};
 use crate::scan::ScanOptions;
 #[cfg(not(unix))]
 use crate::scan::scan;
-use crate::space::{SpaceInfo, space_info, volume_root_for};
+use crate::space::{SpaceInfo, capacity_info, volume_root_for};
 use crate::tree::{Metric, NodeKind, Tree};
 use std::time::Instant;
 
@@ -362,7 +362,7 @@ pub fn write_header(
         &Header {
             version: VERSION,
             disk_root: volume_root_for(root),
-            space: space_info(root).ok(),
+            space: capacity_info(root, !cfg!(test)).ok(),
             root: root.to_path_buf(),
             home,
             platform: std::env::consts::OS.into(),
@@ -858,7 +858,7 @@ fn serve_request_with_progress(
         &Header {
             version: VERSION,
             disk_root: volume_root_for(&root),
-            space: space_info(&root).ok(),
+            space: capacity_info(&root, !cfg!(test)).ok(),
             root: root.clone(),
             home,
             platform: std::env::consts::OS.into(),

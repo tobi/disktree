@@ -872,8 +872,8 @@ impl CacheDb {
         host: &HostKey,
         paths: &[PathBuf],
     ) -> Result<InvalidateReport, FallbackReason> {
-        check_cache_headroom(&self.path, self.min_free_headroom)?;
-
+        // Invalidating discards cached chunks. The headroom threshold for
+        // adding data must not keep a deleted path fresh across a restart.
         let host_key = host.as_db_key();
         let mut report = InvalidateReport::default();
 
@@ -1914,7 +1914,7 @@ mod tests {
     #[test]
     fn store_narrow_widen_and_invalidate_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = CacheDb::open(dir.path().join("cache.redb"), 0, false)
+        let mut db = CacheDb::open(dir.path().join("cache.redb"), 0, false)
             .expect("open db");
 
         // Real directories, because keys are canonical paths. A path that
@@ -1989,11 +1989,16 @@ mod tests {
             .expect("stale hit");
         assert!(matches!(stale.freshness, Freshness::Stale { .. }));
 
-        // 5. Targeted invalidation clears `home/src`.
+        // Headroom can vanish between storing a scan and removing a path.
+        // Even after reopening the DB, that path must no longer be a hit.
+        db.min_free_headroom = u64::MAX;
         let report = db
             .invalidate(&HostKey::Local, std::slice::from_ref(&src_path))
             .expect("invalidate");
         assert!(report.invalidated_dirs >= 1);
+        drop(db);
+        let db = CacheDb::open(dir.path().join("cache.redb"), 0, false)
+            .expect("reopen db");
         let after = db
             .load_subtree(&HostKey::Local, &src_path, &opts, 1_100, &policy)
             .expect("after");
