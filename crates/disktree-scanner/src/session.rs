@@ -32,6 +32,9 @@ use crate::walk::{
 const CHECKPOINT_CADENCE: Duration = Duration::from_secs(4);
 /// Maximum queued completed subtrees before forcing an immediate batch flush.
 const CHECKPOINT_MAX_BATCH: usize = 32;
+/// Flush queued checkpoints promptly once their combined node count crosses
+/// this cap so multiple large extracted subtrees do not accumulate in RAM.
+const CHECKPOINT_MAX_NODES: usize = 200_000;
 
 /// A tree snapshot emitted by a [`ScanSession`].
 #[derive(Clone, Debug)]
@@ -657,7 +660,10 @@ impl Scanner {
                 .storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cache) = guard.mem_cache_mut() {
+            let db = guard.db();
+            if db.is_none()
+                && let Some(cache) = guard.mem_cache_mut()
+            {
                 cache.insert(
                     (host.as_db_key(), arena.root_path().to_path_buf()),
                     (
@@ -667,7 +673,8 @@ impl Scanner {
                     ),
                 );
             }
-            guard.db()
+            drop(guard);
+            db
         };
         if let Some(db) = db_opt {
             let storage = Arc::clone(&self.storage);
@@ -681,6 +688,22 @@ impl Scanner {
                         db.store_subtree(&host, &arena, &options, scanned_at)
                     {
                         downgrade_storage(&storage, reason);
+                        let mut guard = storage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(cache) = guard.mem_cache_mut() {
+                            cache.insert(
+                                (
+                                    host.as_db_key(),
+                                    arena.root_path().to_path_buf(),
+                                ),
+                                (
+                                    arena,
+                                    scanned_at,
+                                    options.cache_topology_mask(),
+                                ),
+                            );
+                        }
                     }
                 });
         }
@@ -1224,6 +1247,21 @@ fn run_priority_loop(
     }
 }
 
+fn dedup_pending_checkpoints(
+    pending: &mut Vec<(PathBuf, usize, Arc<TreeArena>)>,
+) {
+    if pending.len() <= 1 {
+        return;
+    }
+    let paths: Vec<PathBuf> =
+        pending.iter().map(|(p, _, _)| p.clone()).collect();
+    pending.retain(|(path, _, _)| {
+        !paths
+            .iter()
+            .any(|other| other != path && path.starts_with(other))
+    });
+}
+
 fn run_checkpoint_writer(
     rx: &Receiver<(PathBuf, usize, Arc<TreeArena>)>,
     storage: &Arc<Mutex<StorageState>>,
@@ -1232,18 +1270,27 @@ fn run_checkpoint_writer(
     event_tx: &Sender<ScanEvent>,
 ) {
     let mut pending: Vec<(PathBuf, usize, Arc<TreeArena>)> = Vec::new();
+    let mut pending_nodes: usize = 0;
     let mut last_flush = Instant::now();
 
-    let flush = |pending: &mut Vec<(PathBuf, usize, Arc<TreeArena>)>| {
+    let flush = |pending: &mut Vec<(PathBuf, usize, Arc<TreeArena>)>,
+                 pending_nodes: &mut usize| {
         if pending.is_empty() {
             return;
         }
+        dedup_pending_checkpoints(pending);
         let now = unix_now();
         let db_opt = {
             let mut guard = storage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cache) = guard.mem_cache_mut() {
+            let db = guard.db();
+            // Never pin duplicate checkpoint arenas in `mem_cache` while the
+            // on-disk DB is active; only populate `mem_cache` in `InMemory`
+            // mode (or on fallback below).
+            if db.is_none()
+                && let Some(cache) = guard.mem_cache_mut()
+            {
                 for (path, _, arena) in pending.iter() {
                     cache.insert(
                         (host.as_db_key(), path.clone()),
@@ -1251,7 +1298,8 @@ fn run_checkpoint_writer(
                     );
                 }
             }
-            guard.db()
+            drop(guard);
+            db
         };
         if let Some(db) = db_opt {
             let refs: Vec<&TreeArena> =
@@ -1260,6 +1308,23 @@ fn run_checkpoint_writer(
                 db.store_subtrees_batch(host, &refs, options, now)
             {
                 let from = downgrade_storage(storage, reason.clone());
+                {
+                    let mut guard = storage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(cache) = guard.mem_cache_mut() {
+                        for (path, _, arena) in pending.iter() {
+                            cache.insert(
+                                (host.as_db_key(), path.clone()),
+                                (
+                                    Arc::clone(arena),
+                                    now,
+                                    options.cache_topology_mask(),
+                                ),
+                            );
+                        }
+                    }
+                }
                 let _ = event_tx.send(ScanEvent::StorageFallback {
                     from,
                     to: ActiveStorageMode::InMemory,
@@ -1277,6 +1342,7 @@ fn run_checkpoint_writer(
                 });
             }
         }
+        *pending_nodes = 0;
     };
 
     loop {
@@ -1287,22 +1353,24 @@ fn run_checkpoint_writer(
         };
         match rx.recv_timeout(wait) {
             Ok(item) => {
+                pending_nodes = pending_nodes.saturating_add(item.2.len());
                 pending.push(item);
                 if pending.len() >= CHECKPOINT_MAX_BATCH
+                    || pending_nodes >= CHECKPOINT_MAX_NODES
                     || last_flush.elapsed() >= CHECKPOINT_CADENCE
                 {
-                    flush(&mut pending);
+                    flush(&mut pending, &mut pending_nodes);
                     last_flush = Instant::now();
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !pending.is_empty() {
-                    flush(&mut pending);
+                    flush(&mut pending, &mut pending_nodes);
                     last_flush = Instant::now();
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                flush(&mut pending);
+                flush(&mut pending, &mut pending_nodes);
                 return;
             }
         }
@@ -1321,19 +1389,38 @@ fn persist_arena(
         let mut guard = storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cache) = guard.mem_cache_mut() {
+        let db = guard.db();
+        if db.is_none()
+            && let Some(cache) = guard.mem_cache_mut()
+        {
             cache.insert(
                 (host.as_db_key(), arena.root_path().to_path_buf()),
                 (Arc::clone(arena), scanned_at, options.cache_topology_mask()),
             );
         }
-        guard.db()
+        drop(guard);
+        db
     };
 
     if let Some(db) = db_opt
         && let Err(reason) = db.store_subtree(host, arena, options, scanned_at)
     {
         let from = downgrade_storage(storage, reason.clone());
+        {
+            let mut guard = storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = guard.mem_cache_mut() {
+                cache.insert(
+                    (host.as_db_key(), arena.root_path().to_path_buf()),
+                    (
+                        Arc::clone(arena),
+                        scanned_at,
+                        options.cache_topology_mask(),
+                    ),
+                );
+            }
+        }
         let _ = event_tx.send(ScanEvent::StorageFallback {
             from,
             to: ActiveStorageMode::InMemory,
@@ -1785,5 +1872,64 @@ mod tests {
         );
         assert_eq!(live.stats.apparent_bytes, 500);
         assert_eq!(live.stats.files, 2);
+    }
+
+    #[test]
+    fn persistent_mode_does_not_pin_arenas_in_mem_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("no-mem-mirror.redb");
+        let root = temp.path().join("root");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        fs::create_dir_all(&alpha).expect("mkdir alpha");
+        fs::create_dir_all(&beta).expect("mkdir beta");
+        fs::write(alpha.join("a.bin"), vec![1u8; 256]).expect("write a");
+        fs::write(beta.join("b.bin"), vec![2u8; 512]).expect("write b");
+
+        let policy = CachePolicy {
+            min_free_headroom: 0,
+            ..CachePolicy::default()
+        };
+        let scanner = Scanner::new(
+            StorageMode::Persistent {
+                path: db_path,
+                strict: true,
+            },
+            policy,
+        )
+        .expect("scanner");
+
+        let snap = scanner
+            .scan_blocking(&root, ScanOptions::default(), policy, false)
+            .expect("scan");
+        assert_eq!(snap.stats.apparent_bytes, 768);
+
+        let mem_entries = scanner
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mem_cache()
+            .map_or(0, FxHashMap::len);
+        assert_eq!(
+            mem_entries, 0,
+            "healthy Persistent storage must not retain duplicate TreeArenas in mem_cache"
+        );
+
+        // InMemory mode must still retain its cached arena for repeat opens.
+        let mem_scanner =
+            Scanner::new(StorageMode::InMemory, policy).expect("mem scanner");
+        let _ = mem_scanner
+            .scan_blocking(&root, ScanOptions::default(), policy, false)
+            .expect("mem scan");
+        let in_mem_entries = mem_scanner
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mem_cache()
+            .map_or(0, FxHashMap::len);
+        assert!(
+            in_mem_entries >= 1,
+            "InMemory mode should still populate mem_cache"
+        );
     }
 }

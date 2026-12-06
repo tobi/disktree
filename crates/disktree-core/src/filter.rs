@@ -63,7 +63,7 @@ impl Matches {
     }
 
     /// The value a kept node is laid out by.
-    pub const fn value(keep: Keep, node: &Node, metric: Metric) -> u64 {
+    pub fn value(keep: Keep, node: Node<'_>, metric: Metric) -> u64 {
         match (keep, metric) {
             (Keep::Whole, _) => node.value(metric),
             (Keep::Partial { bytes, .. }, Metric::Bytes) => bytes,
@@ -74,7 +74,7 @@ impl Matches {
 
 /// Search `node`, found at absolute `base`, for names containing `needle`.
 /// `None` for an empty needle: nothing is filtered.
-pub fn filter(node: &Node, base: &[usize], needle: &str) -> Option<Matches> {
+pub fn filter(node: Node<'_>, base: &[usize], needle: &str) -> Option<Matches> {
     let needle = needle.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return None;
@@ -94,22 +94,22 @@ pub fn filter(node: &Node, base: &[usize], needle: &str) -> Option<Matches> {
 /// Returns the bytes and files that matched at or beneath `node`'s
 /// children, recording what to keep.
 fn visit(
-    node: &Node,
+    node: Node<'_>,
     crumbs: &mut Vec<usize>,
     matches: &mut Matches,
 ) -> (u64, u64) {
     let mut total = (0, 0);
-    for (index, child) in node.children.iter().enumerate() {
+    for (index, child) in node.child_entries().enumerate() {
         crumbs.push(index);
-        if contains_ignoring_case(&child.name, &matches.needle) {
+        if contains_ignoring_case(child.name(), &matches.needle) {
             matches.keep.insert(crumbs.clone(), Keep::Whole);
             matches.count += 1;
             // Saturating, as `tree::aggregate` is: a corrupt volume's
             // file table can claim any size.
-            total.0 = child.bytes.saturating_add(total.0);
-            total.1 += child.files;
-        } else if !child.children.is_empty() {
-            let (bytes, files) = visit(child, crumbs, matches);
+            total.0 = child.bytes().saturating_add(total.0);
+            total.1 += child.files();
+        } else if child.is_dir() && child.has_children() {
+            let (bytes, files) = visit(child.node(), crumbs, matches);
             if bytes > 0 || files > 0 {
                 matches
                     .keep
@@ -144,20 +144,20 @@ fn contains_ignoring_case(haystack: &str, lower_needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::{NodeKind, aggregate};
+    use crate::tree::{Draft, NodeKind, Tree};
 
-    fn file(name: &str, bytes: u64) -> Node {
-        Node::entry(name, NodeKind::File, bytes)
+    fn file(name: &str, bytes: u64) -> Draft {
+        Draft::entry(name, NodeKind::File, bytes)
     }
 
-    fn dir(name: &str, children: Vec<Node>) -> Node {
-        let mut node = Node::directory(name);
+    fn dir(name: &str, children: Vec<Draft>) -> Draft {
+        let mut node = Draft::directory(name);
         node.children = children;
         node
     }
 
-    fn tree() -> Node {
-        let mut root = dir(
+    fn tree() -> Tree {
+        let root = dir(
             "root",
             vec![
                 dir(
@@ -174,21 +174,20 @@ mod tests {
                 file("readme", 1),
             ],
         );
-        aggregate(&mut root, Metric::Bytes);
-        root
+        Tree::from_draft(&root, Metric::Bytes)
     }
 
-    fn crumbs_of(root: &Node, names: &[&str]) -> Vec<usize> {
+    fn crumbs_of(root: Node<'_>, names: &[&str]) -> Vec<usize> {
         let mut node = root;
         names
             .iter()
             .map(|name| {
-                let index = node
-                    .children
-                    .iter()
-                    .position(|child| &*child.name == *name)
+                let (index, child) = node
+                    .children()
+                    .enumerate()
+                    .find(|(_, child)| child.name() == *name)
                     .expect("present");
-                node = &node.children[index];
+                node = child;
                 index
             })
             .collect()
@@ -196,35 +195,37 @@ mod tests {
 
     #[test]
     fn matches_are_kept_whole_and_their_ancestors_by_what_matched() {
-        let root = tree();
-        let found = filter(&root, &[], "APP").expect("a needle");
+        let t = tree();
+        let root = t.root();
+        let found = filter(root, &[], "APP").expect("a needle");
         assert_eq!(found.count, 2, "src/App and apps; apple is inside apps");
         assert_eq!(found.bytes, 10 + 107);
-        assert_eq!(found.keep(&crumbs_of(&root, &["apps"])), Some(Keep::Whole));
+        assert_eq!(found.keep(&crumbs_of(root, &["apps"])), Some(Keep::Whole));
         assert_eq!(
-            found.keep(&crumbs_of(&root, &["apps", "x"])),
+            found.keep(&crumbs_of(root, &["apps", "x"])),
             Some(Keep::Whole),
             "inside a match"
         );
         assert_eq!(
-            found.keep(&crumbs_of(&root, &["src"])),
+            found.keep(&crumbs_of(root, &["src"])),
             Some(Keep::Partial {
                 bytes: 10,
                 files: 1
             })
         );
-        assert_eq!(found.keep(&crumbs_of(&root, &["src", "notes"])), None);
-        assert_eq!(found.keep(&crumbs_of(&root, &["readme"])), None);
+        assert_eq!(found.keep(&crumbs_of(root, &["src", "notes"])), None);
+        assert_eq!(found.keep(&crumbs_of(root, &["readme"])), None);
     }
 
     #[test]
     fn a_search_below_the_root_leaves_the_rest_alone() {
-        let root = tree();
-        let src = crumbs_of(&root, &["src"]);
+        let t = tree();
+        let root = t.root();
+        let src = crumbs_of(root, &["src"]);
         let found = filter(root.resolve(&src).expect("src"), &src, "main")
             .expect("needle");
-        assert_eq!(found.keep(&crumbs_of(&root, &["apps"])), Some(Keep::Whole));
-        assert_eq!(found.keep(&crumbs_of(&root, &["src", "notes"])), None);
+        assert_eq!(found.keep(&crumbs_of(root, &["apps"])), Some(Keep::Whole));
+        assert_eq!(found.keep(&crumbs_of(root, &["src", "notes"])), None);
         assert_eq!(
             found.keep(&src),
             Some(Keep::Partial {
@@ -236,8 +237,9 @@ mod tests {
 
     #[test]
     fn an_empty_needle_filters_nothing() {
-        assert!(filter(&tree(), &[], "  ").is_none());
-        let found = filter(&tree(), &[], "zzz").expect("needle");
+        let t = tree();
+        assert!(filter(t.root(), &[], "  ").is_none());
+        let found = filter(t.root(), &[], "zzz").expect("needle");
         assert_eq!(found.count, 0);
         assert!(found.keep.is_empty());
     }

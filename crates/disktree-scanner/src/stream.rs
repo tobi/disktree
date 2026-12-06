@@ -430,6 +430,10 @@ mod tests {
 
         assert_eq!(enters, 2);
         assert_eq!(leaves, 2);
-        assert_eq!(total_apparent, 8192 + 5);
+        // The walk tells hardlinks apart by device and inode. Off Unix it
+        // has neither, so both names are counted; it serves the Unix SSH
+        // helper, and a local Windows scan de-duplicates elsewhere.
+        let copies = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(total_apparent, copies * 8192 + 5);
     }
 }

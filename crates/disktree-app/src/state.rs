@@ -19,13 +19,12 @@ use disktree_core::removal::{
     detect_trash_backend, plan,
 };
 use disktree_core::scan::{
-    Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate, arena_to_node,
-    node_to_arena,
+    Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate, stamp_arena_at,
 };
 use disktree_core::space::{
     SpaceInfo, device_for, space_info, volume_root_for,
 };
-use disktree_core::tree::{Metric, Node, path_of};
+use disktree_core::tree::{Metric, Node, Tree, path_of};
 use disktree_core::treemap::{
     LayoutOptions, Rect, Tile, TileKind, hit, layout_filtered,
 };
@@ -490,7 +489,7 @@ struct MarkedCrumbs {
     /// The tree then, by address and only ever compared. A tree re-ranked
     /// in place keeps its address, and refreshes the marks, which moves
     /// on `generation`.
-    tree: Option<*const Node>,
+    tree: Option<*const Tree>,
     crumbs: Rc<FxHashSet<Vec<usize>>>,
 }
 
@@ -1154,14 +1153,14 @@ pub struct Disktree {
     pub home: Option<PathBuf>,
     pub options: ScanOptions,
     scanner: Scanner,
-    pub arena: Option<Arc<TreeArena>>,
     pub freshness: Option<Freshness>,
-    pub tree: Option<Arc<Node>>,
+    pub tree: Option<Arc<Tree>>,
+    pub(crate) pending_arena: Option<Arc<TreeArena>>,
     pub active_scan: Option<ActiveScan>,
     pub updating_paths: FxHashSet<PathBuf>,
     pub refreshed_paths: FxHashSet<PathBuf>,
     pub active_scan_path: Option<PathBuf>,
-    pending_arena_flush: bool,
+    pub(crate) pending_arena_flush: bool,
     last_arena_flush: Option<Instant>,
     pub scan_epoch: u64,
     pub progress: ScanSnapshot,
@@ -1366,9 +1365,9 @@ impl Disktree {
             home,
             options,
             scanner,
-            arena: None,
             freshness: None,
             tree: None,
+            pending_arena: None,
             active_scan: None,
             updating_paths: FxHashSet::default(),
             refreshed_paths: FxHashSet::default(),
@@ -1482,7 +1481,7 @@ impl Disktree {
     #[cfg(test)]
     pub fn with_tree(
         root_path: PathBuf,
-        tree: Node,
+        tree: Tree,
         options: ScanOptions,
         depth: u32,
         cx: &mut Context<'_, Self>,
@@ -1495,12 +1494,12 @@ impl Disktree {
         app.scan_epoch += 1;
         app.marks.refresh(
             &app.root_path,
-            &tree,
+            tree.root(),
             app.options.metric,
             app.path_style(),
         );
-        app.arena = Some(Arc::new(node_to_arena(app.root_path.clone(), &tree)));
         app.tree = Some(Arc::new(tree));
+        app.pending_arena = None;
         app.cache = None;
         app.refresh_insights();
         app.select_largest(cx);
@@ -1560,9 +1559,7 @@ impl Disktree {
             .root_path
             .canonicalize()
             .unwrap_or_else(|_| self.root_path.clone());
-        let arena = self.arena.clone().unwrap_or_else(|| {
-            Arc::new(node_to_arena(known_path.clone(), &tree))
-        });
+        let arena = Arc::clone(tree.arena());
         let known = Known {
             path: known_path,
             arena,
@@ -2141,8 +2138,8 @@ impl Disktree {
     /// Recompute "worth a look" from the tree on screen.
     fn refresh_insights(&mut self) {
         self.scanned_at = now_seconds();
-        self.insights = self.tree.as_deref().map_or_else(Vec::new, |tree| {
-            worth_a_look(tree, self.scanned_at, INSIGHT_LIMIT)
+        self.insights = self.tree.as_ref().map_or_else(Vec::new, |tree| {
+            worth_a_look(tree.root(), self.scanned_at, INSIGHT_LIMIT)
         });
     }
 
@@ -2194,12 +2191,18 @@ impl Disktree {
     /// Stop the walk in progress. A partial tree is never shown as if it
     /// were the whole one: a first scan leaves the panel saying it stopped,
     /// and a widening scan leaves the tree it started from on screen.
+    fn clear_pending_arena(&mut self) {
+        self.pending_arena = None;
+        self.pending_arena_flush = false;
+    }
+
     pub fn cancel_scan(&mut self, cx: &mut Context<'_, Self>) {
         self.scan_preview = None;
         self.auth_url = None;
         self.updating_paths.clear();
         self.refreshed_paths.clear();
         self.active_scan_path = None;
+        self.clear_pending_arena();
         let Some(active) = self.active_scan.take() else {
             return;
         };
@@ -2331,12 +2334,11 @@ impl Disktree {
             self.remember();
         }
         discard(self.tree.take());
-        self.arena = None;
+        self.clear_pending_arena();
         self.freshness = None;
         self.updating_paths.clear();
         self.refreshed_paths.clear();
         self.active_scan_path = None;
-        self.pending_arena_flush = false;
         self.last_arena_flush = None;
         self.remote_session = None;
         self.remote_session_epoch += 1;
@@ -2364,17 +2366,16 @@ impl Disktree {
                 && !matches!(freshness, Freshness::Partial { .. })
             {
                 let is_fresh = matches!(freshness, Freshness::Fresh { .. });
-                let node = disktree_core::scan::arena_to_node(
-                    &arena,
+                let tree = Tree::from_arena(
+                    arena,
                     self.options.apparent_size,
                     self.options.include_hidden,
                     self.options.dedup_hardlinks,
                     self.options.metric,
                 );
-                self.arena = Some(arena);
                 self.freshness = Some(freshness);
                 self.device = Some(format!("{host} · read-only · cached"));
-                self.install_tree(node, None, cx);
+                self.install_tree(tree, None, cx);
                 if is_fresh && !policy.force_refresh {
                     self.progress.finished = true;
                     self.scan_elapsed = self.scan_started.map(|t| t.elapsed());
@@ -2508,7 +2509,7 @@ impl Disktree {
                     let prev_sel = had_tree.then(|| {
                         self.selected.as_deref().and_then(|c| self.path_at(c))
                     });
-                    let stale_dirs = stale.tree.dirs;
+                    let stale_dirs = stale.tree.root().dirs();
                     self.root_path.clone_from(&stale.header.root);
                     self.home.clone_from(&stale.header.home);
                     self.disk_root.clone_from(&stale.header.disk_root);
@@ -2523,12 +2524,15 @@ impl Disktree {
                     self.device = self.remote.as_ref().map(|host| {
                         format!("{host}{ver} · read-only · live updating")
                     });
-                    self.arena =
-                        Some(Arc::new(disktree_core::scan::node_to_arena_at(
-                            self.root_path.clone(),
-                            &stale.tree,
-                            1,
-                        )));
+                    let stamped_stale =
+                        Arc::new(stamp_arena_at(stale.tree.arena(), 1));
+                    let stale_tree = Tree::from_arena(
+                        stamped_stale,
+                        false,
+                        true,
+                        true,
+                        self.options.metric,
+                    );
                     self.freshness = Some(Freshness::Stale {
                         oldest_at: 1,
                         newest_at: 1,
@@ -2536,14 +2540,14 @@ impl Disktree {
                     });
                     if let Some(directory) = prev_dir {
                         self.install_refresh(
-                            stale.tree.clone(),
+                            stale_tree,
                             self.options.metric,
                             &directory,
                             prev_sel.flatten(),
                             cx,
                         );
                     } else {
-                        self.install_tree(stale.tree.clone(), None, cx);
+                        self.install_tree(stale_tree, None, cx);
                     }
                 }
                 if self.remote_progress.preview.is_some()
@@ -2590,41 +2594,45 @@ impl Disktree {
                         self.device = self.remote.as_ref().map(|host| {
                             format!("{host}{ver} · read-only · space at scan")
                         });
-                        let node = snapshot.tree;
                         let scanned_at = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
-                        let arena =
-                            Arc::new(disktree_core::scan::node_to_arena_at(
-                                self.root_path.clone(),
-                                &node,
-                                scanned_at,
-                            ));
+                        let stamped_arena = Arc::new(stamp_arena_at(
+                            snapshot.tree.arena(),
+                            scanned_at,
+                        ));
                         if let Some(host) = self.remote.clone() {
                             self.record_saved_ssh_host(&host);
                             self.scanner.store_snapshot(
                                 &remote_cache_host(&host),
-                                &arena,
+                                &stamped_arena,
                                 &self.options.to_scanner(),
                                 scanned_at,
                             );
                         }
-                        self.arena = Some(arena);
+                        let tree = Tree::from_arena(
+                            stamped_arena,
+                            false,
+                            true,
+                            true,
+                            self.options.metric,
+                        );
+                        self.clear_pending_arena();
                         self.freshness = Some(Freshness::Live { scanned_at });
                         if let Some((metric, directory, selected)) =
                             refresh_paths
                         {
                             self.install_refresh(
-                                node, metric, &directory, selected, cx,
+                                tree, metric, &directory, selected, cx,
                             );
                         } else {
                             self.marks.refresh(
                                 &self.root_path,
-                                &node,
+                                tree.root(),
                                 self.options.metric,
                                 self.path_style(),
                             );
-                            self.tree = Some(Arc::new(node));
+                            discard(self.tree.replace(Arc::new(tree)));
                             self.refresh_insights();
                             self.select_largest(cx);
                         }
@@ -2648,6 +2656,7 @@ impl Disktree {
                     }
                 }
                 let finished = self.active_scan.take();
+                self.clear_pending_arena();
                 if promote_session
                     && let Some(ActiveScan::Remote { handle, .. }) = finished
                     && let Some(session) = handle.into_session()
@@ -2697,16 +2706,12 @@ impl Disktree {
                     Vec::new();
                 for update in drained {
                     match update {
-                        ScanUpdate::Cached {
-                            arena,
-                            node,
-                            freshness,
-                        } => {
+                        ScanUpdate::Cached { tree, freshness } => {
                             let is_fresh =
                                 matches!(freshness, Freshness::Fresh { .. });
-                            self.arena = Some(arena);
+                            self.clear_pending_arena();
                             self.freshness = Some(freshness);
-                            self.install_tree(node, None, cx);
+                            self.install_tree(tree, None, cx);
                             if is_fresh {
                                 keep_polling = false;
                                 break;
@@ -2729,10 +2734,9 @@ impl Disktree {
                             self.refreshed_paths.insert(path.clone());
                             spliced_arenas.push((path, sub));
                         }
-                        ScanUpdate::Live { arena, node } => {
+                        ScanUpdate::Live { tree } => {
                             spliced_arenas.clear();
-                            self.pending_arena_flush = false;
-                            self.arena = Some(arena);
+                            self.clear_pending_arena();
                             self.freshness = Some(Freshness::Live {
                                 scanned_at: disktree_scanner::unix_now(),
                             });
@@ -2744,7 +2748,7 @@ impl Disktree {
                                         .as_deref()
                                         .and_then(|c| self.path_at(c));
                                     self.install_refresh(
-                                        node, *metric, &directory, selected, cx,
+                                        tree, *metric, &directory, selected, cx,
                                     );
                                     self.scan_elapsed = self
                                         .scan_started
@@ -2752,19 +2756,21 @@ impl Disktree {
                                 }
                                 ScanIntent::Widening { target } => {
                                     self.install_tree(
-                                        node,
+                                        tree,
                                         Some(target.clone()),
                                         cx,
                                     );
                                 }
                                 ScanIntent::Initial => {
-                                    self.install_tree(node, None, cx);
+                                    self.install_tree(tree, None, cx);
                                 }
                             }
                             keep_polling = false;
                             break;
                         }
                         ScanUpdate::Error(error) => {
+                            spliced_arenas.clear();
+                            self.clear_pending_arena();
                             disktree_core::error_log::record(
                                 &format!("local:{}", self.root_path.display()),
                                 &error.to_string(),
@@ -2785,10 +2791,10 @@ impl Disktree {
                 // at most once per LIVE_REPROJECT_BUFFER so the treemap stays
                 // calm instead of jumping around on every folder.
                 if !spliced_arenas.is_empty()
-                    && let Some(current_arena) = self.arena.as_ref()
+                    && let Some(current_arena) = self.arena().cloned()
                 {
                     let root = current_arena.root_path().to_path_buf();
-                    let mut next = (**current_arena).clone();
+                    let mut next = (*current_arena).clone();
                     let mut changed = false;
                     for (path, sub) in spliced_arenas {
                         if path == root {
@@ -2803,6 +2809,7 @@ impl Disktree {
                                 .collect();
                             if let Some(target_id) = next
                                 .find_relative(parts.iter().map(String::as_str))
+                                && target_id.is_dir()
                             {
                                 next.replace_node_contents(target_id, &sub);
                                 changed = true;
@@ -2814,20 +2821,21 @@ impl Disktree {
                             self.options.dedup_hardlinks,
                             self.options.include_hidden,
                         );
-                        self.arena = Some(Arc::new(next));
+                        self.pending_arena = Some(Arc::new(next));
                         self.pending_arena_flush = true;
                     }
                 }
 
                 if self.pending_arena_flush
-                    && self
-                        .last_arena_flush
-                        .is_none_or(|t| t.elapsed() >= LIVE_REPROJECT_BUFFER)
-                    && let Some(arena) = self.arena.clone()
+                    && (!keep_polling
+                        || self.last_arena_flush.is_none_or(|t| {
+                            t.elapsed() >= LIVE_REPROJECT_BUFFER
+                        }))
+                    && let Some(arena) = self.pending_arena.take()
                 {
                     self.pending_arena_flush = false;
                     self.last_arena_flush = Some(Instant::now());
-                    self.reproject_arena(&arena, cx);
+                    self.reproject_arena(arena, cx);
                 }
 
                 if keep_polling {
@@ -2837,6 +2845,7 @@ impl Disktree {
             }
         }
         self.active_scan = None;
+        self.clear_pending_arena();
         self.updating_paths.clear();
         self.refreshed_paths.clear();
         self.active_scan_path = None;
@@ -2848,7 +2857,7 @@ impl Disktree {
 
     fn install_tree(
         &mut self,
-        node: Node,
+        tree: Tree,
         widened_to: Option<PathBuf>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -2861,9 +2870,13 @@ impl Disktree {
             self.file_table = file_table_readable(&self.root_path);
         }
         let metric = self.options.metric;
-        self.marks
-            .refresh(&self.root_path, &node, metric, self.path_style());
-        discard(self.tree.replace(Arc::new(node)));
+        self.marks.refresh(
+            &self.root_path,
+            tree.root(),
+            metric,
+            self.path_style(),
+        );
+        discard(self.tree.replace(Arc::new(tree)));
         self.cache = None;
         self.refresh_insights();
         self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
@@ -2885,10 +2898,8 @@ impl Disktree {
     /// `include_hidden` without rescanning disk.
     pub fn toggle_hidden(&mut self, cx: &mut Context<'_, Self>) {
         self.options.include_hidden = !self.options.include_hidden;
-        if self.remote.is_none()
-            && let Some(arena) = self.arena.clone()
-        {
-            self.reproject_arena(&arena, cx);
+        if self.remote.is_none() && self.tree.is_some() {
+            self.reproject_in_place(cx);
         } else {
             self.start_scan(cx);
         }
@@ -2898,23 +2909,60 @@ impl Disktree {
     /// local `TreeArena`.
     pub fn toggle_apparent_size(&mut self, cx: &mut Context<'_, Self>) {
         self.options.apparent_size = !self.options.apparent_size;
-        if self.remote.is_none()
-            && let Some(arena) = self.arena.clone()
-        {
-            self.reproject_arena(&arena, cx);
+        if self.remote.is_none() && self.tree.is_some() {
+            self.reproject_in_place(cx);
         } else {
             self.start_scan(cx);
         }
     }
 
+    fn reproject_in_place(&mut self, cx: &mut Context<'_, Self>) {
+        let directory = self.current_path();
+        let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
+        let style = self.path_style();
+        if let Some(tree) = &mut self.tree {
+            Arc::make_mut(tree).reproject(
+                self.options.apparent_size,
+                self.options.include_hidden,
+                self.options.dedup_hardlinks,
+                self.options.metric,
+            );
+        }
+        if let Some(tree) = &self.tree {
+            self.marks.refresh(
+                &self.root_path,
+                tree.root(),
+                self.options.metric,
+                style,
+            );
+        }
+        self.clear_filter();
+        self.crumb_menu = None;
+        self.cache = None;
+        self.transition = None;
+        self.forget_hover();
+        self.refresh_insights();
+        let style = self.path_style();
+        self.crumbs = style
+            .ancestors(&directory)
+            .find_map(|path| self.crumbs_for_path(path))
+            .unwrap_or_default();
+        self.selected = selected
+            .and_then(|path| self.crumbs_for_path(&path))
+            .filter(|crumbs| crumbs.starts_with(&self.crumbs));
+        self.prune_history();
+        self.select_largest(cx);
+        cx.notify();
+    }
+
     fn reproject_arena(
         &mut self,
-        arena: &TreeArena,
+        arena: Arc<TreeArena>,
         cx: &mut Context<'_, Self>,
     ) {
         let directory = self.current_path();
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
-        let node = arena_to_node(
+        let tree = Tree::from_arena(
             arena,
             self.options.apparent_size,
             self.options.include_hidden,
@@ -2922,7 +2970,7 @@ impl Disktree {
             self.options.metric,
         );
         self.install_refresh(
-            node,
+            tree,
             self.options.metric,
             &directory,
             selected,
@@ -2935,23 +2983,24 @@ impl Disktree {
     /// changed every crumb while the old tree remained interactive.
     fn install_refresh(
         &mut self,
-        mut node: Node,
+        mut tree: Tree,
         scanned_metric: Metric,
         directory: &Path,
         selected: Option<PathBuf>,
         cx: &mut Context<'_, Self>,
     ) {
         if scanned_metric != self.options.metric {
-            disktree_core::tree::aggregate(&mut node, self.options.metric);
+            tree.re_rank(self.options.metric);
         }
         self.marks.refresh(
             &self.root_path,
-            &node,
+            tree.root(),
             self.options.metric,
             self.path_style(),
         );
-        discard(self.tree.replace(Arc::new(node)));
+        discard(self.tree.replace(Arc::new(tree)));
         self.clear_filter();
+        self.crumb_menu = None;
         self.cache = None;
         self.transition = None;
         self.forget_hover();
@@ -3073,24 +3122,35 @@ impl Disktree {
             .and_then(ActiveScan::widening_target)
     }
 
-    pub fn tree(&self) -> Option<&Node> {
-        self.tree.as_deref()
+    pub fn tree(&self) -> Option<Node<'_>> {
+        self.tree.as_deref().map(Tree::root)
+    }
+
+    pub fn arena(&self) -> Option<&Arc<TreeArena>> {
+        self.pending_arena
+            .as_ref()
+            .or_else(|| self.tree.as_deref().map(Tree::arena))
     }
 
     /// The node the treemap is currently rooted at.
-    pub fn current(&self) -> Option<&Node> {
+    pub fn current(&self) -> Option<Node<'_>> {
         self.tree
-            .as_ref()
+            .as_deref()
             .and_then(|tree| tree.resolve(&self.crumbs))
     }
 
-    pub fn node_at(&self, crumbs: &[usize]) -> Option<&Node> {
-        self.tree.as_ref().and_then(|tree| tree.resolve(crumbs))
+    pub fn node_at(&self, crumbs: &[usize]) -> Option<Node<'_>> {
+        self.tree.as_deref().and_then(|tree| tree.resolve(crumbs))
     }
 
     pub fn path_at(&self, crumbs: &[usize]) -> Option<PathBuf> {
-        let tree = self.tree.as_ref()?;
-        Some(path_of(&self.root_path, tree, crumbs, self.path_style()))
+        let tree = self.tree.as_deref()?;
+        Some(path_of(
+            &self.root_path,
+            tree.root(),
+            crumbs,
+            self.path_style(),
+        ))
     }
 
     /// The path rules of the machine on screen: an SSH host is Unix, so its
@@ -3144,7 +3204,7 @@ impl Disktree {
                 break;
             };
             crumbs.push(index);
-            trail.push((node.name.to_string(), Crumb::Tree(crumbs.clone())));
+            trail.push((node.name().to_owned(), Crumb::Tree(crumbs.clone())));
         }
         trail
     }
@@ -3156,29 +3216,20 @@ impl Disktree {
         let Some(node) = self.node_at(parent) else {
             return (Vec::new(), 0);
         };
-        // Ranked as plain numbers, with names copied only for the rows
-        // shown: a directory can hold a million entries, and the menu asks
-        // again on every key.
-        let mut ranked: Vec<(usize, u64)> = node
-            .children
-            .iter()
+        // Children in `Tree` are already kept ranked descending by the active
+        // metric, so only the first `SIBLING_ROWS` entries need to be read.
+        let total = node.child_count();
+        let more = total.saturating_sub(SIBLING_ROWS);
+        let rows = node
+            .children()
             .enumerate()
-            .map(|(index, child)| (index, child.value(metric)))
-            .collect();
-        ranked.sort_by_key(|&(_, value)| std::cmp::Reverse(value));
-        let more = ranked.len().saturating_sub(SIBLING_ROWS);
-        ranked.truncate(SIBLING_ROWS);
-        let rows = ranked
-            .into_iter()
-            .map(|(index, value)| {
-                let child = &node.children[index];
-                Sibling {
-                    index,
-                    name: child.name.to_string(),
-                    value,
-                    category: child.category,
-                    is_dir: child.is_dir(),
-                }
+            .take(SIBLING_ROWS)
+            .map(|(index, child)| Sibling {
+                index,
+                name: child.name().to_owned(),
+                value: child.value(metric),
+                category: child.category(),
+                is_dir: child.is_dir(),
             })
             .collect();
         (rows, more)
@@ -3311,7 +3362,7 @@ impl Disktree {
         let Some(node) = self.node_at(&target) else {
             return;
         };
-        if !node.is_dir() || node.children.is_empty() {
+        if !node.is_dir() || !node.has_children() {
             return;
         }
         self.remember();
@@ -3358,9 +3409,9 @@ impl Disktree {
             .rev()
             .map(|length| hovered[..length].to_vec())
             .find(|crumbs| {
-                self.node_at(crumbs).is_some_and(|node| {
-                    node.is_dir() && !node.children.is_empty()
-                }) && self.tile_body(crumbs).is_some()
+                self.node_at(crumbs)
+                    .is_some_and(|node| node.is_dir() && node.has_children())
+                    && self.tile_body(crumbs).is_some()
             })
     }
 
@@ -3482,7 +3533,7 @@ impl Disktree {
         let Some(root_tree) = self.tree.as_ref() else {
             return true;
         };
-        let mut updated = (**root_tree).clone();
+        let mut next = (**root_tree.arena()).clone();
         let mut applied = false;
         for patch in patches {
             if let Ok(rel) = patch.path.strip_prefix(&self.root_path) {
@@ -3490,14 +3541,26 @@ impl Disktree {
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
-                if splice_node_by_names(&mut updated, &parts, patch.tree) {
+                if parts.is_empty() {
+                    next = (**patch.tree.arena()).clone();
+                    applied = true;
+                } else if let Some(target_id) =
+                    next.find_relative(parts.iter().map(String::as_str))
+                    && target_id.is_dir()
+                {
+                    next.replace_node_contents(target_id, patch.tree.arena());
                     applied = true;
                 }
             }
         }
         if applied {
-            disktree_core::tree::aggregate(&mut updated, self.options.metric);
-            disktree_core::classify::classify(&mut updated);
+            let updated = Tree::from_arena(
+                Arc::new(next),
+                false,
+                true,
+                true,
+                self.options.metric,
+            );
             let directory = self.current_path();
             let selected =
                 self.selected.as_deref().and_then(|c| self.path_at(c));
@@ -3606,7 +3669,7 @@ impl Disktree {
     fn travel(&mut self, target: Vec<usize>, cx: &mut Context<'_, Self>) {
         let enterable = self
             .node_at(&target)
-            .is_some_and(|node| node.is_dir() && !node.children.is_empty());
+            .is_some_and(|node| node.is_dir() && node.has_children());
         if target.len() > self.crumbs.len()
             && target.starts_with(&self.crumbs)
             && enterable
@@ -3764,7 +3827,7 @@ impl Disktree {
         let Some(node) = self.node_at(&parent) else {
             return Vec::new();
         };
-        (0..node.children.len())
+        (0..node.child_count())
             .map(|index| {
                 let mut crumbs = parent.clone();
                 crumbs.push(index);
@@ -3864,7 +3927,7 @@ impl Disktree {
         Some(Target {
             hidden: is_hidden(&path, self.path_style()),
             path,
-            bytes: node.bytes,
+            bytes: node.bytes(),
             is_dir: node.is_dir(),
         })
     }
@@ -3991,11 +4054,14 @@ impl Disktree {
         now_unix: u64,
         ttl: u64,
     ) -> bool {
-        let Some(arena) = &self.arena else {
+        let Some(arena) = self.arena() else {
             return false;
         };
         let root = arena.root_path();
-        let Ok(rel) = path.strip_prefix(root) else {
+        let Ok(rel) = path
+            .strip_prefix(root)
+            .or_else(|_| path.strip_prefix(&self.root_path))
+        else {
             return false;
         };
         let parts: Vec<String> = rel
@@ -4078,11 +4144,11 @@ impl Disktree {
                 TileKind::Node { crumbs } => self.node_at(crumbs),
                 TileKind::Others { .. } => None,
             };
-            let category = node.map_or_else(Default::default, |n| n.category);
-            let age_bucket = (age && node.is_some_and(|n| n.modified > 0))
+            let category = node.map_or_else(Default::default, Node::category);
+            let age_bucket = (age && node.is_some_and(|n| n.modified() > 0))
                 .then(|| {
                     let days =
-                        (now - node.map_or(now, |n| n.modified)) / 86_400;
+                        (now - node.map_or(now, Node::modified)) / 86_400;
                     crate::palette::age_bucket(days)
                 });
             let filtered = match self.find.matches().map(|m| m.keep(crumbs)) {
@@ -4126,11 +4192,11 @@ impl Disktree {
                 depth: tile.depth,
                 category,
                 age_bucket,
-                reclaimable: node.is_some_and(|n| n.reclaim.is_some()),
+                reclaimable: node.is_some_and(|n| n.reclaim().is_some()),
                 filtered,
                 freshness,
                 freshness_fade,
-                unreadable: node.is_some_and(|n| n.read_error),
+                unreadable: node.is_some_and(Node::read_error),
                 marked: is_marked,
                 covered: is_covered,
                 hovered: hovered.as_deref() == Some(crumbs),
@@ -4202,7 +4268,7 @@ impl Disktree {
             .map(|slot| Label {
                 text: slot.node.map_or_else(
                     || format!("+{} more", slot.others),
-                    |node| node.name.to_string(),
+                    |node| node.name().to_owned(),
                 ),
                 rect: slot.rect,
                 header: slot.header,
@@ -4264,16 +4330,16 @@ impl Disktree {
         // Names are split by the scanned machine's rules, so a Unix host's
         // `a\b` stays one name on a Windows client.
         let relative = self.path_style().relative(&self.root_path, path)?;
-        let tree = self.tree.clone()?;
-        let mut node: &Node = &tree;
+        let tree = self.tree.as_deref()?;
+        let mut node = tree.root();
         let mut crumbs = Vec::new();
         for name in relative {
-            let index = node
-                .children
-                .iter()
-                .position(|child| child.name.as_ref() == name)?;
+            let (index, child) = node
+                .child_entries()
+                .enumerate()
+                .find(|(_, child)| child.name() == name)?;
             crumbs.push(index);
-            node = node.child(index)?;
+            node = child.node();
         }
         Some(crumbs)
     }
@@ -4420,15 +4486,12 @@ impl Disktree {
             // seconds and held two trees at once. Only a search or a
             // widening scan still reading the tree makes this a copy, and
             // then whichever of them finishes last frees the old one.
-            disktree_core::tree::aggregate(
-                Arc::make_mut(tree),
-                self.options.metric,
-            );
+            Arc::make_mut(tree).re_rank(self.options.metric);
         }
         if let Some(tree) = &self.tree {
             self.marks.refresh(
                 &self.root_path,
-                tree,
+                tree.root(),
                 self.options.metric,
                 style,
             );
@@ -4727,7 +4790,7 @@ impl Disktree {
                     .filter(|(_, keep)| **keep == Keep::Whole)
                     .filter_map(|(crumbs, _)| {
                         let node = tree.as_deref()?.resolve(crumbs)?;
-                        Some((node.bytes, crumbs))
+                        Some((node.bytes(), crumbs))
                     })
                     .max_by_key(|(bytes, _)| *bytes)
                     .map(|(_, crumbs)| crumbs.clone());
@@ -5490,35 +5553,6 @@ impl Disktree {
     }
 }
 
-/// Splice a remote `SubtreePatch` rooted at `parts` (relative path
-/// components beneath the scanned root) directly into `root`, keeping its
-/// original node name intact.
-fn splice_node_by_names(
-    root: &mut Node,
-    parts: &[String],
-    mut replacement: Node,
-) -> bool {
-    if parts.is_empty() {
-        replacement.name = root.name.clone();
-        *root = replacement;
-        return true;
-    }
-    let mut cur = root;
-    for part in parts {
-        let Some(next) = cur
-            .children
-            .iter_mut()
-            .find(|child| child.name.as_ref() == part.as_str())
-        else {
-            return false;
-        };
-        cur = next;
-    }
-    replacement.name = cur.name.clone();
-    *cur = replacement;
-    true
-}
-
 fn sample_tile_rect(
     tile_rects: &mut FxHashMap<PathBuf, TileRectAnim>,
     path: PathBuf,
@@ -5650,7 +5684,7 @@ pub struct Label {
 /// [`MAX_LABELS`] largest get any.
 struct LabelSlot<'a> {
     /// The tile's node; `None` for the merged tail.
-    node: Option<&'a Node>,
+    node: Option<Node<'a>>,
     /// How many entries a merged tail stands for.
     others: usize,
     rect: Rect,
@@ -5777,7 +5811,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
 
 /// Let go of a tree off the UI thread: freeing a disk's millions of nodes
 /// takes a good part of a second, and nothing waits on it.
-fn discard(tree: Option<Arc<Node>>) {
+fn discard(tree: Option<Arc<Tree>>) {
     if let Some(tree) = tree {
         // When no thread can be made, the closure is dropped here instead,
         // and the tree is freed in place rather than taking the window down.

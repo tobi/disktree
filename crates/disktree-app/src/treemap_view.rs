@@ -112,19 +112,21 @@ pub fn preview(
     window: &Window,
     cx: &Context<'_, Disktree>,
 ) -> impl IntoElement {
-    use disktree_core::tree::{Node, NodeKind};
+    use disktree_core::tree::{Draft, NodeKind, Tree};
     use disktree_core::treemap::{LayoutOptions, layout};
-    let mut root = Node::directory("preview");
+    let mut draft = Draft::directory("preview");
     // These are display buckets, never exposed through state.tree/path_at.
     for entry in &preview.entries {
         let mut node =
-            Node::entry(entry.name.as_str(), NodeKind::File, entry.bytes);
+            Draft::entry(entry.name.as_str(), NodeKind::File, entry.bytes);
         node.files = entry.files;
-        root.children.push(node);
+        draft.children.push(node);
     }
+    let tree = Tree::from_draft(&draft, app.options.metric);
+    let root = tree.root();
     let area = app.treemap_size.get();
     let tiles = layout(
-        &root,
+        root,
         &[],
         Rect::new(0., 0., area.width.as_f32(), area.height.as_f32()),
         app.options.metric,
@@ -140,7 +142,7 @@ pub fn preview(
             continue;
         };
         mosaic.labels.push(Label {
-            text: node.name.to_string(),
+            text: node.name().to_owned(),
             rect: tile.rect,
             header: None,
             depth: 0,

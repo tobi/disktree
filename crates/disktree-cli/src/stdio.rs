@@ -23,8 +23,8 @@ use disktree_core::remote::{
 };
 use disktree_core::scan_preview;
 use disktree_scanner::{
-    CachePolicy, DirTallyHook, Freshness, HostKey, NodeFlags, NodeId, NodeKind,
-    ScanEvent, Scanner, StorageMode, TreeArena,
+    ArenaNode, CachePolicy, DirTallyHook, Freshness, HostKey, NodeFlags,
+    NodeId, NodeKind, ScanEvent, Scanner, StorageMode, TreeArena,
 };
 use rustc_hash::FxHashMap;
 
@@ -591,7 +591,7 @@ fn serve_duplex_followups<W: Write>(
         while let Some((id, d)) = stack.pop() {
             if d == FINAL_WIRE_MAX_DEPTH {
                 let n = arena.node(id);
-                if n.is_dir() && n.first_child.is_some() {
+                if n.is_dir() && arena.child_count(id) > 0 {
                     let bytes = if request.options.apparent_size {
                         n.apparent_bytes
                     } else {
@@ -693,6 +693,13 @@ fn build_summary_root(
 /// Compactly prune `src` starting at `start` down to `max_depth` and top
 /// `max_children` per directory, rolling deeper/tail bytes into summary leaves
 /// so `live_summaries` stays under a few MiB even on 30M-file volumes.
+struct PruneChild<'a> {
+    id: NodeId,
+    node: ArenaNode,
+    name: &'a str,
+    sort_bytes: u64,
+}
+
 fn prune_subtree_arena(
     src: &TreeArena,
     start: NodeId,
@@ -702,39 +709,63 @@ fn prune_subtree_arena(
 ) -> TreeArena {
     let start_node = src.node(start);
     let mut out = TreeArena::new(src.path_of(start), src.name(start));
-    {
-        let r = out.node_mut(out.root());
-        r.modified = start_node.modified;
-        r.flags = start_node.flags;
-        r.scanned_at = start_node.scanned_at;
-    }
-
-    let node_bytes = |id: NodeId| -> u64 {
-        let n = src.node(id);
-        if options.apparent_size {
-            if n.is_dir() {
-                n.apparent_bytes
-            } else {
-                n.effective_apparent_bytes()
-            }
-        } else if n.is_dir() {
-            n.allocated_bytes
-        } else {
-            n.effective_allocated_bytes()
-        }
-    };
+    out.set_dir_modified(out.root(), start_node.modified);
+    out.set_dir_flag(
+        out.root(),
+        NodeFlags::READ_ERROR,
+        start_node.read_error(),
+    );
+    out.set_dir_flag(out.root(), NodeFlags::HIDDEN, start_node.hidden());
+    out.set_dir_status(out.root(), start_node.status());
 
     let mut stack: Vec<(NodeId, NodeId, usize)> = vec![(start, out.root(), 0)];
     while let Some((src_id, dst_id, depth)) = stack.pop() {
-        let mut kids: Vec<NodeId> = src.children(src_id).collect();
-        kids.sort_unstable_by_key(|&id| std::cmp::Reverse(node_bytes(id)));
+        // Gather direct children in one sequential pass over `child_dirs` and
+        // `direct_leaves` so sorting and tail aggregation never invoke
+        // `LeafCursor::decode_at`.
+        let mut kids: Vec<PruneChild<'_>> = Vec::new();
+        for cid in src.child_dirs(src_id) {
+            let cn = src.node(cid);
+            let sort_bytes = if options.apparent_size {
+                cn.apparent_bytes
+            } else {
+                cn.allocated_bytes
+            };
+            kids.push(PruneChild {
+                id: cid,
+                node: cn,
+                name: src.name(cid),
+                sort_bytes,
+            });
+        }
+        for (cid, cn, name) in src.direct_leaves(src_id) {
+            let sort_bytes = if options.apparent_size {
+                cn.effective_apparent_bytes()
+            } else {
+                cn.effective_allocated_bytes()
+            };
+            kids.push(PruneChild {
+                id: cid,
+                node: cn,
+                name,
+                sort_bytes,
+            });
+        }
+
         let mut tail_alloc = 0u64;
         let mut tail_app = 0u64;
         let mut tail_files = 0u64;
         let mut tail_mod = 0i64;
         if kids.len() > max_children {
-            for &cid in &kids[max_children..] {
-                let cn = src.node(cid);
+            if max_children > 0 {
+                kids.select_nth_unstable_by_key(max_children, |c| {
+                    std::cmp::Reverse(c.sort_bytes)
+                });
+                kids[..max_children]
+                    .sort_unstable_by_key(|c| std::cmp::Reverse(c.sort_bytes));
+            }
+            for child in &kids[max_children..] {
+                let cn = child.node;
                 tail_alloc = tail_alloc.saturating_add(if cn.is_dir() {
                     cn.allocated_bytes
                 } else {
@@ -749,20 +780,20 @@ fn prune_subtree_arena(
                 tail_mod = tail_mod.max(cn.modified);
             }
             kids.truncate(max_children);
+        } else {
+            kids.sort_unstable_by_key(|c| std::cmp::Reverse(c.sort_bytes));
         }
-        for cid in kids {
-            let cn = src.node(cid);
+
+        for child in kids {
+            let cn = child.node;
             if cn.is_dir() {
-                let d_id = out.add_child_raw(
+                let d_id = out.add_dir(
                     dst_id,
-                    src.name(cid),
-                    NodeKind::Directory,
-                    0,
-                    0,
+                    child.name,
                     cn.modified,
                     cn.flags,
+                    cn.scanned_at,
                 );
-                out.node_mut(d_id).scanned_at = cn.scanned_at;
                 if depth + 1 >= max_depth {
                     if cn.allocated_bytes > 0
                         || cn.apparent_bytes > 0
@@ -777,21 +808,24 @@ fn prune_subtree_arena(
                             cn.modified,
                             NodeFlags::new(NodeKind::File),
                         );
-                        out.node_mut(leaf).files = cn.files;
+                        out.set_leaf_files(leaf, cn.files);
                     }
                 } else {
-                    stack.push((cid, d_id, depth + 1));
+                    stack.push((child.id, d_id, depth + 1));
                 }
             } else {
-                out.add_child_raw(
+                let leaf = out.add_child_raw(
                     dst_id,
-                    src.name(cid),
+                    child.name,
                     cn.kind(),
                     cn.effective_allocated_bytes(),
                     cn.effective_apparent_bytes(),
                     cn.modified,
                     cn.flags,
                 );
+                if cn.files != u64::from(cn.kind() == NodeKind::File) {
+                    out.set_leaf_files(leaf, cn.files);
+                }
             }
         }
         if tail_alloc > 0 || tail_app > 0 || tail_files > 0 {
@@ -804,9 +838,10 @@ fn prune_subtree_arena(
                 tail_mod,
                 NodeFlags::new(NodeKind::File),
             );
-            out.node_mut(leaf).files = tail_files;
+            out.set_leaf_files(leaf, tail_files);
         }
     }
+    out.finish_building();
     out.aggregate(false, options.include_hidden);
     out
 }
@@ -875,4 +910,62 @@ fn linux_total_ram_bytes() -> Option<u64> {
 #[allow(clippy::unnecessary_wraps, reason = "same fallible API as Linux")]
 const fn limit_resources() -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_subtree_arena_selects_top_children_and_tail_totals() {
+        let mut src = TreeArena::new(PathBuf::from("/root"), "root");
+        let root = src.root();
+        let dir = src.add_dir(
+            root,
+            "bigdir",
+            200,
+            NodeFlags::new(NodeKind::Directory),
+            1000,
+        );
+        src.add_child(
+            dir,
+            "nested.bin",
+            NodeKind::File,
+            1_000_000,
+            1_000_000,
+            200,
+            NodeFlags::new(NodeKind::File),
+        );
+        let mut expected_total = 1_000_000u64;
+        for i in 0..600u32 {
+            let size = 4096 * u64::from(i + 1);
+            let f = src.add_child(
+                root,
+                &format!("leaf_{i:04}.bin"),
+                NodeKind::File,
+                size,
+                size / 2,
+                100 + i64::from(i),
+                NodeFlags::new(NodeKind::File),
+            );
+            // Make two leaves hardlinks to verify deduped effective bytes are
+            // respected in both kept entries and the pruned tail.
+            if i == 0 || i == 1 {
+                src.record_hardlink(f, 1, 77);
+            }
+            expected_total += size;
+        }
+        // Second hardlink (size 8192) is zeroed when deduped.
+        expected_total -= 8192;
+        src.finish_building();
+        src.aggregate(true, true);
+
+        let opts = disktree_core::scan::ScanOptions::default();
+        let pruned = prune_subtree_arena(&src, root, &opts, 2, 10);
+        let p_root = pruned.node(pruned.root());
+        assert_eq!(p_root.allocated_bytes, expected_total);
+        assert_eq!(p_root.files, 601);
+        // 10 kept children + 1 "(smaller entries)" synthetic leaf = 11.
+        assert_eq!(pruned.child_count(pruned.root()), 11);
+    }
 }

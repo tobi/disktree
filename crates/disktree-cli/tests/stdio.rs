@@ -36,8 +36,8 @@ fn executable_returns_a_read_only_snapshot() {
         read_snapshot(&mut BufReader::new(child.stdout.take().unwrap()))
             .unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(snapshot.tree.bytes, 5);
-    assert_eq!(snapshot.tree.files, 1);
+    assert_eq!(snapshot.tree.root().bytes(), 5);
+    assert_eq!(snapshot.tree.root().files(), 1);
     assert_eq!(snapshot.header.root, dir.path().canonicalize().unwrap());
     assert_eq!(std::fs::read(file).unwrap(), b"hello");
 }
@@ -123,7 +123,7 @@ fn a_live_supervised_client_receives_a_complete_snapshot() {
     let snapshot =
         read_snapshot(&mut BufReader::new(helper.0.stdout.take().unwrap()))
             .unwrap();
-    assert_eq!(snapshot.tree.files, 1);
+    assert_eq!(snapshot.tree.root().files(), 1);
     assert!(helper.0.wait().unwrap().success());
     drop(input);
 }
@@ -279,6 +279,7 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
             .arg("--stdio-v1")
             .env("XDG_CACHE_HOME", cache_home.path())
+            .env("HOME", cache_home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -308,9 +309,16 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
 
     // 1. Cold scan populates the remote host's cache DB.
     let first = run(false);
-    assert_eq!(first.tree.bytes, 100);
+    assert_eq!(first.tree.root().bytes(), 100);
+    let expected_db = if cfg!(target_os = "macos") {
+        cache_home
+            .path()
+            .join("Library/Caches/disktree/scan-cache.redb")
+    } else {
+        cache_home.path().join("disktree/scan-cache.redb")
+    };
     assert!(
-        cache_home.path().join("disktree/scan-cache.redb").exists(),
+        expected_db.exists(),
         "remote helper should persist its redb cache DB"
     );
 
@@ -318,17 +326,18 @@ fn stdio_persists_to_remote_cache_db_and_revalidates_on_force_refresh() {
     std::fs::write(dir.path().join("second.bin"), [0_u8; 250]).unwrap();
     let warm = run(false);
     assert_eq!(
-        warm.tree.bytes, 100,
+        warm.tree.root().bytes(),
+        100,
         "warm scan should come straight from the remote cache DB"
     );
 
     // 3. Explicit force_refresh bypasses TTL, revalidates, and updates the DB.
     let refreshed = run(true);
-    assert_eq!(refreshed.tree.bytes, 350);
+    assert_eq!(refreshed.tree.root().bytes(), 350);
 
     // 4. Subsequent warm scan sees the newly persisted remote DB state.
     let after = run(false);
-    assert_eq!(after.tree.bytes, 350);
+    assert_eq!(after.tree.root().bytes(), 350);
 }
 
 #[cfg(unix)]
@@ -343,6 +352,7 @@ fn connected_full_duplex_accepts_prioritize_over_stdin_and_reports_version() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
         .arg("--connected")
         .env("XDG_CACHE_HOME", cache_home.path())
+        .env("HOME", cache_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -386,7 +396,7 @@ fn connected_full_duplex_accepts_prioritize_over_stdin_and_reports_version() {
             .unwrap();
     drop(input);
     assert!(child.wait().unwrap().success());
-    assert_eq!(snapshot.tree.bytes, 128);
+    assert_eq!(snapshot.tree.root().bytes(), 128);
     assert_eq!(
         snapshot.header.helper_version.as_deref(),
         Some(env!("CARGO_PKG_VERSION"))
@@ -405,6 +415,7 @@ fn connected_full_duplex_expands_focused_deep_subtree_on_demand() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_disktree-cli"))
         .arg("--connected")
         .env("XDG_CACHE_HOME", cache_home.path())
+        .env("HOME", cache_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -434,7 +445,7 @@ fn connected_full_duplex_expands_focused_deep_subtree_on_demand() {
     input.flush().unwrap();
 
     let initial = read_snapshot(&mut output).unwrap();
-    assert_eq!(initial.tree.bytes, 512);
+    assert_eq!(initial.tree.root().bytes(), 512);
 
     // Send a Focus command over the SAME open stdin pipe and read the patch.
     let focus_target = dir.path().canonicalize().unwrap().join("d1/d2/d3");
@@ -459,8 +470,8 @@ fn connected_full_duplex_expands_focused_deep_subtree_on_demand() {
     .unwrap()
     .expect("focused subtree patch");
     assert_eq!(patch.path, focus_target);
-    assert_eq!(patch.tree.bytes, 512);
-    assert!(patch.tree.child_named("d4").is_some());
+    assert_eq!(patch.tree.root().bytes(), 512);
+    assert!(patch.tree.root().child_named("d4").is_some());
 
     // Closing stdin cleanly stops the persistent full-duplex helper.
     drop(input);

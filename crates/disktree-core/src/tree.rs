@@ -1,12 +1,21 @@
-//! The scanned tree.
+//! The scanned tree, backed directly by [`disktree_scanner::TreeArena`].
+//!
+//! Instead of copying tens of millions of arena entries into a second
+//! heap-allocated recursive tree, [`Tree`] wraps an `Arc<TreeArena>` plus a
+//! 1-byte-per-directory classification table (`Category` + `Option<Reclaim>`).
+//! Every leaf inherits its parent directory's classification at zero bytes per
+//! leaf. Callers inspect nodes through the 16-byte `Copy` handle [`Node`].
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use rayon::prelude::*;
+use disktree_scanner::{
+    ArenaNode, ChildEntriesIter, Metric as ScannerMetric, NodeFlags, NodeId,
+    NodeKind as ScannerKind, TreeArena,
+};
 use rustc_hash::FxHashSet;
 
 use crate::classify::{Category, Reclaim};
@@ -25,6 +34,24 @@ pub enum NodeKind {
 impl NodeKind {
     pub const fn is_dir(self) -> bool {
         matches!(self, Self::Directory)
+    }
+
+    pub const fn from_scanner(kind: ScannerKind) -> Self {
+        match kind {
+            ScannerKind::Directory => Self::Directory,
+            ScannerKind::File => Self::File,
+            ScannerKind::Symlink => Self::Symlink,
+            ScannerKind::Other => Self::Other,
+        }
+    }
+
+    pub const fn to_scanner(self) -> ScannerKind {
+        match self {
+            Self::Directory => ScannerKind::Directory,
+            Self::File => ScannerKind::File,
+            Self::Symlink => ScannerKind::Symlink,
+            Self::Other => ScannerKind::Other,
+        }
     }
 }
 
@@ -62,153 +89,521 @@ impl Metric {
             Self::Files => Self::Bytes,
         }
     }
+
+    #[must_use]
+    pub const fn to_scanner(self, apparent_size: bool) -> ScannerMetric {
+        match (self, apparent_size) {
+            (Self::Files, _) => ScannerMetric::Files,
+            (Self::Bytes, true) => ScannerMetric::ApparentBytes,
+            (Self::Bytes, false) => ScannerMetric::Bytes,
+        }
+    }
 }
 
-/// One entry in the scanned tree.
+/// Pack `(Category, Option<Reclaim>)` into a single byte per directory.
+#[inline]
+pub(crate) const fn pack_class(
+    category: Category,
+    reclaim: Option<Reclaim>,
+) -> u8 {
+    let cat = category.to_u8() & 0x0F;
+    let rec = match reclaim {
+        None => 0,
+        Some(r) => r.to_u8() + 1,
+    };
+    cat | ((rec & 0x0F) << 4)
+}
+
+/// Unpack a directory's `(Category, Option<Reclaim>)` byte.
+#[inline]
+pub(crate) const fn unpack_class(byte: u8) -> (Category, Option<Reclaim>) {
+    let cat = Category::from_u8(byte & 0x0F);
+    let rec = match byte >> 4 {
+        0 => None,
+        code => Reclaim::from_u8(code - 1),
+    };
+    (cat, rec)
+}
+
+/// Classified view over a compact [`TreeArena`].
 ///
-/// `bytes` and `files` are the subtree totals the treemap draws; what sits
-/// directly in a directory is [`Self::own_bytes`] and [`Self::own_files`],
-/// read from its children when the selection line asks. A disk holds tens
-/// of millions of nodes, so every field is paid that many times: the size
-/// is held by a test.
+/// Serves the GPUI treemap, insights, typeahead filter, and mark resolution
+/// directly from `arena` without copying nodes into a second tree.
 #[derive(Clone, Debug)]
-pub struct Node {
-    pub name: Box<str>,
-    pub kind: NodeKind,
-    /// Subtree total: direct contents plus every descendant. A file's own
-    /// size, or nothing for a second name of a file already charged.
-    pub bytes: u64,
-    /// Files at or beneath this node; `1` for a file.
-    pub files: u64,
-    /// Directories at or beneath this node; `1` for a directory. Four
-    /// billion is more than any volume holds.
-    pub dirs: u32,
-    /// `(device, inode)` for files, used to de-duplicate hardlinks. No file
-    /// has inode zero, which lets `None` cost nothing.
-    pub inode: Option<(u64, NonZeroU64)>,
-    /// The directory could not be read; its contents are unknown.
-    pub read_error: bool,
-    /// Newest write time at or beneath this node, in Unix seconds; `0` when
-    /// unknown. Derived for directories by [`aggregate`].
-    pub modified: i64,
-    /// What kind of data this is, for colour. Set by [`crate::classify`].
-    pub category: Category,
-    /// Why this space can be had back, if it can. Set by
-    /// [`crate::classify`]; inherited by everything beneath.
-    pub reclaim: Option<Reclaim>,
-    /// Children, ordered by [`Metric`] value, descending.
-    pub children: Vec<Self>,
+pub struct Tree {
+    arena: Arc<TreeArena>,
+    /// One packed byte per directory in `arena`; leaves inherit their parent
+    /// directory's classification at zero bytes per leaf.
+    classes: Vec<u8>,
+    apparent_size: bool,
+    include_hidden: bool,
+    dedup_hardlinks: bool,
+    metric: Metric,
 }
 
-impl Node {
-    /// A directory with no children yet.
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "`impl Into<Box<str>>` cannot be called in a const fn"
-    )]
-    pub fn directory(name: impl Into<Box<str>>) -> Self {
-        Self {
-            name: name.into(),
-            kind: NodeKind::Directory,
-            bytes: 0,
-            files: 0,
-            dirs: 1,
-            inode: None,
-            read_error: false,
-            modified: 0,
-            category: Category::Other,
-            reclaim: None,
-            children: Vec::new(),
-        }
-    }
-
-    /// A leaf entry.
-    pub fn entry(
-        name: impl Into<Box<str>>,
-        kind: NodeKind,
-        bytes: u64,
+impl Tree {
+    /// Wrap a [`TreeArena`] as a classified [`Tree`].
+    ///
+    /// When `arena` is already finalized, aggregated for `(dedup_hardlinks,
+    /// include_hidden)`, and sorted for `(metric, apparent_size)`, this is
+    /// zero-copy: it wraps `arena` directly and classifies only directories.
+    #[must_use]
+    pub fn from_arena(
+        arena: Arc<TreeArena>,
+        apparent_size: bool,
+        include_hidden: bool,
+        dedup_hardlinks: bool,
+        metric: Metric,
     ) -> Self {
-        Self {
-            name: name.into(),
-            kind,
-            bytes,
-            files: u64::from(kind == NodeKind::File),
-            dirs: 0,
-            inode: None,
-            read_error: false,
-            modified: 0,
-            category: Category::Other,
-            reclaim: None,
-            children: Vec::new(),
+        let want_metric = metric.to_scanner(apparent_size);
+        let needs_aggregate =
+            arena.aggregated_state() != Some((dedup_hardlinks, include_hidden));
+        let needs_sort =
+            needs_aggregate || arena.sorted_metric() != Some(want_metric);
+
+        let arena = if needs_aggregate || needs_sort {
+            let mut owned = match Arc::try_unwrap(arena) {
+                Ok(inner) => inner,
+                Err(shared) => (*shared).clone(),
+            };
+            if needs_aggregate {
+                owned.aggregate(dedup_hardlinks, include_hidden);
+            }
+            if needs_sort {
+                owned.sort_children(want_metric);
+            }
+            Arc::new(owned)
+        } else {
+            arena
+        };
+
+        let classes =
+            vec![pack_class(Category::Other, None); arena.dir_count()];
+        let mut tree = Self {
+            arena,
+            classes,
+            apparent_size,
+            include_hidden,
+            dedup_hardlinks,
+            metric,
+        };
+        crate::classify::classify(&mut tree);
+        tree
+    }
+
+    /// Re-aggregate, re-sort, and re-classify this tree in place for new view
+    /// options (`apparent_size`, `include_hidden`, `dedup_hardlinks`, `metric`)
+    /// without re-scanning disk or duplicating the tree.
+    pub fn reproject(
+        &mut self,
+        apparent_size: bool,
+        include_hidden: bool,
+        dedup_hardlinks: bool,
+        metric: Metric,
+    ) {
+        let want_metric = metric.to_scanner(apparent_size);
+        let needs_aggregate = self.arena.aggregated_state()
+            != Some((dedup_hardlinks, include_hidden));
+        let needs_sort =
+            needs_aggregate || self.arena.sorted_metric() != Some(want_metric);
+        let needs_reclassify =
+            needs_sort || self.include_hidden != include_hidden;
+
+        if needs_aggregate || needs_sort {
+            let owned = Arc::make_mut(&mut self.arena);
+            if needs_aggregate {
+                owned.aggregate(dedup_hardlinks, include_hidden);
+            }
+            if needs_sort {
+                owned.sort_children(want_metric);
+            }
+        }
+        self.apparent_size = apparent_size;
+        self.include_hidden = include_hidden;
+        self.dedup_hardlinks = dedup_hardlinks;
+        self.metric = metric;
+
+        if needs_reclassify {
+            self.classes.resize(
+                self.arena.dir_count(),
+                pack_class(Category::Other, None),
+            );
+            crate::classify::classify(self);
         }
     }
 
-    pub const fn is_dir(&self) -> bool {
-        self.kind.is_dir()
+    /// Re-rank children for `metric` in place.
+    pub fn re_rank(&mut self, metric: Metric) {
+        self.reproject(
+            self.apparent_size,
+            self.include_hidden,
+            self.dedup_hardlinks,
+            metric,
+        );
+    }
+
+    /// Build a small classified [`Tree`] from a [`Draft`] (for tests and
+    /// coarse live-scan previews).
+    #[must_use]
+    pub fn from_draft(draft: &Draft, metric: Metric) -> Self {
+        Self::from_draft_with(draft, PathBuf::new(), metric, false)
+    }
+
+    /// Build a classified [`Tree`] from a [`Draft`] with hardlink
+    /// de-duplication enabled.
+    #[must_use]
+    pub fn from_draft_deduped(draft: &Draft, metric: Metric) -> Self {
+        Self::from_draft_with(draft, PathBuf::new(), metric, true)
+    }
+
+    /// Build a [`Tree`] from a [`Draft`] with an explicit root path.
+    #[must_use]
+    pub fn from_draft_with(
+        draft: &Draft,
+        root_path: PathBuf,
+        metric: Metric,
+        dedup_hardlinks: bool,
+    ) -> Self {
+        let mut arena = TreeArena::new(root_path, &draft.name);
+        let root_id = arena.root();
+        populate_from_draft(&mut arena, root_id, draft);
+        arena.finish_building();
+        Self::from_arena(Arc::new(arena), false, true, dedup_hardlinks, metric)
+    }
+
+    #[inline]
+    pub const fn arena(&self) -> &Arc<TreeArena> {
+        &self.arena
+    }
+
+    #[inline]
+    pub const fn apparent_size(&self) -> bool {
+        self.apparent_size
+    }
+
+    #[inline]
+    pub const fn include_hidden(&self) -> bool {
+        self.include_hidden
+    }
+
+    #[inline]
+    pub const fn dedup_hardlinks(&self) -> bool {
+        self.dedup_hardlinks
+    }
+
+    #[inline]
+    pub const fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    #[inline]
+    pub fn root(&self) -> Node<'_> {
+        Node {
+            tree: self,
+            id: self.arena.root(),
+        }
+    }
+
+    #[inline]
+    pub const fn node(&self, id: NodeId) -> Node<'_> {
+        Node { tree: self, id }
+    }
+
+    #[inline]
+    pub(crate) fn dir_class(
+        &self,
+        dir_idx: u32,
+    ) -> (Category, Option<Reclaim>) {
+        self.classes
+            .get(dir_idx as usize)
+            .copied()
+            .map_or((Category::Other, None), unpack_class)
+    }
+
+    #[inline]
+    pub(crate) fn set_classes(&mut self, classes: Vec<u8>) {
+        self.classes = classes;
+    }
+
+    /// Convenience forwarding to [`Node::resolve`].
+    #[inline]
+    pub fn resolve(&self, crumbs: &[usize]) -> Option<Node<'_>> {
+        self.root().resolve(crumbs)
+    }
+
+    /// Convenience forwarding to [`Node::resolve_chain`].
+    #[inline]
+    pub fn resolve_chain(&self, crumbs: &[usize]) -> Vec<Node<'_>> {
+        self.root().resolve_chain(crumbs)
+    }
+
+    /// Convenience forwarding to [`Node::find`].
+    #[inline]
+    pub fn find(&self, needle: &str) -> Option<(Vec<usize>, Node<'_>)> {
+        self.root().find(needle)
+    }
+}
+
+/// Lightweight `Copy` handle to a node inside a [`Tree`].
+#[derive(Clone, Copy)]
+pub struct Node<'a> {
+    tree: &'a Tree,
+    id: NodeId,
+}
+
+impl std::fmt::Debug for Node<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("id", &self.id)
+            .field("name", &self.name())
+            .field("kind", &self.kind())
+            .field("bytes", &self.bytes())
+            .field("files", &self.files())
+            .field("dirs", &self.dirs())
+            .finish()
+    }
+}
+
+impl<'a> Node<'a> {
+    #[inline]
+    pub const fn id(self) -> NodeId {
+        self.id
+    }
+
+    #[inline]
+    pub const fn tree(self) -> &'a Tree {
+        self.tree
+    }
+
+    #[inline]
+    pub fn name(self) -> &'a str {
+        self.tree.arena.name(self.id)
+    }
+
+    #[inline]
+    pub fn kind(self) -> NodeKind {
+        NodeKind::from_scanner(self.tree.arena.node(self.id).kind())
+    }
+
+    #[inline]
+    pub const fn is_dir(self) -> bool {
+        self.id.is_dir()
+    }
+
+    /// Subtree total bytes (allocated or apparent depending on `Tree` options),
+    /// or this file's effective size (0 for a deduplicated hardlink).
+    #[inline]
+    pub fn bytes(self) -> u64 {
+        let an = self.tree.arena.node(self.id);
+        if self.tree.apparent_size {
+            an.effective_apparent_bytes()
+        } else {
+            an.effective_allocated_bytes()
+        }
+    }
+
+    #[inline]
+    pub fn files(self) -> u64 {
+        self.tree.arena.node(self.id).files
+    }
+
+    #[inline]
+    pub fn dirs(self) -> u32 {
+        self.tree.arena.node(self.id).dirs
+    }
+
+    #[inline]
+    pub fn modified(self) -> i64 {
+        self.tree.arena.node(self.id).modified
+    }
+
+    #[inline]
+    pub fn read_error(self) -> bool {
+        self.tree.arena.node(self.id).read_error()
+    }
+
+    #[inline]
+    pub fn hidden(self) -> bool {
+        self.tree.arena.node(self.id).hidden()
+    }
+
+    /// Category of this node; leaves inherit their parent directory's category.
+    #[inline]
+    pub fn category(self) -> Category {
+        self.tree.dir_class(self.id.dir_index()).0
+    }
+
+    /// Reclaim reason of this node; leaves inherit their parent directory's
+    /// reclaim reason.
+    #[inline]
+    pub fn reclaim(self) -> Option<Reclaim> {
+        self.tree.dir_class(self.id.dir_index()).1
     }
 
     /// Bytes of the leaf entries directly in this directory, or this file's
     /// own size.
-    pub fn own_bytes(&self) -> u64 {
+    pub fn own_bytes(self) -> u64 {
         if !self.is_dir() {
-            return self.bytes;
+            return self.bytes();
         }
-        self.children
-            .iter()
-            .filter(|child| !child.is_dir())
-            .fold(0, |sum, child| child.bytes.saturating_add(sum))
+        let mut sum = 0u64;
+        for (_, an, _) in self.tree.arena.direct_leaves(self.id) {
+            if !self.tree.include_hidden && an.hidden() {
+                continue;
+            }
+            let b = if self.tree.apparent_size {
+                an.effective_apparent_bytes()
+            } else {
+                an.effective_allocated_bytes()
+            };
+            sum = sum.saturating_add(b);
+        }
+        sum
     }
 
     /// Files directly in this directory; `1` for a file.
-    pub fn own_files(&self) -> u64 {
+    pub fn own_files(self) -> u64 {
         if !self.is_dir() {
-            return self.files;
+            return self.files();
         }
-        self.children
-            .iter()
-            .filter(|child| !child.is_dir())
-            .map(|child| child.files)
-            .sum()
-    }
-
-    /// [`Self::inode`] as the plain pair a platform reports.
-    pub fn identity(&self) -> Option<(u64, u64)> {
-        self.inode.map(|(device, file)| (device, file.get()))
+        let mut sum = 0u64;
+        for (_, an, _) in self.tree.arena.direct_leaves(self.id) {
+            if !self.tree.include_hidden && an.hidden() {
+                continue;
+            }
+            sum = sum.saturating_add(an.files);
+        }
+        sum
     }
 
     /// The value a treemap should weight this node by.
-    pub const fn value(&self, metric: Metric) -> u64 {
+    #[inline]
+    pub fn value(self, metric: Metric) -> u64 {
         match metric {
-            Metric::Bytes => self.bytes,
-            Metric::Files => self.files,
+            Metric::Bytes => self.bytes(),
+            Metric::Files => self.files(),
         }
     }
 
-    /// The child with this name, if there is one.
-    pub fn child_named(&self, name: &str) -> Option<&Self> {
-        self.children.iter().find(|child| &*child.name == name)
+    /// Number of visible direct children of this node.
+    pub fn child_count(self) -> usize {
+        if !self.is_dir() {
+            return 0;
+        }
+        if self.tree.include_hidden {
+            self.tree.arena.child_count(self.id)
+        } else {
+            self.children().count()
+        }
     }
 
-    pub fn child(&self, index: usize) -> Option<&Self> {
-        self.children.get(index)
+    /// Whether this node has any visible direct children.
+    pub fn has_children(self) -> bool {
+        if !self.is_dir() {
+            return false;
+        }
+        if self.tree.include_hidden {
+            self.tree.arena.child_count(self.id) > 0
+        } else {
+            self.children().next().is_some()
+        }
     }
 
-    /// Follow `crumbs` from this node. Crumbs are child indices, so they stay
-    /// valid across re-sorting only for the tree they were produced from.
-    pub fn resolve(&self, crumbs: &[usize]) -> Option<&Self> {
+    /// Zero-allocation iterator over visible direct children in sorted order.
+    #[inline]
+    pub fn children(self) -> NodeChildren<'a> {
+        NodeChildren {
+            inner: self.child_entries(),
+        }
+    }
+
+    /// Zero-allocation iterator over decoded visible direct children in sorted
+    /// order. Carries each child's decoded `ArenaNode` and `&str` name so
+    /// sequential traversals never call `LeafCursor::decode_at`.
+    #[inline]
+    pub fn child_entries(self) -> NodeChildEntries<'a> {
+        NodeChildEntries {
+            tree: self.tree,
+            inner: self.tree.arena.child_entries(self.id),
+            include_hidden: self.tree.include_hidden,
+        }
+    }
+
+    /// Fast iterator over visible direct child directories only (skips all
+    /// leaf blocks).
+    pub fn child_dirs(self) -> impl Iterator<Item = Self> + 'a {
+        let tree = self.tree;
+        let include_hidden = tree.include_hidden;
+        tree.arena
+            .child_dirs(self.id)
+            .filter(move |&id| include_hidden || !tree.arena.node(id).hidden())
+            .map(move |id| Self { tree, id })
+    }
+
+    /// The visible child at `index`, if present.
+    pub fn child(self, index: usize) -> Option<Self> {
+        if !self.is_dir() {
+            return None;
+        }
+        if self.tree.include_hidden {
+            let id = self.tree.arena.child_at(self.id, index)?;
+            Some(Self {
+                tree: self.tree,
+                id,
+            })
+        } else {
+            self.children().nth(index)
+        }
+    }
+
+    /// The visible child with this exact name, if there is one.
+    pub fn child_named(self, name: &str) -> Option<Self> {
+        if !self.is_dir() {
+            return None;
+        }
+        for dir_id in self.tree.arena.child_dirs(self.id) {
+            if !self.tree.include_hidden
+                && self.tree.arena.node(dir_id).hidden()
+            {
+                continue;
+            }
+            if self.tree.arena.name(dir_id) == name {
+                return Some(Self {
+                    tree: self.tree,
+                    id: dir_id,
+                });
+            }
+        }
+        for (leaf_id, an, leaf_name) in self.tree.arena.direct_leaves(self.id) {
+            if !self.tree.include_hidden && an.hidden() {
+                continue;
+            }
+            if leaf_name == name {
+                return Some(Self {
+                    tree: self.tree,
+                    id: leaf_id,
+                });
+            }
+        }
+        None
+    }
+
+    /// Follow `crumbs` from this node.
+    pub fn resolve(self, crumbs: &[usize]) -> Option<Self> {
         let mut node = self;
         for &index in crumbs {
-            node = node.children.get(index)?;
+            node = node.child(index)?;
         }
         Some(node)
     }
 
     /// The chain of nodes ending at `crumbs`, including this node.
-    pub fn resolve_chain<'a>(&'a self, crumbs: &[usize]) -> Vec<&'a Self> {
-        let mut chain = vec![self];
+    pub fn resolve_chain(self, crumbs: &[usize]) -> Vec<Self> {
+        let mut chain = Vec::with_capacity(crumbs.len() + 1);
+        chain.push(self);
         let mut node = self;
         for &index in crumbs {
-            match node.children.get(index) {
+            match node.child(index) {
                 Some(child) => {
                     chain.push(child);
                     node = child;
@@ -219,48 +614,54 @@ impl Node {
         chain
     }
 
-    /// Index of the largest child, used to pick a useful descent target.
-    pub const fn largest_child(&self) -> Option<usize> {
-        if self.children.is_empty() {
-            None
-        } else {
-            Some(0)
-        }
+    /// Index of the largest visible child, used to pick a useful descent target.
+    pub fn largest_child(self) -> Option<usize> {
+        self.has_children().then_some(0)
     }
 
-    /// Depth of the deepest descendant.
-    pub fn depth(&self) -> u32 {
-        self.children
-            .iter()
-            .map(Self::depth)
-            .max()
-            .map_or(0, |deepest| deepest + 1)
+    /// Depth of the deepest visible descendant.
+    pub fn depth(self) -> u32 {
+        if !self.is_dir() {
+            return 0;
+        }
+        let mut max_depth = 0u32;
+        let mut stack = vec![(self, 0u32)];
+        while let Some((node, d)) = stack.pop() {
+            let mut has_child = false;
+            for child in node.child_dirs() {
+                has_child = true;
+                max_depth = max_depth.max(d + 1);
+                stack.push((child, d + 1));
+            }
+            if !has_child && node.has_children() {
+                max_depth = max_depth.max(d + 1);
+            }
+        }
+        max_depth
     }
 
     /// Breadth-first search for the first node whose name contains `needle`
     /// (case-insensitive), returning its crumbs and the node.
-    pub fn find(&self, needle: &str) -> Option<(Vec<usize>, &Self)> {
+    pub fn find(self, needle: &str) -> Option<(Vec<usize>, Self)> {
         let needle = needle.to_lowercase();
         if needle.is_empty() {
             return None;
         }
-        // Taken from the front: popping the back would search depth-first,
-        // and find a deep match in a late branch before a shallow one.
         let mut queue = VecDeque::from([(Vec::new(), self)]);
         while let Some((crumbs, node)) = queue.pop_front() {
-            for (index, child) in node.children.iter().enumerate() {
-                if child.name.to_lowercase().contains(&needle) {
+            for (index, child) in node.child_entries().enumerate() {
+                if child.name().to_lowercase().contains(&needle) {
                     let found: Vec<usize> = crumbs
                         .iter()
                         .copied()
                         .chain(std::iter::once(index))
                         .collect();
-                    return Some((found, child));
+                    return Some((found, child.node()));
                 }
-                if child.is_dir() && !child.children.is_empty() {
+                if child.is_dir() && child.has_children() {
                     let mut next = crumbs.clone();
                     next.push(index);
-                    queue.push_back((next, child));
+                    queue.push_back((next, child.node()));
                 }
             }
         }
@@ -268,58 +669,235 @@ impl Node {
     }
 }
 
-/// Recompute `bytes`, `files` and `dirs` bottom-up, then order children by
-/// `metric`, largest first.
+/// Decoded visible direct child yielded by [`Node::child_entries`].
 ///
-/// A leaf's `bytes` is its measured size and the only input; every total is
-/// derived from the leaves, as are the direct figures [`Node::own_bytes`]
-/// and [`Node::own_files`]. Deriving them is what keeps them consistent:
-/// hardlink de-duplication rewrites a leaf's weight, and every total above
-/// it follows without a second pass.
-pub fn aggregate(node: &mut Node, metric: Metric) {
-    aggregate_at(node, metric, 0, None);
+/// Carries the already-decoded `ArenaNode` and `&str` name from the sequential
+/// cursor so full-directory callers avoid `LeafCursor::decode_at`.
+#[derive(Clone, Copy)]
+pub struct ChildEntry<'a> {
+    tree: &'a Tree,
+    id: NodeId,
+    arena_node: ArenaNode,
+    name: &'a str,
 }
 
-/// [`aggregate`], charging a hardlinked file once: a leaf whose identity
-/// `seen` already holds weighs nothing. Which of a file's names is charged
-/// is whichever a worker reaches first, so two scans of an unchanged tree
-/// can split it differently between folders; the totals are the same.
-pub(crate) fn aggregate_deduped(node: &mut Node, metric: Metric, seen: &Seen) {
-    aggregate_at(node, metric, 0, Some(seen));
+impl std::fmt::Debug for ChildEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
-/// Identities a finish pass has met.
-///
-/// A hash set of every file on a disk is millions of random writes into a
-/// table too big for any cache. Inode and file record numbers are small
-/// integers, though, so a key on the first volume met whose whole number
-/// is below the bitmap's size gets one bit instead: an 8 MiB bitmap the
-/// workers set without locking. The file table reader's record numbers
-/// fit, as do most inodes. Anything else goes into the hash set, whole:
-/// a Windows file id keeps the record's reuse count in its top 16 bits,
-/// and that is what tells a file from an older one on the same record,
-/// which a subtree kept from an earlier scan can still hold. The set is
-/// sharded for the walk's millions of those: 4.1 million ids took 150 ms
-/// across 64 locks and 1.2 s behind one, in a synthetic run.
+impl<'a> ChildEntry<'a> {
+    #[inline]
+    pub const fn node(self) -> Node<'a> {
+        Node {
+            tree: self.tree,
+            id: self.id,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> NodeId {
+        self.id
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'a str {
+        self.name
+    }
+
+    #[inline]
+    pub const fn is_dir(self) -> bool {
+        self.id.is_dir()
+    }
+
+    #[inline]
+    pub const fn bytes(self) -> u64 {
+        if self.tree.apparent_size {
+            self.arena_node.effective_apparent_bytes()
+        } else {
+            self.arena_node.effective_allocated_bytes()
+        }
+    }
+
+    #[inline]
+    pub const fn files(self) -> u64 {
+        self.arena_node.files
+    }
+
+    #[inline]
+    pub const fn modified(self) -> i64 {
+        self.arena_node.modified
+    }
+
+    #[inline]
+    pub const fn value(self, metric: Metric) -> u64 {
+        match metric {
+            Metric::Bytes => self.bytes(),
+            Metric::Files => self.files(),
+        }
+    }
+
+    #[inline]
+    pub fn has_children(self) -> bool {
+        self.node().has_children()
+    }
+}
+
+/// Zero-allocation iterator over decoded visible direct children of a [`Node`].
+pub struct NodeChildEntries<'a> {
+    tree: &'a Tree,
+    inner: ChildEntriesIter<'a>,
+    include_hidden: bool,
+}
+
+impl std::fmt::Debug for NodeChildEntries<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeChildEntries")
+            .field("include_hidden", &self.include_hidden)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Iterator for NodeChildEntries<'a> {
+    type Item = ChildEntry<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        for (id, arena_node, name) in self.inner.by_ref() {
+            if !self.include_hidden && arena_node.hidden() {
+                continue;
+            }
+            return Some(ChildEntry {
+                tree: self.tree,
+                id,
+                arena_node,
+                name,
+            });
+        }
+        None
+    }
+}
+
+/// Zero-allocation iterator over visible direct children of a [`Node`].
+pub struct NodeChildren<'a> {
+    inner: NodeChildEntries<'a>,
+}
+
+impl std::fmt::Debug for NodeChildren<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeChildren")
+            .field("include_hidden", &self.inner.include_hidden)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Iterator for NodeChildren<'a> {
+    type Item = Node<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(ChildEntry::node)
+    }
+}
+
+/// Ergonomic owned tree builder for unit tests and coarse live previews.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub name: Box<str>,
+    pub kind: NodeKind,
+    pub bytes: u64,
+    pub files: u64,
+    pub inode: Option<(u64, NonZeroU64)>,
+    pub read_error: bool,
+    pub modified: i64,
+    pub children: Vec<Self>,
+}
+
+impl Draft {
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "`impl Into<Box<str>>` cannot be called in a const fn"
+    )]
+    pub fn directory(name: impl Into<Box<str>>) -> Self {
+        Self {
+            name: name.into(),
+            kind: NodeKind::Directory,
+            bytes: 0,
+            files: 0,
+            inode: None,
+            read_error: false,
+            modified: 0,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn entry(
+        name: impl Into<Box<str>>,
+        kind: NodeKind,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            bytes,
+            files: u64::from(kind == NodeKind::File),
+            inode: None,
+            read_error: false,
+            modified: 0,
+            children: Vec::new(),
+        }
+    }
+}
+
+fn populate_from_draft(arena: &mut TreeArena, parent: NodeId, draft: &Draft) {
+    arena.set_dir_modified(parent, draft.modified);
+    arena.set_dir_flag(parent, NodeFlags::READ_ERROR, draft.read_error);
+    arena.set_dir_flag(parent, NodeFlags::HIDDEN, draft.name.starts_with('.'));
+
+    for child in &draft.children {
+        let kind = child.kind.to_scanner();
+        let mut flags = NodeFlags::new(kind);
+        flags.set(NodeFlags::READ_ERROR, child.read_error);
+        flags.set(NodeFlags::HIDDEN, child.name.starts_with('.'));
+        let bytes = if child.kind.is_dir() { 0 } else { child.bytes };
+        let id = arena.add_child(
+            parent,
+            &child.name,
+            kind,
+            bytes,
+            bytes,
+            child.modified,
+            flags,
+        );
+        if !child.kind.is_dir()
+            && child.files != u64::from(child.kind == NodeKind::File)
+        {
+            arena.set_leaf_files(id, child.files);
+        }
+        if let Some((dev, ino)) = child.inode {
+            arena.record_hardlink(id, dev, ino.get());
+        }
+        if child.kind.is_dir() {
+            populate_from_draft(arena, id, child);
+        }
+    }
+}
+
+/// Identities a finish pass or SSH client-dedup stream has met.
 pub(crate) struct Seen {
-    /// The first volume met, which is the scanned root's in all but a scan
-    /// that leaves its volume.
     volume: OnceLock<u64>,
-    /// Made on the first key that fits: most Unix trees, where only files
-    /// with more than one name carry an identity, never need it.
     bits: LazyLock<Box<[AtomicU64]>>,
     rest: Box<[Shard]>,
 }
 
-/// One lock's part of the hash set.
 type Shard = Mutex<FxHashSet<(u64, u64)>>;
 
 impl Seen {
-    /// Numbers the bitmap covers: sixty-four million, more files than a
-    /// desktop volume holds, for 8 MiB written once.
     const BITS: u64 = 1 << 26;
-
-    /// Hash set shards, as a power of two.
     const SHARD_BITS: u32 = 6;
 
     pub(crate) fn new() -> Self {
@@ -336,7 +914,6 @@ impl Seen {
         }
     }
 
-    /// Whether `key` is new.
     pub(crate) fn insert(&self, key: (u64, u64)) -> bool {
         let (volume, number) = key;
         if *self.volume.get_or_init(|| volume) == volume && number < Self::BITS
@@ -345,91 +922,26 @@ impl Seen {
             let word = &self.bits[(number / 64) as usize];
             return word.fetch_or(bit, Ordering::Relaxed) & bit == 0;
         }
-        // The top bits of a multiplicative hash, with another constant
-        // than the set's own hasher, so a shard's keys still spread over
-        // its table.
         let shard = (number.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             >> (u64::BITS - Self::SHARD_BITS)) as usize;
         crate::scan::lock(&self.rest[shard]).insert(key)
     }
 }
 
-/// Levels whose subtrees are aggregated in parallel. A top level already
-/// splits a disk into enough work for every thread; below it a parallel
-/// frame per level would only cut the depth that fits in a worker's stack.
-pub(crate) const PARALLEL_LEVELS: usize = 4;
-
-fn aggregate_at(
-    node: &mut Node,
-    metric: Metric,
-    depth: usize,
-    seen: Option<&Seen>,
-) {
-    if !node.is_dir() {
-        // Every name of a file has the file's size, so one that weighs
-        // nothing need not be remembered to be charged once.
-        if node.bytes > 0
-            && let Some(seen) = seen
-            && let Some(key) = node.identity()
-            && !seen.insert(key)
-        {
-            node.bytes = 0;
-        }
-        return;
-    }
-
-    let mut bytes = 0;
-    let mut files = 0;
-    let mut dirs: u32 = 1;
-    let mut modified = 0;
-    if depth < PARALLEL_LEVELS {
-        node.children
-            .par_iter_mut()
-            .for_each(|child| aggregate_at(child, metric, depth + 1, seen));
-    } else {
-        for child in &mut node.children {
-            aggregate_at(child, metric, depth + 1, seen);
-        }
-    }
-    for child in &node.children {
-        modified = modified.max(child.modified);
-        // Saturating: a corrupt volume's file table can claim any size.
-        bytes = child.bytes.saturating_add(bytes);
-        files += child.files;
-        dirs += child.dirs;
-    }
-    node.bytes = bytes;
-    node.files = files;
-    node.dirs = dirs;
-    node.modified = modified;
-
-    // Largest first: a treemap lays out big tiles best, and the order is what
-    // makes "descend into the largest child" meaningful. Unstable: names in
-    // one directory are distinct, and the only ties are names that decoded
-    // to the same lossy text, whose order does not matter, so the stable
-    // sort's scratch allocation buys nothing.
-    node.children.sort_unstable_by(|left, right| {
-        right
-            .value(metric)
-            .cmp(&left.value(metric))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-}
-
 /// Absolute path of the node at `crumbs` beneath a scanned root, joined by
 /// the rules of the machine that was scanned.
 pub fn path_of(
     root_path: &Path,
-    root: &Node,
+    root: Node<'_>,
     crumbs: &[usize],
     style: PathStyle,
 ) -> PathBuf {
     let mut path = root_path.to_path_buf();
     let mut node = root;
     for &index in crumbs {
-        match node.children.get(index) {
+        match node.child(index) {
             Some(child) => {
-                style.push(&mut path, &child.name);
+                style.push(&mut path, child.name());
                 node = child;
             }
             None => break,
@@ -442,26 +954,24 @@ pub fn path_of(
 mod tests {
     use super::*;
 
-    fn leaf(name: &str, bytes: u64) -> Node {
-        Node::entry(name, NodeKind::File, bytes)
+    fn leaf(name: &str, bytes: u64) -> Draft {
+        Draft::entry(name, NodeKind::File, bytes)
     }
 
-    /// A home directory is tens of millions of nodes: every byte here is
-    /// tens of megabytes there.
+    /// `Node` is a lightweight `Copy` handle into `Tree` (no per-node heap
+    /// allocation, no recursive `Vec<Node>`).
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn a_node_stays_small() {
-        assert_eq!(size_of::<Node>(), 88);
+    fn a_node_handle_stays_small() {
+        assert_eq!(size_of::<Node<'_>>(), 16);
     }
 
     #[test]
     fn seen_charges_an_identity_once_in_either_store() {
         let seen = Seen::new();
-        // The first volume: the bitmap.
         assert!(seen.insert((7, 42)));
         assert!(!seen.insert((7, 42)));
         assert!(seen.insert((7, 43)));
-        // A number past the bitmap, and another volume: the hash set.
         let far = Seen::BITS + 42;
         assert!(seen.insert((7, far)));
         assert!(!seen.insert((7, far)));
@@ -471,12 +981,9 @@ mod tests {
 
     #[test]
     fn identities_that_differ_only_in_their_top_bits_are_two_files() {
-        // Record 0x2A of one volume under two reuse counts, as a subtree kept
-        // from an earlier scan and a later file can hold, and a real second
-        // name of the newer one.
         let older = (7, (1 << 48) | 0x2A);
         let newer = (7, (2 << 48) | 0x2A);
-        let mut root = Node::directory("root");
+        let mut root = Draft::directory("root");
         for (name, bytes, key) in [
             ("older", 4096, older),
             ("newer", 8192, newer),
@@ -486,121 +993,126 @@ mod tests {
             file.inode = Some((key.0, NonZeroU64::new(key.1).unwrap()));
             root.children.push(file);
         }
-        aggregate_deduped(&mut root, Metric::Bytes, &Seen::new());
-        assert_eq!(root.bytes, 4096 + 8192);
+        let tree = Tree::from_draft_deduped(&root, Metric::Bytes);
+        assert_eq!(tree.root().bytes(), 4096 + 8192);
     }
 
     #[test]
     fn aggregate_derives_totals_and_orders_children() {
-        let mut root = Node::directory("root");
-        let mut nested = Node::directory("child");
+        let mut root = Draft::directory("root");
+        let mut nested = Draft::directory("child");
         nested.children.push(leaf("deep", 7));
         root.children.push(nested);
         root.children.push(leaf("direct", 5));
         root.children.push(leaf("small", 9));
 
-        aggregate(&mut root, Metric::Bytes);
-        assert_eq!(root.own_bytes(), 5 + 9, "direct leaves only");
-        assert_eq!(root.bytes, 5 + 9 + 7);
-        assert_eq!(root.files, 3);
-        assert_eq!(root.own_files(), 2);
-        assert_eq!(root.dirs, 2);
-        assert_eq!(child_named(&root, "child").own_bytes(), 7);
-        assert_eq!(&*root.children[0].name, "small", "9 bytes, largest first");
-        assert_eq!(&*root.children[2].name, "direct");
-
-        // A file's own size is what it weighs; aggregates never invent more.
-        let mut single = leaf("solo", 3);
-        aggregate(&mut single, Metric::Bytes);
-        assert_eq!(single.bytes, 3);
-        assert_eq!(single.own_bytes(), 3);
-        assert_eq!(single.files, 1);
-        assert_eq!(single.dirs, 0);
-    }
-
-    fn child_named<'a>(node: &'a Node, name: &str) -> &'a Node {
-        node.children
-            .iter()
-            .find(|child| &*child.name == name)
-            .unwrap_or_else(|| panic!("no child named {name}"))
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        let r = tree.root();
+        assert_eq!(r.own_bytes(), 5 + 9, "direct leaves only");
+        assert_eq!(r.bytes(), 5 + 9 + 7);
+        assert_eq!(r.files(), 3);
+        assert_eq!(r.own_files(), 2);
+        assert_eq!(r.dirs(), 2);
+        assert_eq!(r.child_named("child").expect("child").own_bytes(), 7);
+        assert_eq!(
+            r.child(0).expect("first").name(),
+            "small",
+            "9 bytes, largest first"
+        );
+        assert_eq!(r.child(2).expect("last").name(), "direct");
     }
 
     #[test]
     fn aggregate_can_rank_by_file_count() {
-        let mut root = Node::directory("root");
-        let mut many = Node::directory("many");
+        let mut root = Draft::directory("root");
+        let mut many = Draft::directory("many");
         for index in 0..5 {
             many.children.push(leaf(&format!("f{index}"), 1));
         }
         root.children.push(many);
         root.children.push(leaf("huge", 10_000));
 
-        aggregate(&mut root, Metric::Bytes);
-        assert_eq!(&*root.children[0].name, "huge");
-        aggregate(&mut root, Metric::Files);
-        assert_eq!(&*root.children[0].name, "many");
-        assert_eq!(root.children[0].files, 5);
+        let mut tree = Tree::from_draft(&root, Metric::Bytes);
+        assert_eq!(tree.root().child(0).expect("first").name(), "huge");
+        tree.re_rank(Metric::Files);
+        assert_eq!(tree.root().child(0).expect("first").name(), "many");
+        assert_eq!(tree.root().child(0).expect("first").files(), 5);
     }
 
     #[test]
     fn resolve_walks_child_indices() {
-        let mut root = Node::directory("root");
-        let mut nested = Node::directory("child");
+        let mut root = Draft::directory("root");
+        let mut nested = Draft::directory("child");
         nested.children.push(leaf("deep", 1));
         root.children.push(nested);
 
-        assert!(root.resolve(&[]).is_some());
-        assert_eq!(root.resolve(&[0, 0]).map(|n| &*n.name), Some("deep"));
-        assert!(root.resolve(&[0, 1]).is_none());
-        assert_eq!(root.resolve_chain(&[0, 0]).len(), 3);
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        let r = tree.root();
+        assert!(r.resolve(&[]).is_some());
+        assert_eq!(r.resolve(&[0, 0]).map(Node::name), Some("deep"));
+        assert!(r.resolve(&[0, 1]).is_none());
+        assert_eq!(r.resolve_chain(&[0, 0]).len(), 3);
     }
 
     #[test]
     fn path_of_joins_names_beneath_the_root() {
-        let mut root = Node::directory("root");
-        let mut nested = Node::directory("child");
+        let mut root = Draft::directory("root");
+        let mut nested = Draft::directory("child");
         nested.children.push(leaf("deep", 1));
         root.children.push(nested);
 
-        let path =
-            path_of(Path::new("/home/tobi"), &root, &[0, 0], PathStyle::Native);
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        let path = path_of(
+            Path::new("/home/tobi"),
+            tree.root(),
+            &[0, 0],
+            PathStyle::Native,
+        );
         assert_eq!(path, PathBuf::from("/home/tobi/child/deep"));
-        // A Unix host's path is joined with `/` on every client.
-        let path =
-            path_of(Path::new("/home/tobi"), &root, &[0, 0], PathStyle::Posix);
+        let path = path_of(
+            Path::new("/home/tobi"),
+            tree.root(),
+            &[0, 0],
+            PathStyle::Posix,
+        );
         assert_eq!(path.to_str(), Some("/home/tobi/child/deep"));
     }
 
     #[test]
     fn largest_child_is_the_first_child_because_children_are_sorted() {
-        let mut root = Node::directory("root");
+        let mut root = Draft::directory("root");
         root.children.push(leaf("big", 10));
         root.children.push(leaf("small", 1));
-        assert_eq!(root.largest_child(), Some(0));
-        assert_eq!(Node::directory("empty").largest_child(), None);
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        assert_eq!(tree.root().largest_child(), Some(0));
+        let empty = Tree::from_draft(&Draft::directory("empty"), Metric::Bytes);
+        assert_eq!(empty.root().largest_child(), None);
     }
 
     #[test]
     fn find_reports_crumbs_and_is_case_insensitive() {
-        let mut root = Node::directory("root");
-        let mut target = Node::directory("target");
+        let mut root = Draft::directory("root");
+        let mut target = Draft::directory("target");
         target.children.push(leaf("needle-file", 1));
         root.children.push(target);
 
-        let (crumbs, found) = root.find("NEEDLE").expect("found");
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        let r = tree.root();
+        let (crumbs, found) = r.find("NEEDLE").expect("found");
         assert_eq!(crumbs, vec![0, 0]);
-        assert_eq!(&*found.name, "needle-file");
-        assert!(root.find("").is_none());
-        assert!(root.find("absent").is_none());
+        assert_eq!(found.name(), "needle-file");
+        assert!(r.find("").is_none());
+        assert!(r.find("absent").is_none());
     }
 
     #[test]
     fn depth_counts_edges() {
-        let mut root = Node::directory("root");
-        let mut nested = Node::directory("child");
+        let mut root = Draft::directory("root");
+        let mut nested = Draft::directory("child");
         nested.children.push(leaf("deep", 1));
         root.children.push(nested);
-        assert_eq!(root.depth(), 2);
-        assert_eq!(leaf("x", 0).depth(), 0);
+        let tree = Tree::from_draft(&root, Metric::Bytes);
+        assert_eq!(tree.root().depth(), 2);
+        assert_eq!(tree.root().resolve(&[0, 0]).expect("deep").depth(), 0);
     }
 }

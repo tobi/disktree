@@ -33,8 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE,
 };
 
-use crate::types::{NodeKind, ScanOptions};
-use crate::walk::{BuiltChild, BuiltNode, LeafRecord, LeafSlab, WalkProgress};
+use crate::tree::{NodeFlags, NodeId, RawLeaf, TreeArena};
+use crate::types::{NodeKind, ScanOptions, SubtreeStatus};
+use crate::walk::{WalkProgress, presort_raw_leaves};
 use crate::windows::{Aligned, drive_letter};
 
 /// Most bytes read per call: large enough that the disk streams, small
@@ -168,7 +169,8 @@ pub(crate) fn scan(
     options: &ScanOptions,
     cancel: &AtomicBool,
     progress: &WalkProgress,
-) -> Option<io::Result<BuiltNode>> {
+    started_unix: u64,
+) -> Option<io::Result<TreeArena>> {
     // A followed link can lead off this volume, or back into it a second
     // time, and the table describes neither: the walk follows them.
     if options.follow_links {
@@ -219,7 +221,8 @@ pub(crate) fn scan(
         || root.to_string_lossy().into_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let tree = table.directory(ROOT, root_name, false, 0);
+    let tree =
+        table.build_arena(canonical.to_path_buf(), &root_name, started_unix);
     // Hundreds of megabytes, whose freeing the caller would otherwise
     // wait out before it can finish the tree.
     let Table {
@@ -1098,112 +1101,112 @@ impl Table<'_> {
         }
     }
 
-    /// Mirrors what the walk keeps: see `scan_dir`.
-    fn directory(
+    /// Build a compact [`TreeArena`] iteratively from `ROOT`, mirroring what
+    /// the walk keeps.
+    fn build_arena(
         &self,
-        number: u32,
-        name: String,
-        hidden: bool,
-        depth: usize,
-    ) -> Result<BuiltNode, Stop> {
-        if depth >= MOST_LEVELS
-            || self.cancel.load(Ordering::Relaxed)
-            || self.directories.fetch_add(1, Ordering::Relaxed)
-                > self.names.len()
-        {
-            return Err(Stop);
-        }
-        let descend = self.options.max_depth.is_none_or(|max| depth < max);
-        let sequence =
-            self.infos.get(number as usize).map(|info| info.sequence);
-        let modified = self
+        root_path: std::path::PathBuf,
+        root_name: &str,
+        started_unix: u64,
+    ) -> Result<TreeArena, Stop> {
+        let mut arena = TreeArena::new(root_path, root_name);
+        arena.set_base_scanned_at(started_unix);
+        let root_id = arena.root();
+        let root_modified = self
             .infos
-            .get(number as usize)
+            .get(ROOT as usize)
             .map_or(0, |info| info.modified);
-        let child = |entry: &Entry| {
-            // A root directory holds hundreds of thousands of files; a
-            // check per entry lets a cancel stop within one.
-            if self.cancel.load(Ordering::Relaxed) {
-                return Some(Err(Stop));
-            }
-            // An entry naming a parent whose record has since been reused.
-            if Some(entry.parent_sequence) != sequence {
-                return None;
-            }
-            self.child(entry, depth, descend).transpose()
+        arena.set_dir_modified(root_id, root_modified);
+        let fresh_status = SubtreeStatus::Fresh {
+            scanned_at: started_unix,
         };
-        let entries = self.entries(number);
-        let children = if depth < 3 {
-            entries
-                .par_iter()
-                .filter_map(child)
-                .collect::<Result<_, _>>()?
-        } else {
-            // Sized up front: nearly every entry becomes a child, and a
-            // list grown by doubling copies its nodes over and over.
-            let mut children = Vec::with_capacity(entries.len());
-            for node in entries.iter().filter_map(child) {
-                children.push(node?);
-            }
-            children
-        };
-        Ok(BuiltNode {
-            name,
-            modified,
-            read_error: false,
-            hidden,
-            lossy_name: false,
-            leaves: LeafSlab::default(),
-            children,
-        })
-    }
+        arena.set_dir_status(root_id, fresh_status);
 
-    /// The node for `entry`; `None` for one the walk would not list.
-    fn child(
-        &self,
-        entry: &Entry,
-        depth: usize,
-        descend: bool,
-    ) -> Result<Option<BuiltChild>, Stop> {
-        // The root is its own parent.
-        if entry.child == entry.parent || entry.child < FIRST_USER_RECORD {
-            return Ok(None);
-        }
-        let Some(info) = self.infos.get(entry.child as usize) else {
-            return Ok(None);
-        };
-        if !info.in_use {
-            return Ok(None);
-        }
-        let name = self.name(entry);
-        let hidden = name.starts_with('.')
-            || info.attributes & FILE_ATTRIBUTE_HIDDEN != 0;
-        let link = info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && info.reparse_tag & NAME_SURROGATE != 0;
-        if info.directory && !link {
-            if info.attributes & EVICTED != 0 || !descend {
-                return Ok(None);
+        let mut stack: Vec<(u32, NodeId, usize)> = vec![(ROOT, root_id, 0)];
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut leaves: Vec<RawLeaf> = Vec::new();
+
+        while let Some((number, dir_id, depth)) = stack.pop() {
+            if depth >= MOST_LEVELS
+                || self.cancel.load(Ordering::Relaxed)
+                || self.directories.fetch_add(1, Ordering::Relaxed)
+                    > self.names.len()
+            {
+                return Err(Stop);
             }
-            return self
-                .directory(entry.child, name.to_owned(), hidden, depth + 1)
-                .map(|dir| Some(BuiltChild::Dir(Box::new(dir))));
+            let descend = self.options.max_depth.is_none_or(|max| depth < max);
+            let sequence =
+                self.infos.get(number as usize).map(|info| info.sequence);
+            leaves.clear();
+            for entry in self.entries(number) {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(Stop);
+                }
+                if Some(entry.parent_sequence) != sequence {
+                    continue;
+                }
+                if entry.child == entry.parent
+                    || entry.child < FIRST_USER_RECORD
+                {
+                    continue;
+                }
+                let Some(info) = self.infos.get(entry.child as usize) else {
+                    continue;
+                };
+                if !info.in_use {
+                    continue;
+                }
+                let name = self.name(entry);
+                let hidden = name.starts_with('.')
+                    || info.attributes & FILE_ATTRIBUTE_HIDDEN != 0;
+                let link = info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && info.reparse_tag & NAME_SURROGATE != 0;
+                if info.directory && !link {
+                    if info.attributes & EVICTED != 0 || !descend {
+                        continue;
+                    }
+                    let mut flags = NodeFlags::new(NodeKind::Directory);
+                    flags.set(NodeFlags::HIDDEN, hidden);
+                    flags.set_status_tag(fresh_status.tag());
+                    let child_id = arena.add_dir(
+                        dir_id,
+                        name,
+                        info.modified,
+                        flags,
+                        started_unix,
+                    );
+                    stack.push((entry.child, child_id, depth + 1));
+                    continue;
+                }
+                let kind = if link {
+                    NodeKind::Symlink
+                } else {
+                    NodeKind::File
+                };
+                let mut flags = NodeFlags::new(kind);
+                flags.set(NodeFlags::HIDDEN, hidden);
+                leaves.push(RawLeaf {
+                    name: name.to_owned(),
+                    allocated_bytes: info.allocated,
+                    apparent_bytes: info.apparent,
+                    modified: info.modified,
+                    flags,
+                    hardlink: (info.names > 1)
+                        .then_some((0, u64::from(entry.child))),
+                });
+            }
+            if !leaves.is_empty() {
+                let sorted_flags =
+                    presort_raw_leaves(&mut leaves, self.options.byte_metric());
+                arena.commit_dir_leaves(
+                    dir_id,
+                    &leaves,
+                    sorted_flags,
+                    &mut scratch,
+                );
+            }
         }
-        let kind = if link {
-            NodeKind::Symlink
-        } else {
-            NodeKind::File
-        };
-        Ok(Some(BuiltChild::Leaf(LeafRecord {
-            name: name.into(),
-            kind,
-            allocated_bytes: info.allocated,
-            apparent_bytes: info.apparent,
-            modified: info.modified,
-            hidden,
-            lossy_name: false,
-            hardlink: (info.names > 1)
-                .then(|| Box::new((0, u64::from(entry.child)))),
-        })))
+        Ok(arena)
     }
 }
 
@@ -1626,28 +1629,22 @@ mod tests {
     }
 
     fn paths(
-        node: &BuiltNode,
+        arena: &TreeArena,
+        node_id: NodeId,
         prefix: &str,
         include_hidden: bool,
         out: &mut Vec<(String, NodeKind)>,
     ) {
-        for child in &node.children {
-            match child {
-                BuiltChild::Dir(dir) => {
-                    if !include_hidden && dir.hidden {
-                        continue;
-                    }
-                    let path = format!("{prefix}{}", dir.name);
-                    out.push((path.clone(), NodeKind::Directory));
-                    paths(dir, &format!("{path}/"), include_hidden, out);
-                }
-                BuiltChild::Leaf(leaf) => {
-                    if !include_hidden && leaf.hidden {
-                        continue;
-                    }
-                    out.push((format!("{prefix}{}", leaf.name), leaf.kind));
-                }
-                BuiltChild::Grafted(_) => {}
+        for child in arena.children(node_id) {
+            let meta = arena.node(child);
+            if !include_hidden && meta.hidden() {
+                continue;
+            }
+            let name = arena.name(child);
+            let path = format!("{prefix}{name}");
+            out.push((path.clone(), meta.kind()));
+            if meta.is_dir() {
+                paths(arena, child, &format!("{path}/"), include_hidden, out);
             }
         }
     }
@@ -1740,16 +1737,15 @@ mod tests {
                 max_depth,
                 ..ScanOptions::default()
             };
-            let Ok(root) = table(&rows, &options, &cancel).directory(
-                ROOT,
-                "C:\\".into(),
-                false,
+            let Ok(arena) = table(&rows, &options, &cancel).build_arena(
+                std::path::PathBuf::from("C:\\"),
+                "C:\\",
                 0,
             ) else {
                 panic!("the table is not cut short");
             };
             let mut found = Vec::new();
-            paths(&root, "", include_hidden, &mut found);
+            paths(&arena, arena.root(), "", include_hidden, &mut found);
             found.sort_by(|left, right| left.0.cmp(&right.0));
             let kind = |path: &str| match path {
                 "link" => NodeKind::Symlink,
@@ -1764,11 +1760,9 @@ mod tests {
 
             // Only a file with a second name needs its identity kept.
             let inode = |name: &str| {
-                root.children.iter().find_map(|child| match child {
-                    BuiltChild::Leaf(leaf) if leaf.name.as_ref() == name => {
-                        leaf.hardlink.as_deref().copied()
-                    }
-                    _ => None,
+                arena.hardlinks().iter().find_map(|link| {
+                    (arena.name(link.node) == name)
+                        .then_some((link.dev, link.ino))
                 })
             };
             assert_eq!(inode("linked.txt"), Some((0, 31)));
@@ -1792,7 +1786,11 @@ mod tests {
         let options = ScanOptions::default();
         let cancel = AtomicBool::new(false);
         let table = table(&rows, &options, &cancel);
-        assert!(table.directory(ROOT, "C:\\".into(), false, 0).is_err());
+        assert!(
+            table
+                .build_arena(std::path::PathBuf::from("C:\\"), "C:\\", 0)
+                .is_err()
+        );
         assert!(!cancel.load(Ordering::Relaxed));
     }
 }

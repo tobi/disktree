@@ -958,8 +958,7 @@ mod tests {
             NodeFlags::new(NodeKind::Directory),
         );
         arena
-            .node_mut(stale_dir)
-            .set_status(SubtreeStatus::Stale { scanned_at: 10 });
+            .set_dir_status(stale_dir, SubtreeStatus::Stale { scanned_at: 10 });
         arena.add_child(
             stale_dir,
             "big.bin",
@@ -980,6 +979,7 @@ mod tests {
             100,
             hidden_flags,
         );
+        arena.finish_building();
         arena.aggregate(true, true);
         arena.sort_children(Metric::Bytes);
 

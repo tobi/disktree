@@ -1,14 +1,17 @@
-//! Parallel Rayon filesystem walker with cache-skip grafting and
-//! priority-interruptible pausing.
+//! Parallel Rayon filesystem walker writing directly into compact
+//! [`TreeArena`] storage with cache-skip grafting and priority-interruptible
+//! pausing.
 //!
 //! Follows `disktree`'s core invariants:
 //! - One `rayon::scope` per scan root so stack depth is O(1).
-//! - `+1` completion sentinel on every directory so no directory is assembled
+//! - `+1` completion sentinel on every directory so no directory completes
 //!   before both its direct scan and every child task finish (Invariant #3).
 //! - Both `allocated_bytes` and `apparent_bytes` captured in a single metadata
 //!   pass (Invariant #1), and hidden entries flagged rather than dropped from
 //!   raw storage so `-a` and `-H` toggle instantly without rescanning.
-//! - Lock-free `CacheSkipOracle` checks fresh subtrees before touching disk,
+//! - Direct leaves are pre-sorted off-lock and packed straight into
+//!   [`TreeArena`] leaf blocks, eliminating intermediate `BuiltNode` trees.
+//! - Lock-free `SkipOracle` checks fresh subtrees before touching disk,
 //!   and `PauseGate` parks background workers cleanly whenever a user-focused
 //!   `Priority::Immediate` subtree preempts the refresh.
 
@@ -22,14 +25,19 @@ use std::time::Instant;
 use rayon::Scope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::leaves::{
+    BLOCK_SORTED_ALLOC, BLOCK_SORTED_APPARENT, BLOCK_SORTED_FILES,
+};
 use crate::mounts::{mount_boundaries_for, never_scanned};
 #[cfg(not(target_os = "linux"))]
 use crate::stream::measure_both;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use crate::stream::nlink_of;
 use crate::stream::{device_of, inode_of, modified_seconds};
-use crate::tree::{NodeFlags, NodeId, TreeArena};
-use crate::types::{NodeKind, ScanOptions, ScanStats, SubtreeStatus, unix_now};
+use crate::tree::{NodeFlags, NodeId, RawLeaf, TreeArena};
+use crate::types::{
+    Metric, NodeKind, ScanOptions, ScanStats, SubtreeStatus, unix_now,
+};
 
 /// Callback invoked right as a directory begins walking.
 pub type DirStartHook = Arc<dyn Fn(&Path) + Send + Sync>;
@@ -50,6 +58,10 @@ pub type ShardLoader =
 
 /// Maximum number of per-path error strings retained on [`WalkProgress`].
 const MAX_ERROR_DETAIL: usize = 50;
+
+/// Minimum node count before a `depth == 2` directory is checkpointed
+/// independently (every `depth == 1` directory is always eligible).
+const DEPTH2_CHECKPOINT_THRESHOLD: usize = 512;
 
 /// Pure state machine for [`PauseGate`].
 ///
@@ -330,6 +342,40 @@ pub const fn default_worker_threads(cpus: usize) -> usize {
     }
 }
 
+/// Pre-sort a directory's direct leaves off-lock so `sort_children` can skip
+/// decoding and rewriting packed leaf blocks.
+pub(crate) fn presort_raw_leaves(leaves: &mut [RawLeaf], metric: Metric) -> u8 {
+    if leaves.len() <= 1 {
+        return BLOCK_SORTED_ALLOC | BLOCK_SORTED_APPARENT | BLOCK_SORTED_FILES;
+    }
+    match metric {
+        Metric::Bytes => {
+            leaves.sort_unstable_by(|a, b| {
+                b.allocated_bytes
+                    .cmp(&a.allocated_bytes)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            BLOCK_SORTED_ALLOC
+        }
+        Metric::ApparentBytes => {
+            leaves.sort_unstable_by(|a, b| {
+                b.apparent_bytes
+                    .cmp(&a.apparent_bytes)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            BLOCK_SORTED_APPARENT
+        }
+        Metric::Files => {
+            leaves.sort_unstable_by(|a, b| {
+                let fa = u8::from(a.flags.kind() == NodeKind::File);
+                let fb = u8::from(b.flags.kind() == NodeKind::File);
+                fb.cmp(&fa).then_with(|| a.name.cmp(&b.name))
+            });
+            BLOCK_SORTED_FILES
+        }
+    }
+}
+
 /// Walk `root` in parallel, grafting any fresh subtrees returned by
 /// `config.skip_oracle`, and returning the aggregated, sorted [`TreeArena`].
 pub fn walk_parallel(
@@ -337,6 +383,7 @@ pub fn walk_parallel(
     config: WalkConfig<'_>,
 ) -> io::Result<WalkOutcome> {
     let started = Instant::now();
+    let started_unix = unix_now();
     let canonical_root =
         root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let root_meta = fs::metadata(&canonical_root)?;
@@ -389,10 +436,22 @@ pub fn walk_parallel(
         crate::windows::walk_volume(&canonical_root)
     };
 
+    let mut initial_arena = TreeArena::new(canonical_root.clone(), &root_name);
+    initial_arena.set_base_scanned_at(started_unix);
+    let root_id = initial_arena.root();
+    initial_arena.set_dir_modified(root_id, modified_seconds(&root_meta));
+    initial_arena.set_dir_status(
+        root_id,
+        SubtreeStatus::Fresh {
+            scanned_at: started_unix,
+        },
+    );
+
     let ctx = Arc::new(WalkContext {
         options: *config.options,
         #[cfg(target_os = "linux")]
         backend: config.options.backend.resolve(),
+        started_unix,
         root_dev,
         foreign_mounts,
         never_scanned: never,
@@ -409,15 +468,14 @@ pub fn walk_parallel(
         #[cfg(windows)]
         volume,
         deferred_stale: Mutex::new(Vec::new()),
-        finished_root: Mutex::new(None),
+        arena: Mutex::new(initial_arena),
     });
 
     let root_pending = Arc::new(PendingDir::new(
-        root_name,
-        canonical_root.clone(),
+        root_id,
+        canonical_root,
         None,
         0,
-        modified_seconds(&root_meta),
         false,
         false,
     ));
@@ -427,17 +485,17 @@ pub fn walk_parallel(
         if ctx.skip_oracle.is_none()
             && let Some(result) = crate::mft::scan(
                 root,
-                &canonical_root,
+                &root_pending.path,
                 &ctx.options,
                 &ctx.cancel,
                 &ctx.progress,
+                ctx.started_unix,
             )
         {
-            let built = result?;
-            *ctx.finished_root
+            let mft_arena = result?;
+            *ctx.arena
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(built);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = mft_arena;
             return Ok(());
         }
         let (mut phase, mut effects) = walk_machine::step(
@@ -466,22 +524,49 @@ pub fn walk_parallel(
 
     let scanned_at = unix_now();
     let cancelled = ctx.cancel.load(Ordering::Relaxed);
-    let built = ctx
-        .finished_root
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .unwrap_or_else(|| BuiltNode::empty_dir(&canonical_root, ""));
+    let progress = Arc::clone(&ctx.progress);
+    let mut arena = std::mem::replace(
+        &mut *ctx
+            .arena
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        TreeArena::new(PathBuf::new(), ""),
+    );
 
-    let mut arena = materialize_arena(canonical_root, built, scanned_at);
+    if cancelled {
+        // Drop partial arena immediately and skip aggregation and sorting.
+        let root_path = root_pending.path.clone();
+        drop(arena);
+        drop(root_pending);
+        drop(ctx);
+        drop(pool);
+        let stats = progress.snapshot(started.elapsed().as_millis() as u64);
+        return Ok(WalkOutcome {
+            arena: TreeArena::new(root_path, &root_name),
+            stats,
+            scanned_at,
+            cancelled: true,
+        });
+    }
+
+    // Free worker threads, visited-dir sets, and pending frontier before
+    // finalization/aggregation so build-time structures never overlap with
+    // post-walk passes in peak RSS/footprint.
+    drop(root_pending);
+    drop(ctx);
+    drop(pool);
+    crate::tree::release_allocator_cache();
+
+    arena.finish_building();
     arena.aggregate(
         config.options.dedup_hardlinks,
         config.options.include_hidden,
     );
     arena.sort_children(config.options.byte_metric());
+    crate::tree::release_allocator_cache();
 
     let root_node = arena.node(arena.root());
-    let mut stats = ctx.progress.snapshot(started.elapsed().as_millis() as u64);
+    let mut stats = progress.snapshot(started.elapsed().as_millis() as u64);
     stats.files = root_node.files;
     stats.dirs = u64::from(root_node.dirs);
     stats.allocated_bytes = root_node.allocated_bytes;
@@ -623,17 +708,20 @@ fn run_deferred_stale(ctx: &Arc<WalkContext>, sub: &Arc<PendingDir>) {
         ctx.progress
             .apparent_bytes
             .fetch_add(reused_root.apparent_bytes, Ordering::Relaxed);
-        if let Some(parent) = &sub.parent {
-            parent
-                .children
+        {
+            let mut arena = ctx
+                .arena
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(BuiltChild::Grafted(Box::new(GraftedChild {
-                    name: sub.name.clone(),
-                    arena: Arc::new(reused),
-                    hidden: sub.hidden,
-                    lossy_name: sub.lossy_name,
-                })));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            arena.replace_node_contents(sub.node_id, &reused);
+            arena.set_dir_flag(sub.node_id, NodeFlags::HIDDEN, sub.hidden);
+            arena.set_dir_flag(
+                sub.node_id,
+                NodeFlags::LOSSY_NAME,
+                sub.lossy_name,
+            );
+        }
+        if let Some(parent) = &sub.parent {
             complete_one(ctx, parent);
         }
         return;
@@ -647,6 +735,7 @@ struct WalkContext {
     options: ScanOptions,
     #[cfg(target_os = "linux")]
     backend: crate::backend::ScanBackend,
+    started_unix: u64,
     root_dev: u64,
     foreign_mounts: Option<FxHashSet<PathBuf>>,
     never_scanned: FxHashSet<PathBuf>,
@@ -667,192 +756,62 @@ struct WalkContext {
     /// Stale subdirectories (already have cached data) deferred until every
     /// Unscanned (no-data) subdirectory finishes.
     deferred_stale: Mutex<Vec<(u64, Arc<PendingDir>)>>,
-    finished_root: Mutex<Option<BuiltNode>>,
+    /// Compact arena populated directly by workers as directories are scanned.
+    arena: Mutex<TreeArena>,
 }
 
-/// Intermediate directory accumulator using the `+1` completion sentinel
-/// (Invariant #3): never built until its own listing AND every child task finish.
+/// Directory completion tracker using the `+1` sentinel (Invariant #3):
+/// a directory is never checkpointed or marked complete until both its own
+/// listing AND every child task finish.
 struct PendingDir {
-    name: String,
+    node_id: NodeId,
     path: PathBuf,
     parent: Option<Arc<Self>>,
     depth: usize,
-    modified: i64,
     hidden: bool,
     lossy_name: bool,
-    read_error: AtomicBool,
     /// Set if this directory or any descendant was cut short by cancellation.
     /// Incomplete subtrees are never incrementally checkpointed to the DB.
     incomplete: AtomicBool,
     /// Starts at `1` (the `+1` sentinel for this directory's own scan).
     pending: AtomicUsize,
-    leaves: Mutex<LeafSlab>,
-    children: Mutex<Vec<BuiltChild>>,
 }
 
 impl PendingDir {
     const fn new(
-        name: String,
+        node_id: NodeId,
         path: PathBuf,
         parent: Option<Arc<Self>>,
         depth: usize,
-        modified: i64,
         hidden: bool,
         lossy_name: bool,
     ) -> Self {
         Self {
-            name,
+            node_id,
             path,
             parent,
             depth,
-            modified,
             hidden,
             lossy_name,
-            read_error: AtomicBool::new(false),
             incomplete: AtomicBool::new(false),
             pending: AtomicUsize::new(1),
-            leaves: Mutex::new(LeafSlab::new()),
-            children: Mutex::new(Vec::new()),
         }
     }
 }
 
-/// Struct-of-Arrays (`SoA`) bump slab for a directory's direct leaf entries.
-///
-/// Zero per-file heap allocations: all UTF-8 names sit back-to-back in `names`,
-/// numeric fields live in contiguous parallel arrays, and hardlinks are stored
-/// sparsely (only files with `nlink > 1`).
-#[derive(Default)]
-pub(crate) struct LeafSlab {
-    names: Vec<u8>,
-    name_ends: Vec<u32>,
-    allocated: Vec<u64>,
-    apparent: Vec<u64>,
-    modified: Vec<i64>,
-    /// Packed `kind: 2 bits | hidden: bit 2 | lossy: bit 3`.
-    meta: Vec<u8>,
-    /// Sparse `(leaf_index, dev, ino)` for multi-link files.
-    hardlinks: Vec<(u32, u64, u64)>,
+struct PendingSubdirSpec {
+    name: String,
+    path: PathBuf,
+    modified: i64,
+    hidden: bool,
+    lossy_name: bool,
 }
 
-impl LeafSlab {
-    const fn new() -> Self {
-        Self {
-            names: Vec::new(),
-            name_ends: Vec::new(),
-            allocated: Vec::new(),
-            apparent: Vec::new(),
-            modified: Vec::new(),
-            meta: Vec::new(),
-            hardlinks: Vec::new(),
-        }
-    }
-
-    const fn len(&self) -> usize {
-        self.meta.len()
-    }
-
-    #[cfg(target_os = "linux")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "flat SoA push avoids intermediate struct copies"
-    )]
-    fn push(
-        &mut self,
-        name: &str,
-        kind: NodeKind,
-        allocated_bytes: u64,
-        apparent_bytes: u64,
-        modified: i64,
-        hidden: bool,
-        lossy_name: bool,
-        hardlink: Option<(u64, u64)>,
-    ) {
-        let index = self.meta.len() as u32;
-        self.names.extend_from_slice(name.as_bytes());
-        self.name_ends.push(self.names.len() as u32);
-        self.allocated.push(allocated_bytes);
-        self.apparent.push(apparent_bytes);
-        self.modified.push(modified);
-        let kind_bits = match kind {
-            NodeKind::Directory => 0u8,
-            NodeKind::File => 1u8,
-            NodeKind::Symlink => 2u8,
-            NodeKind::Other => 3u8,
-        };
-        let packed =
-            kind_bits | (u8::from(hidden) << 2) | (u8::from(lossy_name) << 3);
-        self.meta.push(packed);
-        if let Some((dev, ino)) = hardlink {
-            self.hardlinks.push((index, dev, ino));
-        }
-    }
-
-    const fn unpack_meta(packed: u8) -> (NodeKind, bool, bool) {
-        let kind = match packed & 0b11 {
-            0 => NodeKind::Directory,
-            1 => NodeKind::File,
-            2 => NodeKind::Symlink,
-            _ => NodeKind::Other,
-        };
-        let hidden = (packed & (1 << 2)) != 0;
-        let lossy = (packed & (1 << 3)) != 0;
-        (kind, hidden, lossy)
-    }
-}
-
-pub(crate) enum BuiltChild {
-    #[cfg_attr(not(windows), allow(dead_code, reason = "used by Windows MFT"))]
-    Leaf(LeafRecord),
-    Dir(Box<BuiltNode>),
-    Grafted(Box<GraftedChild>),
-}
-
-pub(crate) struct GraftedChild {
-    pub name: String,
-    pub arena: Arc<TreeArena>,
-    pub hidden: bool,
-    pub lossy_name: bool,
-}
-
-#[cfg_attr(not(windows), allow(dead_code, reason = "used by Windows MFT"))]
-pub(crate) struct LeafRecord {
-    pub name: Box<str>,
-    pub kind: NodeKind,
-    pub allocated_bytes: u64,
-    pub apparent_bytes: u64,
-    pub modified: i64,
-    pub hidden: bool,
-    pub lossy_name: bool,
-    pub hardlink: Option<Box<(u64, u64)>>,
-}
-
-pub(crate) struct BuiltNode {
-    pub name: String,
-    pub modified: i64,
-    pub read_error: bool,
-    pub hidden: bool,
-    pub lossy_name: bool,
-    pub leaves: LeafSlab,
-    pub children: Vec<BuiltChild>,
-}
-
-impl BuiltNode {
-    fn empty_dir(path: &Path, fallback_name: &str) -> Self {
-        let name = path.file_name().map_or_else(
-            || fallback_name.to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        Self {
-            name,
-            modified: 0,
-            read_error: false,
-            hidden: false,
-            lossy_name: false,
-            leaves: LeafSlab::new(),
-            children: Vec::new(),
-        }
-    }
+struct GraftSpec {
+    name: String,
+    arena: TreeArena,
+    hidden: bool,
+    lossy_name: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1039,11 +998,79 @@ fn read_dir_entries(
     fs::read_dir(path)
 }
 
+/// Commit a scanned directory's direct leaves, child directory slots, and
+/// grafted fresh subtrees into `ctx.arena` under a single brief lock,
+/// returning the `PendingDir` handles for child directories that must be walked.
+fn commit_dir_batch(
+    ctx: &WalkContext,
+    dir: &Arc<PendingDir>,
+    mut local_leaves: Vec<RawLeaf>,
+    subdir_specs: Vec<PendingSubdirSpec>,
+    grafts: Vec<GraftSpec>,
+    read_error: bool,
+) -> Vec<Arc<PendingDir>> {
+    let sorted_flags = if local_leaves.is_empty() {
+        0
+    } else {
+        presort_raw_leaves(&mut local_leaves, ctx.options.byte_metric())
+    };
+    let mut scratch = Vec::new();
+    let mut subdirs = Vec::with_capacity(subdir_specs.len());
+
+    let mut arena = ctx
+        .arena
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if read_error {
+        arena.set_dir_flag(dir.node_id, NodeFlags::READ_ERROR, true);
+    }
+    if !local_leaves.is_empty() {
+        arena.commit_dir_leaves(
+            dir.node_id,
+            &local_leaves,
+            sorted_flags,
+            &mut scratch,
+        );
+    }
+    for graft in grafts {
+        let gid =
+            arena.graft_subtree(dir.node_id, &graft.arena, Some(&graft.name));
+        arena.set_dir_flag(gid, NodeFlags::HIDDEN, graft.hidden);
+        arena.set_dir_flag(gid, NodeFlags::LOSSY_NAME, graft.lossy_name);
+    }
+    let fresh_tag = SubtreeStatus::Fresh {
+        scanned_at: ctx.started_unix,
+    }
+    .tag();
+    for spec in subdir_specs {
+        let mut flags = NodeFlags::new(NodeKind::Directory);
+        flags.set(NodeFlags::HIDDEN, spec.hidden);
+        flags.set(NodeFlags::LOSSY_NAME, spec.lossy_name);
+        flags.set_status_tag(fresh_tag);
+        let child_id = arena.add_dir(
+            dir.node_id,
+            &spec.name,
+            spec.modified,
+            flags,
+            ctx.started_unix,
+        );
+        subdirs.push(Arc::new(PendingDir::new(
+            child_id,
+            spec.path,
+            Some(Arc::clone(dir)),
+            dir.depth + 1,
+            spec.hidden,
+            spec.lossy_name,
+        )));
+    }
+    drop(arena);
+    subdirs
+}
+
 /// Depth at which Linux workers switch from Rayon fan-out to a zero-allocation
-/// iterative subtree walker (`walk_subtree_direct`), keeping all cores
-/// saturated across shallow branches (e.g. `.cargo/registry/src/<idx>/<crate>`
-/// and `.bun/install/cache/<pkg>`) while eliminating per-directory `Arc`/
-/// `Mutex`/`PathBuf` allocations across the 95%+ deeper directories.
+/// iterative subtree walker (`scan_dir_linux_direct`), keeping all cores
+/// saturated across shallow branches while eliminating per-directory `Arc`/
+/// `PendingDir` allocations across the 95%+ deeper directories.
 #[cfg(target_os = "linux")]
 const DIRECT_SUBTREE_DEPTH: usize = 4;
 
@@ -1059,21 +1086,27 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::too_many_lines,
-    reason = "strategy-invariant zero-alloc iterative subtree walker"
+    clippy::significant_drop_tightening,
+    reason = "strategy-invariant zero-alloc iterative subtree walker holding arena lock across per-dir commits"
 )]
 fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
     use std::ffi::OsStr;
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-    // Single reusable PathBuf + flat LIFO byte buffer for child dir names:
-    // zero PathBuf / String / Arc / Mutex / PendingDir allocations for the
-    // entire subtree beneath `dir`.
     struct Frame {
         node_id: NodeId,
         depth: usize,
         path_len: usize,
         name_start: usize,
         name_end: usize,
+    }
+
+    struct DirectSubdir {
+        name: String,
+        raw_bytes: Vec<u8>,
+        modified: i64,
+        hidden: bool,
+        lossy_name: bool,
     }
 
     if let Some(gate) = &ctx.pause_gate {
@@ -1085,22 +1118,11 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         return;
     }
 
-    let scanned_at = unix_now();
-    let mut arena = TreeArena::new(dir.path.clone(), &dir.name);
-    let sub_root_id = arena.root();
-    {
-        let r = arena.node_mut(sub_root_id);
-        r.modified = dir.modified;
-        r.flags.set(NodeFlags::HIDDEN, dir.hidden);
-        r.flags.set(NodeFlags::LOSSY_NAME, dir.lossy_name);
-        r.set_status(SubtreeStatus::Fresh { scanned_at });
-    }
-
     let mut cur_path = dir.path.clone().into_os_string();
     let mut name_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut stack: Vec<Frame> = Vec::with_capacity(64);
     stack.push(Frame {
-        node_id: sub_root_id,
+        node_id: dir.node_id,
         depth: dir.depth,
         path_len: cur_path.len(),
         name_start: 0,
@@ -1113,6 +1135,11 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
     let mut batch_alloc = 0u64;
     let mut batch_apparent = 0u64;
     let mut batch_errors = 0u64;
+    let mut scratch: Vec<u8> = Vec::new();
+    let fresh_tag = SubtreeStatus::Fresh {
+        scanned_at: ctx.started_unix,
+    }
+    .tag();
 
     let flush_batch = |batch_dirs: &mut u64,
                        batch_files: &mut u64,
@@ -1161,7 +1188,6 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
             break;
         }
 
-        // Reconstruct `cur_path` in-place with zero heap allocation.
         if frame.name_end > frame.name_start {
             let mut bytes = cur_path.into_vec();
             bytes.truncate(frame.path_len);
@@ -1197,6 +1223,8 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         let mut dir_files = 0u64;
         let mut dir_alloc = 0u64;
         let mut dir_apparent = 0u64;
+        let mut local_leaves: Vec<RawLeaf> = Vec::new();
+        let mut local_subdirs: Vec<DirectSubdir> = Vec::new();
         let mut deferred_grafts: Vec<(Vec<u8>, TreeArena)> = Vec::new();
 
         let read_res = crate::backend::visit_dir_entries(
@@ -1247,13 +1275,10 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                 let hidden = st.hidden_attr || raw_bytes.first() == Some(&b'.');
                 let utf8 = std::str::from_utf8(raw_bytes);
                 let lossy_name = utf8.is_err();
-                let lossy_owned;
-                let name_str: &str = if let Ok(s) = utf8 {
-                    s
-                } else {
-                    lossy_owned = String::from_utf8_lossy(raw_bytes);
-                    lossy_owned.as_ref()
-                };
+                let name = utf8.map_or_else(
+                    |_| String::from_utf8_lossy(raw_bytes).into_owned(),
+                    str::to_owned,
+                );
 
                 if st.kind == NodeKind::Directory {
                     if st.evicted {
@@ -1282,30 +1307,12 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                     {
                         return true;
                     }
-                    let mut flags = NodeFlags::new(NodeKind::Directory);
-                    flags.set(NodeFlags::HIDDEN, hidden);
-                    flags.set(NodeFlags::LOSSY_NAME, lossy_name);
-                    let cid = arena.add_child_raw(
-                        frame.node_id,
-                        name_str,
-                        NodeKind::Directory,
-                        0,
-                        0,
-                        st.modified,
-                        flags,
-                    );
-                    arena
-                        .node_mut(cid)
-                        .set_status(SubtreeStatus::Fresh { scanned_at });
-                    let name_start = name_buf.len();
-                    name_buf.extend_from_slice(raw_bytes);
-                    let name_end = name_buf.len();
-                    stack.push(Frame {
-                        node_id: cid,
-                        depth: frame.depth + 1,
-                        path_len: parent_path_len,
-                        name_start,
-                        name_end,
+                    local_subdirs.push(DirectSubdir {
+                        name,
+                        raw_bytes: raw_bytes.to_vec(),
+                        modified: st.modified,
+                        hidden,
+                        lossy_name,
                     });
                     return true;
                 }
@@ -1323,35 +1330,35 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                 let mut flags = NodeFlags::new(st.kind);
                 flags.set(NodeFlags::HIDDEN, hidden);
                 flags.set(NodeFlags::LOSSY_NAME, lossy_name);
-                let id = arena.add_child_raw(
-                    frame.node_id,
-                    name_str,
-                    st.kind,
-                    alloc,
-                    apparent,
-                    st.modified,
+                local_leaves.push(RawLeaf {
+                    name,
+                    allocated_bytes: alloc,
+                    apparent_bytes: apparent,
+                    modified: st.modified,
                     flags,
-                );
-                if st.kind == NodeKind::File
-                    && let Some((dev, ino)) = st.hardlink
-                {
-                    arena.record_hardlink(id, dev, ino);
-                }
+                    hardlink: (st.kind == NodeKind::File)
+                        .then_some(st.hardlink)
+                        .flatten(),
+                });
                 true
             },
         );
 
+        let sorted_flags = if local_leaves.is_empty() {
+            0
+        } else {
+            presort_raw_leaves(&mut local_leaves, ctx.options.byte_metric())
+        };
+
+        let mut graft_specs = Vec::with_capacity(deferred_grafts.len());
         for (raw_bytes, reused) in deferred_grafts {
             let hidden = raw_bytes.first() == Some(&b'.');
             let utf8 = std::str::from_utf8(&raw_bytes);
             let lossy_name = utf8.is_err();
-            let lossy_owned;
-            let name_str: &str = if let Ok(s) = utf8 {
-                s
-            } else {
-                lossy_owned = String::from_utf8_lossy(&raw_bytes);
-                lossy_owned.as_ref()
-            };
+            let name = utf8.map_or_else(
+                |_| String::from_utf8_lossy(&raw_bytes).into_owned(),
+                str::to_owned,
+            );
             let reused_root = reused.node(reused.root());
             ctx.progress
                 .skipped_fresh_dirs
@@ -1371,19 +1378,87 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                     reused_root.files,
                 );
             }
-            let gid =
-                arena.graft_subtree(frame.node_id, &reused, Some(name_str));
-            let gn = arena.node_mut(gid);
-            gn.flags.set(NodeFlags::HIDDEN, hidden);
-            gn.flags.set(NodeFlags::LOSSY_NAME, lossy_name);
+            graft_specs.push(GraftSpec {
+                name,
+                arena: reused,
+                hidden,
+                lossy_name,
+            });
         }
 
-        if let Err(error) = read_res {
-            arena
-                .node_mut(frame.node_id)
-                .flags
-                .set(NodeFlags::READ_ERROR, true);
+        let read_err = if let Err(error) = read_res {
             ctx.progress.record_error(dir_path_ref, &error);
+            true
+        } else {
+            false
+        };
+
+        if read_err
+            || !local_leaves.is_empty()
+            || !local_subdirs.is_empty()
+            || !graft_specs.is_empty()
+        {
+            let mut added_subs = Vec::with_capacity(local_subdirs.len());
+            {
+                let mut arena = ctx
+                    .arena
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if read_err {
+                    arena.set_dir_flag(
+                        frame.node_id,
+                        NodeFlags::READ_ERROR,
+                        true,
+                    );
+                }
+                if !local_leaves.is_empty() {
+                    arena.commit_dir_leaves(
+                        frame.node_id,
+                        &local_leaves,
+                        sorted_flags,
+                        &mut scratch,
+                    );
+                }
+                for graft in graft_specs {
+                    let gid = arena.graft_subtree(
+                        frame.node_id,
+                        &graft.arena,
+                        Some(&graft.name),
+                    );
+                    arena.set_dir_flag(gid, NodeFlags::HIDDEN, graft.hidden);
+                    arena.set_dir_flag(
+                        gid,
+                        NodeFlags::LOSSY_NAME,
+                        graft.lossy_name,
+                    );
+                }
+                for sub in local_subdirs {
+                    let mut flags = NodeFlags::new(NodeKind::Directory);
+                    flags.set(NodeFlags::HIDDEN, sub.hidden);
+                    flags.set(NodeFlags::LOSSY_NAME, sub.lossy_name);
+                    flags.set_status_tag(fresh_tag);
+                    let cid = arena.add_dir(
+                        frame.node_id,
+                        &sub.name,
+                        sub.modified,
+                        flags,
+                        ctx.started_unix,
+                    );
+                    added_subs.push((cid, sub.raw_bytes));
+                }
+            }
+            for (cid, raw_bytes) in added_subs {
+                let name_start = name_buf.len();
+                name_buf.extend_from_slice(&raw_bytes);
+                let name_end = name_buf.len();
+                stack.push(Frame {
+                    node_id: cid,
+                    depth: frame.depth + 1,
+                    path_len: parent_path_len,
+                    name_start,
+                    name_end,
+                });
+            }
         }
 
         if dir_files > 0 || dir_alloc > 0 || dir_apparent > 0 {
@@ -1408,24 +1483,7 @@ fn scan_dir_linux_direct(ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         dir.incomplete.store(true, Ordering::Relaxed);
     }
 
-    // Attach the directly built `TreeArena` onto `dir.parent` and release `dir`
-    // cleanly (no `BuiltNode`, no `LeafSlab`, no `materialize_arena` copy!).
-    if let Some(parent) = dir.parent.as_ref() {
-        if incomplete {
-            parent.incomplete.store(true, Ordering::Relaxed);
-        }
-        parent
-            .children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(BuiltChild::Grafted(Box::new(GraftedChild {
-                name: dir.name.clone(),
-                arena: Arc::new(arena),
-                hidden: dir.hidden,
-                lossy_name: dir.lossy_name,
-            })));
-        complete_one(ctx, parent);
-    }
+    complete_one(ctx, dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -1462,9 +1520,9 @@ fn scan_dir_linux(
 
     let check_mounts = ctx.mount_parents.contains(&dir.path);
     let check_oracle = ctx.skip_oracle.as_ref().is_some_and(|o| o.has_fresh());
-    let mut local_leaves = LeafSlab::new();
-    let mut local_children: Vec<BuiltChild> = Vec::new();
-    let mut subdirs: Vec<Arc<PendingDir>> = Vec::new();
+    let mut local_leaves: Vec<RawLeaf> = Vec::new();
+    let mut local_grafts: Vec<GraftSpec> = Vec::new();
+    let mut subdir_specs: Vec<PendingSubdirSpec> = Vec::new();
     let mut local_files = 0u64;
     let mut local_alloc = 0u64;
     let mut local_apparent = 0u64;
@@ -1527,14 +1585,12 @@ fn scan_dir_linux(
                             reused_root.files,
                         );
                     }
-                    local_children.push(BuiltChild::Grafted(Box::new(
-                        GraftedChild {
-                            name,
-                            arena: Arc::new(reused),
-                            hidden,
-                            lossy_name,
-                        },
-                    )));
+                    local_grafts.push(GraftSpec {
+                        name,
+                        arena: reused,
+                        hidden,
+                        lossy_name,
+                    });
                     return true;
                 }
             }
@@ -1560,13 +1616,10 @@ fn scan_dir_linux(
             let hidden = st.hidden_attr || raw_bytes.first() == Some(&b'.');
             let utf8 = std::str::from_utf8(raw_bytes);
             let lossy_name = utf8.is_err();
-            let lossy_owned;
-            let name_str: &str = if let Ok(s) = utf8 {
-                s
-            } else {
-                lossy_owned = String::from_utf8_lossy(raw_bytes);
-                lossy_owned.as_ref()
-            };
+            let name = utf8.map_or_else(
+                |_| String::from_utf8_lossy(raw_bytes).into_owned(),
+                str::to_owned,
+            );
 
             if st.kind == NodeKind::Directory {
                 if st.evicted {
@@ -1596,15 +1649,13 @@ fn scan_dir_linux(
                     return true;
                 }
                 let path = dir.path.join(OsStr::from_bytes(raw_bytes));
-                subdirs.push(Arc::new(PendingDir::new(
-                    name_str.to_owned(),
+                subdir_specs.push(PendingSubdirSpec {
+                    name,
                     path,
-                    Some(Arc::clone(dir)),
-                    dir.depth + 1,
-                    st.modified,
+                    modified: st.modified,
                     hidden,
                     lossy_name,
-                )));
+                });
                 return true;
             }
 
@@ -1618,26 +1669,29 @@ fn scan_dir_linux(
             }
             local_alloc = local_alloc.saturating_add(alloc);
             local_apparent = local_apparent.saturating_add(apparent);
-            local_leaves.push(
-                name_str,
-                st.kind,
-                alloc,
-                apparent,
-                st.modified,
-                hidden,
-                lossy_name,
-                (st.kind == NodeKind::File).then_some(st.hardlink).flatten(),
-            );
+            let mut flags = NodeFlags::new(st.kind);
+            flags.set(NodeFlags::HIDDEN, hidden);
+            flags.set(NodeFlags::LOSSY_NAME, lossy_name);
+            local_leaves.push(RawLeaf {
+                name,
+                allocated_bytes: alloc,
+                apparent_bytes: apparent,
+                modified: st.modified,
+                flags,
+                hardlink: (st.kind == NodeKind::File)
+                    .then_some(st.hardlink)
+                    .flatten(),
+            });
             true
         },
     );
 
-    if let Err(error) = read_res {
-        dir.read_error.store(true, Ordering::Relaxed);
+    let read_err = if let Err(error) = read_res {
         ctx.progress.record_error(&dir.path, &error);
-        complete_one(ctx, dir);
-        return;
-    }
+        true
+    } else {
+        false
+    };
 
     if local_files > 0 || local_alloc > 0 || local_apparent > 0 {
         ctx.progress.files.fetch_add(local_files, Ordering::Relaxed);
@@ -1652,17 +1706,14 @@ fn scan_dir_linux(
         }
     }
 
-    if local_leaves.len() > 0 {
-        *dir.leaves
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = local_leaves;
-    }
-    if !local_children.is_empty() {
-        dir.children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(local_children);
-    }
+    let subdirs = commit_dir_batch(
+        ctx,
+        dir,
+        local_leaves,
+        subdir_specs,
+        local_grafts,
+        read_err,
+    );
 
     if !subdirs.is_empty() {
         dir.pending.fetch_add(subdirs.len(), Ordering::AcqRel);
@@ -1692,6 +1743,10 @@ fn scan_dir_linux(
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass directory scanner covering symlinks, mounts, and oracle skips"
+)]
 fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
     if let Some(gate) = &ctx.pause_gate {
         gate.wait_if_paused(&ctx.cancel);
@@ -1715,18 +1770,27 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
     let entries = match read_dir_entries(&dir.path, ctx) {
         Ok(entries) => entries,
         Err(error) => {
-            dir.read_error.store(true, Ordering::Relaxed);
             ctx.progress.record_error(&dir.path, &error);
+            let _ = commit_dir_batch(
+                ctx,
+                dir,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                true,
+            );
             complete_one(ctx, dir);
             return;
         }
     };
 
-    let mut local_children: Vec<BuiltChild> = Vec::new();
-    let mut subdirs: Vec<Arc<PendingDir>> = Vec::new();
+    let mut local_leaves: Vec<RawLeaf> = Vec::new();
+    let mut local_grafts: Vec<GraftSpec> = Vec::new();
+    let mut subdir_specs: Vec<PendingSubdirSpec> = Vec::new();
     let mut local_files = 0u64;
     let mut local_alloc = 0u64;
     let mut local_apparent = 0u64;
+    let mut saw_entry_error = false;
 
     for entry_res in entries {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -1736,7 +1800,7 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         let entry = match entry_res {
             Ok(entry) => entry,
             Err(error) => {
-                dir.read_error.store(true, Ordering::Relaxed);
+                saw_entry_error = true;
                 ctx.progress.record_error(&dir.path, &error);
                 continue;
             }
@@ -1757,16 +1821,17 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                     let (alloc, apparent) = measure_both(&meta);
                     local_alloc = local_alloc.saturating_add(alloc);
                     local_apparent = local_apparent.saturating_add(apparent);
-                    local_children.push(BuiltChild::Leaf(LeafRecord {
-                        name: name.into_boxed_str(),
-                        kind: NodeKind::Symlink,
+                    let mut flags = NodeFlags::new(NodeKind::Symlink);
+                    flags.set(NodeFlags::HIDDEN, hidden);
+                    flags.set(NodeFlags::LOSSY_NAME, lossy_name);
+                    local_leaves.push(RawLeaf {
+                        name,
                         allocated_bytes: alloc,
                         apparent_bytes: apparent,
                         modified: modified_seconds(&meta),
-                        hidden,
-                        lossy_name,
+                        flags,
                         hardlink: None,
-                    }));
+                    });
                 } else {
                     ctx.progress.errors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1810,36 +1875,36 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                 {
                     continue;
                 }
-                subdirs.push(Arc::new(PendingDir::new(
+                subdir_specs.push(PendingSubdirSpec {
                     name,
                     path,
-                    Some(Arc::clone(dir)),
-                    dir.depth + 1,
-                    modified_seconds(&meta),
+                    modified: modified_seconds(&meta),
                     hidden,
                     lossy_name,
-                )));
+                });
                 continue;
             }
 
             let (alloc, apparent) = measure_both(&meta);
-            local_files += u64::from(meta.is_file());
+            let target_kind = if meta.is_file() {
+                NodeKind::File
+            } else {
+                NodeKind::Other
+            };
+            local_files += u64::from(target_kind == NodeKind::File);
             local_alloc = local_alloc.saturating_add(alloc);
             local_apparent = local_apparent.saturating_add(apparent);
-            local_children.push(BuiltChild::Leaf(LeafRecord {
-                name: name.into_boxed_str(),
-                kind: if meta.is_file() {
-                    NodeKind::File
-                } else {
-                    NodeKind::Other
-                },
+            let mut flags = NodeFlags::new(target_kind);
+            flags.set(NodeFlags::HIDDEN, hidden);
+            flags.set(NodeFlags::LOSSY_NAME, lossy_name);
+            local_leaves.push(RawLeaf {
+                name,
                 allocated_bytes: alloc,
                 apparent_bytes: apparent,
                 modified: modified_seconds(&meta),
-                hidden,
-                lossy_name,
-                hardlink: inode_of(&meta).map(Box::new),
-            }));
+                flags,
+                hardlink: inode_of(&meta),
+            });
             continue;
         }
 
@@ -1885,14 +1950,12 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
                         reused_root.files,
                     );
                 }
-                local_children.push(BuiltChild::Grafted(Box::new(
-                    GraftedChild {
-                        name,
-                        arena: Arc::new(reused),
-                        hidden,
-                        lossy_name,
-                    },
-                )));
+                local_grafts.push(GraftSpec {
+                    name,
+                    arena: reused,
+                    hidden,
+                    lossy_name,
+                });
                 continue;
             }
 
@@ -1926,15 +1989,13 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
             {
                 continue;
             }
-            subdirs.push(Arc::new(PendingDir::new(
+            subdir_specs.push(PendingSubdirSpec {
                 name,
                 path,
-                Some(Arc::clone(dir)),
-                dir.depth + 1,
-                facts.modified,
+                modified: facts.modified,
                 hidden,
                 lossy_name,
-            )));
+            });
             continue;
         }
 
@@ -1953,19 +2014,19 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         }
         local_alloc = local_alloc.saturating_add(alloc);
         local_apparent = local_apparent.saturating_add(apparent);
-        local_children.push(BuiltChild::Leaf(LeafRecord {
-            name: name.into_boxed_str(),
-            kind,
+        let mut flags = NodeFlags::new(kind);
+        flags.set(NodeFlags::HIDDEN, hidden);
+        flags.set(NodeFlags::LOSSY_NAME, lossy_name);
+        local_leaves.push(RawLeaf {
+            name,
             allocated_bytes: alloc,
             apparent_bytes: apparent,
             modified: facts.modified,
-            hidden,
-            lossy_name,
+            flags,
             hardlink: (kind == NodeKind::File)
                 .then_some(facts.hardlink)
-                .flatten()
-                .map(Box::new),
-        }));
+                .flatten(),
+        });
     }
 
     if local_files > 0 || local_alloc > 0 || local_apparent > 0 {
@@ -1981,12 +2042,14 @@ fn scan_dir(scope: &Scope<'_>, ctx: &Arc<WalkContext>, dir: &Arc<PendingDir>) {
         }
     }
 
-    if !local_children.is_empty() {
-        dir.children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(local_children);
-    }
+    let subdirs = commit_dir_batch(
+        ctx,
+        dir,
+        local_leaves,
+        subdir_specs,
+        local_grafts,
+        saw_entry_error,
+    );
 
     // Add every subdirectory to `pending` BEFORE spawning or deferring so the
     // `+1` sentinel guarantees `dir` cannot complete prematurely.
@@ -2025,269 +2088,61 @@ fn complete_one(ctx: &WalkContext, start: &Arc<PendingDir>) {
             return;
         }
         let incomplete = current.incomplete.load(Ordering::Relaxed);
-        let leaves = std::mem::take(
-            &mut *current
-                .leaves
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let children = std::mem::take(
-            &mut *current
-                .children
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let built = BuiltNode {
-            name: current.name.clone(),
-            modified: current.modified,
-            read_error: current.read_error.load(Ordering::Relaxed),
-            hidden: current.hidden,
-            lossy_name: current.lossy_name,
-            leaves,
-            children,
-        };
         if let Some(parent) = current.parent.as_ref().map(Arc::clone) {
             if incomplete {
                 parent.incomplete.store(true, Ordering::Relaxed);
             }
-            let child = if !incomplete
+            // If `parent` is clean and `current` is its very last pending
+            // child (`parent.pending == 1`), `parent` will complete on the next
+            // iteration of this loop — either emitting the enclosing depth-1
+            // checkpoint or ending the walk immediately before final root
+            // persistence. Skip extracting a redundant copy of `current` (e.g.
+            // the largest last-finishing depth-1 directory).
+            let parent_completes_next =
+                !parent.incomplete.load(Ordering::Acquire)
+                    && parent.pending.load(Ordering::Acquire) == 1;
+            if !incomplete
+                && !parent_completes_next
                 && !ctx.cancel.load(Ordering::Relaxed)
                 && let Some(hook) = &ctx.on_dir_complete
-                && should_checkpoint_dir(current.depth, &built)
+                && matches!(current.depth, 1 | 2)
             {
-                let scanned_at = unix_now();
-                let mut arena =
-                    materialize_arena(current.path.clone(), built, scanned_at);
-                arena.aggregate(
-                    ctx.options.dedup_hardlinks,
-                    ctx.options.include_hidden,
-                );
-                let arena = Arc::new(arena);
-                hook(current.path.clone(), current.depth, Arc::clone(&arena));
-                BuiltChild::Grafted(Box::new(GraftedChild {
-                    name: current.name.clone(),
-                    arena,
-                    hidden: current.hidden,
-                    lossy_name: current.lossy_name,
-                }))
-            } else {
-                BuiltChild::Dir(Box::new(built))
-            };
-            parent
-                .children
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(child);
+                let extracted = {
+                    let mut arena = ctx
+                        .arena
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let eligible = current.depth == 1
+                        || arena.subtree_has_at_least(
+                            current.node_id,
+                            DEPTH2_CHECKPOINT_THRESHOLD,
+                        );
+                    let sub = eligible.then(|| {
+                        let mut sub =
+                            arena.extract_subtree_mut(current.node_id);
+                        sub.root_path.clone_from(&current.path);
+                        sub
+                    });
+                    drop(arena);
+                    sub
+                };
+                if let Some(mut sub_arena) = extracted {
+                    sub_arena.aggregate(
+                        ctx.options.dedup_hardlinks,
+                        ctx.options.include_hidden,
+                    );
+                    hook(
+                        current.path.clone(),
+                        current.depth,
+                        Arc::new(sub_arena),
+                    );
+                }
+            }
             current = parent;
         } else {
-            *ctx.finished_root
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(built);
             return;
         }
     }
-}
-
-/// Minimum node count before a `depth == 2` directory is checkpointed
-/// independently (every `depth == 1` directory is always eligible).
-const DEPTH2_CHECKPOINT_THRESHOLD: usize = 512;
-
-fn should_checkpoint_dir(depth: usize, built: &BuiltNode) -> bool {
-    match depth {
-        1 => true,
-        2 => subtree_has_at_least(built, DEPTH2_CHECKPOINT_THRESHOLD),
-        _ => false,
-    }
-}
-
-fn subtree_has_at_least(root: &BuiltNode, threshold: usize) -> bool {
-    let mut count = 0usize;
-    let mut stack: Vec<&BuiltNode> = vec![root];
-    while let Some(node) = stack.pop() {
-        count = count.saturating_add(node.leaves.len());
-        if count >= threshold {
-            return true;
-        }
-        for child in &node.children {
-            match child {
-                BuiltChild::Leaf(_) => {
-                    count += 1;
-                }
-                BuiltChild::Dir(dir) => {
-                    count += 1;
-                    stack.push(dir);
-                }
-                BuiltChild::Grafted(grafted) => {
-                    count = count.saturating_add(grafted.arena.len());
-                }
-            }
-            if count >= threshold {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn append_leaves_to_arena(
-    arena: &mut TreeArena,
-    parent_id: NodeId,
-    leaves: &LeafSlab,
-) {
-    let count = leaves.len();
-    if count == 0 {
-        return;
-    }
-    let first_child_node_idx = arena.len();
-    let mut start = 0usize;
-    for i in 0..count {
-        let end = leaves.name_ends[i] as usize;
-        let name =
-            std::str::from_utf8(&leaves.names[start..end]).unwrap_or_default();
-        start = end;
-        let (kind, hidden, lossy) = LeafSlab::unpack_meta(leaves.meta[i]);
-        let mut flags = NodeFlags::new(kind);
-        flags.set(NodeFlags::HIDDEN, hidden);
-        flags.set(NodeFlags::LOSSY_NAME, lossy);
-        arena.add_child_raw(
-            parent_id,
-            name,
-            kind,
-            leaves.allocated[i],
-            leaves.apparent[i],
-            leaves.modified[i],
-            flags,
-        );
-    }
-    for &(leaf_idx, dev, ino) in &leaves.hardlinks {
-        if let Some(id) =
-            NodeId::from_index(first_child_node_idx + leaf_idx as usize)
-        {
-            arena.record_hardlink(id, dev, ino);
-        }
-    }
-}
-
-fn estimate_built_capacity(root: &BuiltNode) -> (usize, usize) {
-    let mut nodes = 1usize;
-    let mut bytes = root.name.len();
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        nodes += dir.leaves.len();
-        bytes += dir.leaves.names.len();
-        for child in &dir.children {
-            match child {
-                BuiltChild::Leaf(leaf) => {
-                    nodes += 1;
-                    bytes += leaf.name.len();
-                }
-                BuiltChild::Dir(sub) => {
-                    nodes += 1;
-                    bytes += sub.name.len();
-                    stack.push(sub);
-                }
-                BuiltChild::Grafted(g) => {
-                    nodes += g.arena.len();
-                    bytes += g.arena.strings().byte_len() + g.name.len();
-                }
-            }
-        }
-    }
-    (nodes, bytes)
-}
-
-/// Convert the completed parallel tree into a flat [`TreeArena`] in one
-/// iterative pass with exact pre-sized backing arrays and zero hash-table build.
-fn materialize_arena(
-    root_path: PathBuf,
-    root: BuiltNode,
-    scanned_at: u64,
-) -> TreeArena {
-    let (expected_nodes, expected_bytes) = estimate_built_capacity(&root);
-    let mut arena = TreeArena::with_exact_capacity(
-        root_path,
-        &root.name,
-        expected_nodes,
-        expected_bytes,
-    );
-    let root_id = arena.root();
-    {
-        let r = arena.node_mut(root_id);
-        r.modified = root.modified;
-        r.flags.set(NodeFlags::READ_ERROR, root.read_error);
-        r.flags.set(NodeFlags::HIDDEN, root.hidden);
-        r.flags.set(NodeFlags::LOSSY_NAME, root.lossy_name);
-        r.set_status(SubtreeStatus::Fresh { scanned_at });
-    }
-    append_leaves_to_arena(&mut arena, root_id, &root.leaves);
-
-    let mut stack: Vec<(NodeId, Vec<BuiltChild>)> =
-        vec![(root_id, root.children)];
-
-    while let Some((parent_id, children)) = stack.pop() {
-        for child in children {
-            match child {
-                BuiltChild::Leaf(leaf) => {
-                    let mut flags = NodeFlags::new(leaf.kind);
-                    flags.set(NodeFlags::HIDDEN, leaf.hidden);
-                    flags.set(NodeFlags::LOSSY_NAME, leaf.lossy_name);
-                    let id = arena.add_child(
-                        parent_id,
-                        &leaf.name,
-                        leaf.kind,
-                        leaf.allocated_bytes,
-                        leaf.apparent_bytes,
-                        leaf.modified,
-                        flags,
-                    );
-                    if let Some(link) = leaf.hardlink {
-                        let (dev, ino) = *link;
-                        arena.record_hardlink(id, dev, ino);
-                    }
-                }
-                BuiltChild::Dir(dir) => {
-                    let dir = *dir;
-                    let mut flags = NodeFlags::new(NodeKind::Directory);
-                    flags.set(NodeFlags::READ_ERROR, dir.read_error);
-                    flags.set(NodeFlags::HIDDEN, dir.hidden);
-                    flags.set(NodeFlags::LOSSY_NAME, dir.lossy_name);
-                    let id = arena.add_child_raw(
-                        parent_id,
-                        &dir.name,
-                        NodeKind::Directory,
-                        0,
-                        0,
-                        dir.modified,
-                        flags,
-                    );
-                    arena
-                        .node_mut(id)
-                        .set_status(SubtreeStatus::Fresh { scanned_at });
-                    append_leaves_to_arena(&mut arena, id, &dir.leaves);
-                    if !dir.children.is_empty() {
-                        stack.push((id, dir.children));
-                    }
-                }
-                BuiltChild::Grafted(grafted) => {
-                    let GraftedChild {
-                        name,
-                        arena: sub_arena,
-                        hidden,
-                        lossy_name,
-                    } = *grafted;
-                    let grafted_id =
-                        arena.graft_subtree(parent_id, &sub_arena, Some(&name));
-                    let node = arena.node_mut(grafted_id);
-                    node.flags.set(NodeFlags::HIDDEN, hidden);
-                    node.flags.set(NodeFlags::LOSSY_NAME, lossy_name);
-                }
-            }
-        }
-    }
-
-    arena.finish_building();
-    arena
 }
 
 /// Simple map-backed [`SkipOracle`] combining fresh DB shards, stale DB
@@ -2442,20 +2297,18 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::WalkUnscannedRoot]));
 
         let newer = Arc::new(PendingDir::new(
-            "newer".into(),
+            NodeId::dir(1),
             PathBuf::from("/newer"),
             None,
             1,
-            0,
             false,
             false,
         ));
         let older = Arc::new(PendingDir::new(
-            "older".into(),
+            NodeId::dir(2),
             PathBuf::from("/older"),
             None,
             1,
-            0,
             false,
             false,
         ));
@@ -2470,16 +2323,18 @@ mod tests {
         let [Effect::WalkStaleBatch(batch)] = effects.as_slice() else {
             panic!("expected WalkStaleBatch");
         };
-        let names: Vec<&str> = batch.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = batch
+            .iter()
+            .map(|d| d.path.file_name().unwrap().to_str().unwrap())
+            .collect();
         assert_eq!(names, ["older", "newer"]);
 
         // Cancellation terminates immediately even if more stale dirs remain.
         let extra = Arc::new(PendingDir::new(
-            "extra".into(),
+            NodeId::dir(3),
             PathBuf::from("/extra"),
             None,
             1,
-            0,
             false,
             false,
         ));
@@ -2584,11 +2439,62 @@ mod tests {
     }
 
     #[test]
-    fn built_child_stays_compact() {
+    fn raw_leaf_stays_compact() {
+        // Transient per-dir staging struct: String (24) + allocated/apparent/
+        // modified (24) + flags (4) + Option<(u64, u64)> (24) = 80 bytes.
         assert!(
-            std::mem::size_of::<BuiltChild>() <= 64,
-            "BuiltChild is paid per scanned file and grew to {} bytes",
-            std::mem::size_of::<BuiltChild>()
+            size_of::<RawLeaf>() <= 80,
+            "RawLeaf grew to {} bytes",
+            size_of::<RawLeaf>()
+        );
+    }
+
+    #[test]
+    fn complete_one_skips_redundant_checkpoint_when_parent_completes_next() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("single-branch");
+        let d1 = root.join("only_dir");
+        fs::create_dir_all(&d1).expect("mkdir");
+        fs::write(d1.join("a.bin"), vec![1u8; 64]).expect("write");
+
+        let checkpoints: Arc<Mutex<Vec<(PathBuf, usize)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cp_clone = Arc::clone(&checkpoints);
+        let on_dir_complete: DirCompleteHook =
+            Arc::new(move |path, depth, _| {
+                cp_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((path, depth));
+            });
+
+        let options = ScanOptions {
+            threads: Some(1),
+            ..ScanOptions::default()
+        };
+        let outcome = walk_parallel(
+            &root,
+            WalkConfig {
+                options: &options,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(WalkProgress::default()),
+                pause_gate: None,
+                skip_oracle: None,
+                on_dir_start: None,
+                on_dir_tally: None,
+                on_dir_complete: Some(on_dir_complete),
+            },
+        )
+        .expect("walk");
+
+        assert_eq!(outcome.stats.files, 1);
+        let emitted = checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            emitted.is_empty(),
+            "sole depth-1 child completing right before root finishes must not trigger redundant subtree extraction: {emitted:?}"
         );
     }
 }

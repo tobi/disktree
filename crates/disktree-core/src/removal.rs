@@ -1740,15 +1740,16 @@ mod tests {
             ..crate::scan::ScanOptions::default()
         };
         let tree = crate::scan::scan(scan_root, options).expect("scan");
+        let root_node = tree.root();
         for name in ["one", "two", "original"] {
             assert!(
-                tree.children.iter().any(|child| &*child.name == name),
+                root_node.children().any(|child| child.name() == name),
                 "{name}"
             );
         }
-        assert!(!tree.children.iter().any(|child| &*child.name == "alias"));
-        assert_eq!(tree.files, 3);
-        assert_eq!(tree.bytes, 12);
+        assert!(!root_node.children().any(|child| child.name() == "alias"));
+        assert_eq!(root_node.files(), 3);
+        assert_eq!(root_node.bytes(), 12);
         assert!(
             std::process::Command::new("mount")
                 .args([
@@ -1765,15 +1766,14 @@ mod tests {
             .expect("unique");
         let tree = crate::scan::scan(scan_root, options).expect("rescan");
         let alias = tree
-            .children
-            .iter()
-            .find(|child| &*child.name == "alias")
+            .root()
+            .children()
+            .find(|child| child.name() == "alias")
             .expect("alias retained");
         assert!(
             alias
-                .children
-                .iter()
-                .any(|child| &*child.name == "nested" && child.files == 1)
+                .children()
+                .any(|child| child.name() == "nested" && child.files() == 1)
         );
     }
 
@@ -1905,7 +1905,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Not on macOS: APFS and HFS+ refuse a name that is not valid UTF-8
+    // (`EILSEQ`), so the lossy entry this guards against cannot exist there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_name_cannot_remove_literal_replacement_sibling() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -1928,14 +1930,14 @@ mod tests {
             },
         )
         .expect("scan lossy names");
-        let index = scanned
-            .children
-            .iter()
-            .position(|child| child.name.as_ref() == "ambiguous-\u{fffd}-name")
+        let root = scanned.root();
+        let index = root
+            .children()
+            .position(|child| child.name() == "ambiguous-\u{fffd}-name")
             .expect("scanned ambiguous name");
         let scanned_path = crate::tree::path_of(
             temp.path(),
-            &scanned,
+            root,
             &[index],
             crate::path_style::PathStyle::Native,
         );
@@ -1960,7 +1962,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Not on macOS: APFS and HFS+ refuse a name that is not valid UTF-8
+    // (`EILSEQ`), so the lossy entry this guards against cannot exist there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn scanned_lossy_directory_cannot_remove_literal_replacement_child() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -1989,24 +1993,25 @@ mod tests {
         .expect("scan lossy directories");
         // Distinct apparent child sizes identify the raw directory despite
         // the duplicate display names, without assuming scan order.
-        let dir_index = scanned
-            .children
-            .iter()
+        let root = scanned.root();
+        let dir_index = root
+            .children()
             .position(|dir| {
-                dir.name.as_ref() == "ambiguous-\u{fffd}-dir"
-                    && dir.children.iter().any(|child| {
-                        child.name.as_ref() == "witness.bin" && child.bytes == 9
+                dir.name() == "ambiguous-\u{fffd}-dir"
+                    && dir.children().any(|child| {
+                        child.name() == "witness.bin" && child.bytes() == 9
                     })
             })
             .expect("scanned raw directory");
-        let child_index = scanned.children[dir_index]
-            .children
-            .iter()
-            .position(|child| child.name.as_ref() == "witness.bin")
+        let child_index = root
+            .child(dir_index)
+            .unwrap()
+            .children()
+            .position(|child| child.name() == "witness.bin")
             .expect("scanned raw child");
         let scanned_path = crate::tree::path_of(
             temp.path(),
-            &scanned,
+            root,
             &[dir_index, child_index],
             crate::path_style::PathStyle::Native,
         );
@@ -2052,21 +2057,21 @@ mod tests {
             },
         )
         .expect("scan Unicode name");
-        let index = scanned
-            .children
-            .iter()
-            .position(|child| child.name.as_ref() == "café")
+        let root = scanned.root();
+        let index = root
+            .children()
+            .position(|child| child.name() == "café")
             .expect("scanned Unicode entry");
         let scanned_path = crate::tree::path_of(
             temp.path(),
-            &scanned,
+            root,
             &[index],
             crate::path_style::PathStyle::Native,
         );
         assert_eq!(scanned_path, marked);
 
         let plan = plan(
-            &[target(&scanned_path, scanned.children[index].bytes)],
+            &[target(&scanned_path, root.child(index).unwrap().bytes())],
             temp.path(),
         );
         assert!(plan.blocked.is_empty());

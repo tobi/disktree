@@ -17,7 +17,7 @@ use crate::scan::ScanOptions;
 #[cfg(not(unix))]
 use crate::scan::scan;
 use crate::space::{SpaceInfo, space_info, volume_root_for};
-use crate::tree::{Node, NodeKind, aggregate};
+use crate::tree::{Metric, NodeKind, Tree};
 use std::time::Instant;
 
 const VERSION: u32 = 1;
@@ -225,7 +225,7 @@ pub struct Header {
 #[derive(Debug)]
 pub struct Snapshot {
     pub header: Header,
-    pub tree: Node,
+    pub tree: Tree,
 }
 
 /// Depth-bounded subtree expansion streamed back over a full-duplex
@@ -234,7 +234,7 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub struct SubtreePatch {
     pub path: PathBuf,
-    pub tree: Node,
+    pub tree: Tree,
 }
 
 // Children are already on the receiver's stack; counts preserve empty dirs
@@ -681,12 +681,14 @@ pub fn write_arena(
     }
 
     // Iterative postorder traversal so arbitrarily deep trees never blow the
-    // helper thread stack.
+    // helper thread stack. Only direct subdirectories along the active DFS path
+    // are buffered per frame; leaves stream directly from the packed block.
     struct Frame {
         id: NodeId,
         depth: usize,
         emitted_children: usize,
-        next_child: Option<NodeId>,
+        child_dirs: Vec<NodeId>,
+        next_dir: usize,
     }
 
     let mut hardlinks: FxHashMap<NodeId, (u64, u64)> = FxHashMap::default();
@@ -703,48 +705,27 @@ pub fn write_arena(
         id: root_id,
         depth: 0,
         emitted_children: 0,
-        next_child: arena.node(root_id).first_child,
+        child_dirs: arena.child_dirs(root_id).collect(),
+        next_dir: 0,
     }];
 
     while let Some(top) = frames.last_mut() {
-        let Some(child_id) = top.next_child else {
-            let done = frames.pop().expect("checked non-empty");
-            let an = arena.node(done.id);
-            let wire_name = if done.depth == 0 {
-                "root".to_owned()
-            } else {
-                arena.name(done.id).to_owned()
-            };
-            let record = Record(
-                wire_name,
-                0,
-                0,
-                0,
-                an.modified,
-                an.read_error(),
-                done.emitted_children,
-            );
-            send(out, &record)?;
-            continue;
-        };
-
-        let child = arena.node(child_id);
-        top.next_child = child.next_sibling;
-
-        if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
-            continue;
-        }
-        let name = arena.name(child_id);
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains(['/', '\0'])
-        {
-            continue;
-        }
-
-        let child_depth = top.depth + 1;
-        if child.kind() == ScannerKind::Directory {
+        if top.next_dir < top.child_dirs.len() {
+            let child_id = top.child_dirs[top.next_dir];
+            top.next_dir += 1;
+            let child = arena.node(child_id);
+            if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
+                continue;
+            }
+            let name = arena.name(child_id);
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\0'])
+            {
+                continue;
+            }
+            let child_depth = top.depth + 1;
             if options.max_depth.is_some_and(|limit| child_depth > limit) {
                 continue;
             }
@@ -753,60 +734,91 @@ pub fn write_arena(
                 id: child_id,
                 depth: child_depth,
                 emitted_children: 0,
-                next_child: child.first_child,
+                child_dirs: arena.child_dirs(child_id).collect(),
+                next_dir: 0,
             });
             continue;
         }
 
-        top.emitted_children += 1;
-        let kind_code = match child.kind() {
-            ScannerKind::Directory => 0,
-            ScannerKind::File => 1,
-            ScannerKind::Symlink => 2,
-            ScannerKind::Other => 3,
-        };
-        let mut bytes = if options.apparent_size {
-            child.apparent_bytes
-        } else {
-            child.allocated_bytes
-        };
-        let link = hardlinks.get(&child_id).copied();
-        if let Some(id) = link
-            && options.dedup_hardlinks
-            && kind_code == 1
-        {
-            if client_dedup {
-                let record = Record(
-                    name.to_owned(),
-                    kind_code,
-                    bytes,
-                    1,
-                    child.modified,
-                    child.read_error(),
-                    0,
-                );
-                send(
-                    out,
-                    &LinkRecord {
-                        entry: &record,
-                        link: id,
-                    },
-                )?;
+        let mut done = frames.pop().expect("checked non-empty");
+        for (child_id, child, name) in arena.direct_leaves(done.id) {
+            if !options.include_hidden && child.flags.has(NodeFlags::HIDDEN) {
                 continue;
             }
-            if bytes > 0 && !seen_links.insert(id) {
-                bytes = 0;
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\0'])
+            {
+                continue;
             }
+            done.emitted_children += 1;
+            let kind_code = match child.kind() {
+                ScannerKind::Directory => 0,
+                ScannerKind::File => 1,
+                ScannerKind::Symlink => 2,
+                ScannerKind::Other => 3,
+            };
+            let mut bytes = if options.apparent_size {
+                child.apparent_bytes
+            } else {
+                child.allocated_bytes
+            };
+            let link = hardlinks.get(&child_id).copied();
+            if let Some(id) = link
+                && options.dedup_hardlinks
+                && kind_code == 1
+            {
+                if client_dedup {
+                    let record = Record(
+                        name.to_owned(),
+                        kind_code,
+                        bytes,
+                        1,
+                        child.modified,
+                        child.read_error(),
+                        0,
+                    );
+                    send(
+                        out,
+                        &LinkRecord {
+                            entry: &record,
+                            link: id,
+                        },
+                    )?;
+                    continue;
+                }
+                if bytes > 0 && !seen_links.insert(id) {
+                    bytes = 0;
+                }
+            }
+            let files = if kind_code == 1 { child.files } else { 0 };
+            let record = Record(
+                name.to_owned(),
+                kind_code,
+                bytes,
+                files,
+                child.modified,
+                child.read_error(),
+                0,
+            );
+            send(out, &record)?;
         }
-        let files = u64::from(kind_code == 1);
+
+        let an = arena.node(done.id);
+        let wire_name = if done.depth == 0 {
+            "root".to_owned()
+        } else {
+            arena.name(done.id).to_owned()
+        };
         let record = Record(
-            name.to_owned(),
-            kind_code,
-            bytes,
-            files,
-            child.modified,
-            child.read_error(),
+            wire_name,
             0,
+            0,
+            0,
+            an.modified,
+            an.read_error(),
+            done.emitted_children,
         );
         send(out, &record)?;
     }
@@ -865,7 +877,7 @@ fn serve_request_with_progress(
         live_tree,
     )?;
     #[cfg(not(unix))]
-    write_node(out, &scan(&root, request.options)?)?;
+    write_node(out, scan(&root, request.options)?.root())?;
     // An explicit terminator distinguishes a complete scan from a severed SSH
     // connection after any otherwise valid prefix of the postorder stream.
     send(out, &"done")?;
@@ -873,11 +885,14 @@ fn serve_request_with_progress(
 }
 
 #[cfg(not(unix))]
-fn write_node(out: &mut impl Write, node: &Node) -> io::Result<()> {
-    for child in &node.children {
+fn write_node(
+    out: &mut impl Write,
+    node: crate::tree::Node<'_>,
+) -> io::Result<()> {
+    for child in node.children() {
         write_node(out, child)?;
     }
-    let kind = match node.kind {
+    let kind = match node.kind() {
         NodeKind::Directory => 0,
         NodeKind::File => 1,
         NodeKind::Symlink => 2,
@@ -886,19 +901,233 @@ fn write_node(out: &mut impl Write, node: &Node) -> io::Result<()> {
     send(
         out,
         &Record(
-            if node.name.contains('/') {
+            if node.name().contains('/') {
                 "root".into()
             } else {
-                node.name.to_string()
+                node.name().to_owned()
             },
             kind,
             node.own_bytes(),
             node.own_files(),
-            node.modified,
-            node.read_error,
-            node.children.len(),
+            node.modified(),
+            node.read_error(),
+            node.child_count(),
         ),
     )
+}
+
+#[derive(Clone, Copy)]
+enum PostorderItem {
+    Dir(disktree_scanner::NodeId),
+    Leaf(u32),
+}
+
+#[derive(Clone, Copy)]
+struct StagedLeaf {
+    name_start: u32,
+    name_len: u32,
+    bytes: u64,
+    modified: i64,
+    flags: disktree_scanner::NodeFlags,
+    /// `u32::MAX` means default (`1` for files, `0` otherwise); otherwise an
+    /// index into `PostorderBuilder::staged_file_overrides`.
+    file_override: u32,
+}
+
+struct PostorderBuilder {
+    arena: disktree_scanner::TreeArena,
+    stack: Vec<PostorderItem>,
+    staged_leaves: Vec<StagedLeaf>,
+    staged_names: String,
+    staged_file_overrides: Vec<u64>,
+    dir_leaf_indices: Vec<u32>,
+    scratch: Vec<u8>,
+}
+
+impl PostorderBuilder {
+    fn new(root_path: PathBuf) -> Self {
+        Self {
+            arena: disktree_scanner::TreeArena::new(root_path, ""),
+            stack: Vec::new(),
+            staged_leaves: Vec::new(),
+            staged_names: String::new(),
+            staged_file_overrides: Vec::new(),
+            dir_leaf_indices: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the 7 wire fields of a streamed post-order tree record"
+    )]
+    fn push_record(
+        &mut self,
+        name: &str,
+        kind: NodeKind,
+        bytes: u64,
+        files: u64,
+        modified: i64,
+        read_error: bool,
+        count: usize,
+    ) -> io::Result<()> {
+        use disktree_scanner::{NodeFlags, NodeId, RawLeafRef};
+
+        if !kind.is_dir() {
+            if count != 0 {
+                return Err(io::Error::other("remote leaf has children"));
+            }
+            let scanner_kind = kind.to_scanner();
+            let mut flags = NodeFlags::new(scanner_kind);
+            flags.set(NodeFlags::READ_ERROR, read_error);
+            flags.set(NodeFlags::HIDDEN, name.starts_with('.'));
+            let default_files =
+                u64::from(scanner_kind == disktree_scanner::NodeKind::File);
+            let file_override = if files == default_files {
+                u32::MAX
+            } else {
+                let idx = u32::try_from(self.staged_file_overrides.len())
+                    .map_err(|_| {
+                        io::Error::other("too many remote leaf overrides")
+                    })?;
+                self.staged_file_overrides.push(files);
+                idx
+            };
+            let name_start =
+                u32::try_from(self.staged_names.len()).map_err(|_| {
+                    io::Error::other("remote directory leaf names exceed 4 GiB")
+                })?;
+            let _name_end = self
+                .staged_names
+                .len()
+                .checked_add(name.len())
+                .and_then(|end| u32::try_from(end).ok())
+                .ok_or_else(|| {
+                    io::Error::other("remote directory leaf names exceed 4 GiB")
+                })?;
+            let name_len = u32::try_from(name.len())
+                .map_err(|_| io::Error::other("remote leaf name too long"))?;
+            self.staged_names.push_str(name);
+            let staged_idx =
+                u32::try_from(self.staged_leaves.len()).map_err(|_| {
+                    io::Error::other("too many pending remote leaves")
+                })?;
+            self.staged_leaves.push(StagedLeaf {
+                name_start,
+                name_len,
+                bytes,
+                modified,
+                flags,
+                file_override,
+            });
+            self.stack.push(PostorderItem::Leaf(staged_idx));
+            return Ok(());
+        }
+
+        let mut flags = NodeFlags::new(disktree_scanner::NodeKind::Directory);
+        flags.set(NodeFlags::READ_ERROR, read_error);
+        flags.set(NodeFlags::HIDDEN, name.starts_with('.'));
+        let dir_id = self.arena.add_detached_dir(name, modified, flags, 0);
+
+        let start = self.stack.len() - count;
+        self.dir_leaf_indices.clear();
+        let mut min_staged_leaf = None::<usize>;
+        for item in self.stack.drain(start..) {
+            match item {
+                PostorderItem::Dir(child_id) => {
+                    self.arena.attach_child_dir(dir_id, child_id);
+                }
+                PostorderItem::Leaf(idx) => {
+                    let idx_usize = idx as usize;
+                    min_staged_leaf = Some(
+                        min_staged_leaf.map_or(idx_usize, |m| m.min(idx_usize)),
+                    );
+                    self.dir_leaf_indices.push(idx);
+                }
+            }
+        }
+        if !self.dir_leaf_indices.is_empty() {
+            let leaves = &self.staged_leaves;
+            let names = &self.staged_names;
+            self.dir_leaf_indices.sort_unstable_by(|&a, &b| {
+                let la = &leaves[a as usize];
+                let lb = &leaves[b as usize];
+                let na = &names[la.name_start as usize
+                    ..la.name_start as usize + la.name_len as usize];
+                let nb = &names[lb.name_start as usize
+                    ..lb.name_start as usize + lb.name_len as usize];
+                lb.bytes.cmp(&la.bytes).then_with(|| na.cmp(nb))
+            });
+            let iter = self.dir_leaf_indices.iter().map(|&idx| {
+                let l = &leaves[idx as usize];
+                let leaf_name = &names[l.name_start as usize
+                    ..l.name_start as usize + l.name_len as usize];
+                RawLeafRef {
+                    name: leaf_name,
+                    allocated_bytes: l.bytes,
+                    apparent_bytes: l.bytes,
+                    modified: l.modified,
+                    flags: l.flags,
+                    hardlink: None,
+                }
+            });
+            self.arena.commit_dir_leaves_ref(
+                dir_id,
+                iter,
+                Some(disktree_scanner::Metric::Bytes),
+                &mut self.scratch,
+            );
+            let dir_idx = dir_id.dir_index();
+            for (leaf_pos, &staged_idx) in
+                self.dir_leaf_indices.iter().enumerate()
+            {
+                let ov = self.staged_leaves[staged_idx as usize].file_override;
+                if ov != u32::MAX {
+                    self.arena.set_leaf_files(
+                        NodeId::leaf(dir_idx, leaf_pos as u32),
+                        self.staged_file_overrides[ov as usize],
+                    );
+                }
+            }
+            self.dir_leaf_indices.clear();
+            // Postorder guarantees all staged leaves from this directory sit at
+            // the tail of `staged_leaves` / `staged_names` once all sibling
+            // directories in this batch have already consumed theirs.
+            if let Some(min_idx) = min_staged_leaf {
+                let name_cut = self.staged_leaves[min_idx].name_start as usize;
+                self.staged_leaves.truncate(min_idx);
+                self.staged_names.truncate(name_cut);
+                if self.staged_leaves.is_empty() {
+                    self.staged_file_overrides.clear();
+                }
+            }
+        }
+        self.stack.push(PostorderItem::Dir(dir_id));
+        Ok(())
+    }
+
+    fn finish(mut self, metric: Metric, err_msg: &str) -> io::Result<Tree> {
+        if self.stack.len() != 1 {
+            return Err(io::Error::other(err_msg));
+        }
+        let Some(PostorderItem::Dir(root_id)) = self.stack.pop() else {
+            return Err(io::Error::other(err_msg));
+        };
+        drop(self.stack);
+        drop(self.staged_leaves);
+        drop(self.staged_names);
+        drop(self.staged_file_overrides);
+        drop(self.dir_leaf_indices);
+        drop(self.scratch);
+        self.arena.finish_building_from(root_id);
+        Ok(Tree::from_arena(
+            Arc::new(self.arena),
+            false,
+            true,
+            true,
+            metric,
+        ))
+    }
 }
 
 pub fn read_snapshot(input: &mut impl BufRead) -> io::Result<Snapshot> {
@@ -928,7 +1157,7 @@ fn read_snapshot_with_progress(
     };
     *shared.lock().expect("remote progress lock") = progress.clone();
     let mut published = Instant::now();
-    let mut stack = Vec::<Node>::new();
+    let mut builder = PostorderBuilder::new(header.root.clone());
     let mut line = String::new();
     let mut seen = crate::tree::Seen::new();
     let mut preview = crate::scan_preview::Builder::default();
@@ -1012,14 +1241,12 @@ fn read_snapshot_with_progress(
                 break;
             }
             if marker == "stale" || marker == "partial" {
-                if stack.len() != 1 {
-                    return Err(io::Error::other(
-                        "incomplete remote stale tree",
-                    ));
-                }
-                let mut stale_tree = stack.pop().expect("one root checked");
-                aggregate(&mut stale_tree, crate::tree::Metric::Bytes);
-                crate::classify::classify(&mut stale_tree);
+                let stale_builder = std::mem::replace(
+                    &mut builder,
+                    PostorderBuilder::new(header.root.clone()),
+                );
+                let stale_tree = stale_builder
+                    .finish(Metric::Bytes, "incomplete remote stale tree")?;
                 progress.stale_snapshot = Some(Arc::new(Snapshot {
                     header: header.clone(),
                     tree: stale_tree,
@@ -1050,11 +1277,11 @@ fn read_snapshot_with_progress(
                 "remote name cannot be represented safely: {name:?}"
             )));
         }
-        if count > stack.len() {
+        if count > builder.stack.len() {
             return Err(io::Error::other(format!(
                 "incomplete remote directory {name:?}: \
                  expected {count} children, received {}",
-                stack.len(),
+                builder.stack.len(),
             )));
         }
         let kind = match kind {
@@ -1064,22 +1291,9 @@ fn read_snapshot_with_progress(
             3 => NodeKind::Other,
             _ => return Err(io::Error::other("invalid remote node kind")),
         };
-        if !kind.is_dir() && count != 0 {
-            return Err(io::Error::other("remote leaf has children"));
-        }
-        // The final root often owns every stacked node. Transfer that
-        // allocation instead of briefly duplicating a wide tree's storage.
-        let children = if count == stack.len() {
-            std::mem::take(&mut stack)
-        } else {
-            stack.split_off(stack.len() - count)
-        };
-        let mut node = Node::entry(name, kind, bytes);
-        node.files = files;
-        node.modified = modified;
-        node.read_error = read_error;
-        node.children = children;
-        stack.push(node);
+        builder.push_record(
+            &name, kind, bytes, files, modified, read_error, count,
+        )?;
         let mut preview_changed = false;
         if !ancestors.is_empty() {
             if kind.is_dir() {
@@ -1118,12 +1332,7 @@ fn read_snapshot_with_progress(
     progress.stage = Stage::Finalizing;
     progress.updated = Some(Instant::now());
     *shared.lock().expect("remote progress lock") = progress;
-    if stack.len() != 1 {
-        return Err(io::Error::other("incomplete remote tree"));
-    }
-    let mut tree = stack.pop().expect("one root checked above");
-    aggregate(&mut tree, crate::tree::Metric::Bytes);
-    crate::classify::classify(&mut tree);
+    let tree = builder.finish(Metric::Bytes, "incomplete remote tree")?;
     Ok(Snapshot { header, tree })
 }
 
@@ -1132,7 +1341,7 @@ fn read_snapshot_with_progress(
 /// on clean EOF.
 pub fn read_subtree_patch(
     input: &mut impl BufRead,
-    metric: crate::tree::Metric,
+    metric: Metric,
 ) -> io::Result<Option<SubtreePatch>> {
     let mut line = String::new();
     let target_path = loop {
@@ -1153,7 +1362,7 @@ pub fn read_subtree_patch(
         }
     };
 
-    let mut stack = Vec::<Node>::new();
+    let mut builder = PostorderBuilder::new(target_path.clone());
     let seen = crate::tree::Seen::new();
     loop {
         receive_line(input, &mut line)?;
@@ -1187,7 +1396,7 @@ pub fn read_subtree_patch(
             || name == "."
             || name == ".."
             || name.contains(['/', '\0'])
-            || count > stack.len()
+            || count > builder.stack.len()
         {
             return Err(io::Error::other("invalid remote subtree record"));
         }
@@ -1198,24 +1407,11 @@ pub fn read_subtree_patch(
             3 => NodeKind::Other,
             _ => return Err(io::Error::other("invalid remote node kind")),
         };
-        let children = if count == stack.len() {
-            std::mem::take(&mut stack)
-        } else {
-            stack.split_off(stack.len() - count)
-        };
-        let mut node = Node::entry(name, kind, bytes);
-        node.files = files;
-        node.modified = modified;
-        node.read_error = read_error;
-        node.children = children;
-        stack.push(node);
+        builder.push_record(
+            &name, kind, bytes, files, modified, read_error, count,
+        )?;
     }
-    if stack.len() != 1 {
-        return Err(io::Error::other("incomplete remote subtree patch"));
-    }
-    let mut tree = stack.pop().expect("one root checked above");
-    aggregate(&mut tree, metric);
-    crate::classify::classify(&mut tree);
+    let tree = builder.finish(metric, "incomplete remote subtree patch")?;
     Ok(Some(SubtreePatch {
         path: target_path,
         tree,
@@ -1441,8 +1637,8 @@ impl RemoteScan {
             move |input, progress| {
                 let mut snapshot =
                     read_snapshot_with_progress(input, progress)?;
-                if metric != crate::tree::Metric::Bytes {
-                    aggregate(&mut snapshot.tree, metric);
+                if metric != Metric::Bytes {
+                    snapshot.tree.re_rank(metric);
                 }
                 Ok(snapshot)
             },
@@ -1919,8 +2115,8 @@ mod tests {
         let handle =
             RemoteScan::spawn_command(command, "fixture", &request).unwrap();
         let snapshot = wait(&handle).unwrap();
-        assert_eq!(snapshot.tree.bytes, 5);
-        assert_eq!(snapshot.tree.files, 1);
+        assert_eq!(snapshot.tree.root().bytes(), 5);
+        assert_eq!(snapshot.tree.root().files(), 1);
         assert_eq!(std::fs::read(dir.path().join("keep")).unwrap(), b"hello");
     }
 
@@ -2015,8 +2211,8 @@ mod tests {
             )
             .unwrap();
             let snapshot = wait(&handle).unwrap();
-            assert_eq!(snapshot.tree.bytes, 10);
-            assert_eq!(snapshot.tree.files, 2);
+            assert_eq!(snapshot.tree.root().bytes(), 10);
+            assert_eq!(snapshot.tree.root().files(), 2);
             assert_eq!(handle.progress().files, 2);
             assert!(snapshot.header.identity.is_some());
             assert_eq!(std::fs::read(&cached).unwrap(), bytes);
@@ -2095,15 +2291,16 @@ mod tests {
         .unwrap();
         let snapshot =
             wait_for(&scan, std::time::Duration::from_mins(3)).unwrap();
-        assert!(snapshot.tree.is_dir());
+        let root_node = snapshot.tree.root();
+        assert!(root_node.is_dir());
         assert!(snapshot.header.root.is_absolute());
         println!(
             "SSH {}: {} — {} bytes, {} files, {} directories; space: {:?}",
             host,
             snapshot.header.root.display(),
-            snapshot.tree.bytes,
-            snapshot.tree.files,
-            snapshot.tree.dirs,
+            root_node.bytes(),
+            root_node.files(),
+            root_node.dirs(),
             snapshot.header.space,
         );
     }
@@ -2136,10 +2333,10 @@ mod tests {
     fn unix_names_with_backslashes_and_colons_reach_every_client() {
         let snapshot = read_snapshot(&mut unix_stream("linux").as_slice())
             .expect("a Unix host's names are accepted");
-        assert_eq!(snapshot.tree.files, 2);
+        assert_eq!(snapshot.tree.root().files(), 2);
         let style = PathStyle::Posix;
         for name in [r"a\b", "c:d"] {
-            assert!(snapshot.tree.child_named(name).is_some());
+            assert!(snapshot.tree.root().child_named(name).is_some());
             let path = style.join(&snapshot.header.root, name);
             assert_eq!(path.to_str().unwrap(), format!("/srv/{name}"));
         }
@@ -2192,8 +2389,8 @@ mod tests {
         let mut data = Vec::new();
         serve(&mut input.as_slice(), &mut data).unwrap();
         let snapshot = read_snapshot(&mut data.as_slice()).unwrap();
-        assert_eq!(snapshot.tree.bytes, 1);
-        assert!(snapshot.tree.child_named(r"back\slash").is_some());
+        assert_eq!(snapshot.tree.root().bytes(), 1);
+        assert!(snapshot.tree.root().child_named(r"back\slash").is_some());
     }
 
     #[cfg(unix)]
@@ -2248,7 +2445,7 @@ mod tests {
         }
         output.write_all(&tail).unwrap();
         let snapshot = worker.join().unwrap().unwrap();
-        assert_eq!(snapshot.tree.bytes, 5);
+        assert_eq!(snapshot.tree.root().bytes(), 5);
         assert_eq!(shared.lock().unwrap().stage, Stage::Finalizing);
     }
 
@@ -2291,8 +2488,11 @@ mod tests {
             let snapshot =
                 read_snapshot_with_progress(&mut data.as_slice(), &shared)
                     .unwrap();
-            assert_eq!(snapshot.tree.bytes, if dedup { 10 } else { 15 });
-            assert_eq!(snapshot.tree.files, 3);
+            assert_eq!(
+                snapshot.tree.root().bytes(),
+                if dedup { 10 } else { 15 }
+            );
+            assert_eq!(snapshot.tree.root().files(), 3);
             let preview = shared.lock().unwrap().preview.clone().unwrap();
             let nested = preview
                 .entries
@@ -2303,7 +2503,7 @@ mod tests {
             assert_eq!(nested.files, 1);
             assert_eq!(
                 preview.entries.iter().map(|e| e.bytes).sum::<u64>(),
-                snapshot.tree.bytes
+                snapshot.tree.root().bytes()
             );
         }
     }
@@ -2354,8 +2554,8 @@ mod tests {
         .unwrap();
         send(&mut data, &"done").unwrap();
         let snapshot = read_snapshot(&mut data.as_slice()).unwrap();
-        assert_eq!(snapshot.tree.files, count + 1);
-        assert_eq!(snapshot.tree.bytes, count);
+        assert_eq!(snapshot.tree.root().files(), count + 1);
+        assert_eq!(snapshot.tree.root().bytes(), count);
     }
 
     // The helper runs on this machine, which must be a Unix host.
@@ -2379,9 +2579,9 @@ mod tests {
         serve(&mut input.as_slice(), &mut data).unwrap();
         assert!(!data.windows(11).any(|part| part == b"\"directory\""));
         let snapshot = read_snapshot(&mut data.as_slice()).unwrap();
-        assert_eq!(snapshot.tree.bytes, 5);
-        assert_eq!(snapshot.tree.files, 1);
-        assert!(snapshot.tree.child_named("empty").unwrap().is_dir());
+        assert_eq!(snapshot.tree.root().bytes(), 5);
+        assert_eq!(snapshot.tree.root().files(), 1);
+        assert!(snapshot.tree.root().child_named("empty").unwrap().is_dir());
         data.truncate(data.len() - 7);
         assert!(read_snapshot(&mut data.as_slice()).is_err());
         assert!(dir.path().join("a ' file").exists());
