@@ -1917,8 +1917,18 @@ mod tests {
         let db = CacheDb::open(dir.path().join("cache.redb"), 0, false)
             .expect("open db");
 
-        // Build a synthetic arena for `/fake/home/src`.
-        let mut src = TreeArena::new(PathBuf::from("/fake/home/src"), "src");
+        // Real directories, because keys are canonical paths. A path that
+        // does not exist is normalized lexically by a store but from its
+        // nearest existing ancestor by an invalidate, and on Windows that
+        // ancestor is the drive root, so a made-up `home/src` was
+        // stored under one key and invalidated under another.
+        let home = dir.path().canonicalize().expect("canonical").join("home");
+        let src_path = home.join("src");
+        let app_path = src_path.join("app");
+        std::fs::create_dir_all(&app_path).expect("mkdir");
+
+        // Build a synthetic arena for `home/src`.
+        let mut src = TreeArena::new(src_path.clone(), "src");
         let app = src.add_child(
             src.root(),
             "app",
@@ -1944,44 +1954,26 @@ mod tests {
         db.store_subtree(&HostKey::Local, &src, &opts, 1_000)
             .expect("store");
 
-        // 1. Direct fresh hit at `/fake/home/src`.
+        // 1. Direct fresh hit at `home/src`.
         let hit = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 1_100, &policy)
             .expect("load")
             .expect("hit");
         assert!(matches!(hit.freshness, Freshness::Fresh { .. }));
         assert_eq!(hit.arena.node(hit.arena.root()).allocated_bytes, 4096);
         assert_eq!(hit.arena.node(hit.arena.root()).apparent_bytes, 250);
 
-        // 2. Narrowing hit into `/fake/home/src/app` packed inside the chunk!
+        // 2. Narrowing hit into `home/src/app` packed inside the chunk!
         let narrow = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src/app"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &app_path, &opts, 1_100, &policy)
             .expect("narrow")
             .expect("narrow hit");
         assert!(matches!(narrow.freshness, Freshness::Fresh { .. }));
         assert_eq!(narrow.arena.node(narrow.arena.root()).apparent_bytes, 250);
 
-        // 3. Partial hit at ancestor `/fake/home` (grafts cached `src` child).
+        // 3. Partial hit at ancestor `home` (grafts cached `src` child).
         let partial = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &home, &opts, 1_100, &policy)
             .expect("partial")
             .expect("partial hit");
         assert!(matches!(partial.freshness, Freshness::Partial { .. }));
@@ -1992,30 +1984,18 @@ mod tests {
 
         // 4. Stale detection past 15-minute TTL (1000 + 1000 > 900s).
         let stale = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                2_000,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 2_000, &policy)
             .expect("stale")
             .expect("stale hit");
         assert!(matches!(stale.freshness, Freshness::Stale { .. }));
 
-        // 5. Targeted invalidation clears `/fake/home/src`.
+        // 5. Targeted invalidation clears `home/src`.
         let report = db
-            .invalidate(&HostKey::Local, &[PathBuf::from("/fake/home/src")])
+            .invalidate(&HostKey::Local, std::slice::from_ref(&src_path))
             .expect("invalidate");
         assert!(report.invalidated_dirs >= 1);
         let after = db
-            .load_subtree(
-                &HostKey::Local,
-                Path::new("/fake/home/src"),
-                &opts,
-                1_100,
-                &policy,
-            )
+            .load_subtree(&HostKey::Local, &src_path, &opts, 1_100, &policy)
             .expect("after");
         assert!(after.is_none());
     }
