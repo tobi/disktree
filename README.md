@@ -566,6 +566,37 @@ windowrule = float, class:^(disktree)$
 windowrule = size 1400 900, class:^(disktree)$
 ```
 
+## In the terminal
+
+![A nested treemap, selection details, and disk space in a 120-column terminal](assets/tui/120.png)
+
+Run the visual treemap with the `disktree-cli` release binary:
+
+```sh
+disktree-cli treemap                 # scan your home directory
+disktree-cli treemap ~/src           # scan a chosen directory
+disktree-cli treemap --disk          # scan the volume containing your home
+```
+
+The treemap shows an inspector at 120 columns, a
+[compact map](assets/tui/80.png) around 80, and a
+[list](assets/tui/45.png) around 45. It scans the machine where it runs,
+including in an SSH session, and follows Omarchy colours when available.
+Use `--theme dark` or `--theme light` to override the palette.
+
+Use **h/j/k/l** or the arrow keys to move, **Enter** to open a directory,
+**Backspace** to go up, and **?** for the key guide. **t** rotates Size,
+Files, and Age. **i** and **d** change hidden and apparent size views from
+the same scan. Use **V** to select a volume and **r** to scan again.
+
+**Space** marks a path and **c** opens review. From there **a** writes an
+agent prompt to stdout after restoring the terminal, and **s** saves it
+to a file. Local cleanup uses the shared removal guards and asks for
+confirmation before permanent deletion.
+
+Build from source with `cargo build --release --locked -p disktree-cli`.
+On macOS, give the terminal Full Disk Access to scan protected folders.
+
 ## Develop
 
 ```sh
@@ -585,6 +616,7 @@ gone while their neighbours are not.
 | path | what lives there |
 | --- | --- |
 | `crates/disktree-core` | scanning, the tree, the squarified layout, free space and removal — no UI |
+| `crates/disktree-cli/src/treemap` | terminal treemap, navigation, themes, and review |
 | `crates/disktree-app/src/state.rs` | every action the interface can take, and the key map |
 | `crates/disktree-app/src/views.rs` | the screens |
 | `crates/disktree-app/src/treemap_view.rs` | painting the mosaic and its labels |

@@ -1628,12 +1628,17 @@ dependencies = [
  "crossterm",
  "disktree-core",
  "disktree-scanner",
+ "dunce",
  "ratatui",
  "rustc-hash 2.1.3",
  "rustix 1.1.4",
  "serde",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
