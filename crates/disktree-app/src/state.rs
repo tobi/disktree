@@ -6140,7 +6140,10 @@ mod tests {
     fn pending_cache_open_honours_root_changes_and_cancellation(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(gpui_omarchy::init);
+        cx.update(|cx| {
+            gpui_omarchy::init(cx);
+            gpui_omarchy::Theme::tokyo_night().apply(cx);
+        });
         let root = tempfile::tempdir().unwrap();
         let selected = root.path().join("selected");
         std::fs::create_dir(&selected).unwrap();
