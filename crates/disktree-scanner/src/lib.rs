@@ -4,6 +4,8 @@
 //! to in-memory or streaming modes.
 
 pub mod backend;
+#[cfg(any(target_os = "macos", test))]
+mod capacity;
 pub(crate) mod compact;
 pub mod db;
 pub(crate) mod leaves;

@@ -9,24 +9,59 @@ use crate::types::{FallbackReason, SpaceInfo};
 
 /// Read capacity of the volume containing `path`.
 #[cfg(not(windows))]
-pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
+pub fn raw_space_info(path: &Path) -> io::Result<SpaceInfo> {
+    #[cfg(target_os = "macos")]
+    let mount = crate::macos::capacity::probe_root(path);
+    #[cfg(target_os = "macos")]
+    let path = mount.as_deref().unwrap_or(path);
+    Ok(stat_space(path)?.0)
+}
+
+#[cfg(not(windows))]
+pub(super) fn stat_space(path: &Path) -> io::Result<(SpaceInfo, u64)> {
     let stat = rustix::fs::statvfs(path)?;
     let block = if stat.f_frsize == 0 {
         stat.f_bsize
     } else {
         stat.f_frsize
     };
-    Ok(SpaceInfo {
-        total: stat.f_blocks.saturating_mul(block),
-        free: stat.f_bfree.saturating_mul(block),
-        available: stat.f_bavail.saturating_mul(block),
-    })
+    Ok((
+        SpaceInfo {
+            important_available: None,
+            total: stat.f_blocks.saturating_mul(block),
+            free: stat.f_bfree.saturating_mul(block),
+            available: stat.f_bavail.saturating_mul(block),
+        },
+        stat.f_fsid,
+    ))
 }
 
 #[cfg(windows)]
-pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
+pub fn raw_space_info(path: &Path) -> io::Result<SpaceInfo> {
     crate::windows::space_info(path)
 }
+
+/// Read capacity for display, including a budgeted important-usage estimate.
+pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
+    capacity_info(path, true)
+}
+
+/// Set `refresh` on a background worker to allow a budgeted OS query.
+/// Cache-only callers still read current raw free blocks.
+#[cfg(target_os = "macos")]
+pub fn capacity_info(path: &Path, refresh: bool) -> io::Result<SpaceInfo> {
+    crate::macos::capacity::measure(path, refresh)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capacity_info(path: &Path, _refresh: bool) -> io::Result<SpaceInfo> {
+    raw_space_info(path)
+}
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::capacity::{
+    invalidate as invalidate_capacity, raw_checkpoint, uuid_for as volume_uuid,
+};
 
 /// Check whether `dir` (or its nearest existing ancestor) has at least
 /// `required_headroom` bytes available for cache DB storage.
@@ -38,14 +73,37 @@ pub fn check_cache_headroom(
         return Ok(());
     }
     let probe = nearest_existing_ancestor(path);
-    let Ok(info) = space_info(&probe) else {
+    let Ok(info) = raw_space_info(&probe) else {
         // If statvfs isn't available on this target, let the DB open attempt
         // determine writability.
         return Ok(());
     };
-    if info.available < required_headroom {
+    check_headroom(info, required_headroom, || {
+        if !cfg!(target_os = "macos") {
+            return info.available;
+        }
+        space_info(&probe)
+            .ok()
+            .map_or(info.available, |space| space.headline().0)
+    })
+}
+
+fn check_headroom(
+    info: SpaceInfo,
+    required_headroom: u64,
+    probe: impl FnOnce() -> u64,
+) -> Result<(), FallbackReason> {
+    // Only ask CacheDelete if the answer could change the decision.
+    let available = if info.available < required_headroom
+        && required_headroom <= info.total
+    {
+        probe()
+    } else {
+        info.available
+    };
+    if available < required_headroom {
         return Err(FallbackReason::LowDiskSpace {
-            available: info.available,
+            available,
             required: required_headroom,
         });
     }
@@ -338,6 +396,25 @@ fn unescape_octal(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headroom_between_raw_and_important_capacity_fits() {
+        let space = SpaceInfo {
+            available: 18,
+            free: 18,
+            total: 1000,
+            ..SpaceInfo::default()
+        };
+        for threshold in [19, 90] {
+            assert!(check_headroom(space, threshold, || 90).is_ok());
+        }
+        assert!(check_headroom(space, 91, || 90).is_err());
+        assert!(check_headroom(space, 18, || panic!("raw blocks fit")).is_ok());
+        assert!(
+            check_headroom(space, 1001, || panic!("larger than volume"))
+                .is_err()
+        );
+    }
 
     // Not on Windows, where a Btrfs root such as `/@home` has no drive and
     // so is not absolute, which the subvolume rule requires. Only Linux has

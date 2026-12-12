@@ -145,24 +145,28 @@ pub fn meter_row(
 /// visible rather than only stated.
 pub fn space_meter(space: SpaceInfo, reclaiming: u64, cx: &App) -> Div {
     let theme = cx.omarchy();
+    let (headline, label) = space.headline();
     let total = space.total.max(1);
     let projected = space.after_removing(reclaiming);
     let used_now = space.used() as f32 / total as f32;
     let gained = (projected.used() as f32 / total as f32).max(0.0);
     let used_now = used_now.clamp(0.0, 1.0);
     let gained = gained.clamp(0.0, used_now);
+    let solid = (space.used().saturating_sub(space.purgeable()) as f32
+        / total as f32)
+        .min(gained);
 
     let label = if reclaiming > 0 {
         format!(
-            "{} free · {} after removing {}",
-            human_bytes(space.available),
+            "{} {label} · {} free after removing {}",
+            human_bytes(headline),
             human_bytes(projected.available),
             human_bytes(reclaiming)
         )
     } else {
         format!(
-            "{} free of {}",
-            human_bytes(space.available),
+            "{} {label} of {}",
+            human_bytes(headline),
             human_bytes(space.total)
         )
     };
@@ -204,7 +208,7 @@ pub fn space_meter(space: SpaceInfo, reclaiming: u64, cx: &App) -> Div {
                         .left_0()
                         .top_0()
                         .h_full()
-                        .w(relative(gained))
+                        .w(relative(solid))
                         .bg(theme.danger.opacity(0.55)),
                 )
                 .child(

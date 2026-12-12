@@ -108,7 +108,7 @@ pub fn agent_prompt_for(
         let _ = writeln!(
             prompt,
             "\nThe volume has {} available of {}.",
-            human_bytes(space.available),
+            human_bytes(space.headline().0),
             human_bytes(space.total),
         );
     }
@@ -537,6 +537,7 @@ mod tests {
             target("/home/me/Downloads/big.iso", 4 << 30, false),
         ];
         let space = SpaceInfo {
+            important_available: None,
             total: 500 << 30,
             free: 12 << 30,
             available: 10 << 30,

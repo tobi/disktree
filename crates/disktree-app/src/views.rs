@@ -2686,12 +2686,16 @@ fn disk_section(
     // bytes come back to it; the rest is said, never added.
     let reclaiming = plan.reclaim();
     let after = space_info.after_removing(reclaiming);
+    let (headline, label) = space_info.headline();
     let highlight = palette::highlight(theme);
-    let (number, unit) =
-        widgets::split_size(&human_bytes(space_info.available));
+    let (number, unit) = widgets::split_size(&human_bytes(headline));
     let total = space_info.total.max(1) as f32;
     let used_now = (space_info.used() as f32 / total).clamp(0.0, 1.0);
     let used_after = (after.used() as f32 / total).clamp(0.0, used_now);
+    let solid = (space_info.used().saturating_sub(space_info.purgeable())
+        as f32
+        / total)
+        .clamp(0.0, used_after);
 
     section = section.child(
         div()
@@ -2701,7 +2705,7 @@ fn disk_section(
             .child(widgets::measure(
                 number,
                 text::FIGURE,
-                format!("{unit} free"),
+                format!("{unit} {label}"),
                 text::BODY,
                 cx,
             ))
@@ -2737,9 +2741,20 @@ fn disk_section(
                     .left_0()
                     .top_0()
                     .h_full()
-                    .w(relative(used_after))
+                    .w(relative(solid))
                     .bg(theme.foreground.opacity(0.28)),
             )
+            .when(solid < used_after, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(relative(solid))
+                        .top_0()
+                        .h_full()
+                        .w(relative(used_after - solid))
+                        .bg(theme.foreground.opacity(0.16)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -2755,6 +2770,19 @@ fn disk_section(
                     ),
             ),
     );
+    if space_info.purgeable() > 0 {
+        section = section.child(
+            div()
+                .debug_selector(|| "disk-purgeable".into())
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .child(format!(
+                    "{} free now · ≈ {} purgeable",
+                    human_bytes(space_info.available),
+                    human_bytes(space_info.purgeable())
+                )),
+        );
+    }
     if let Some(left_out) = not_counted(&plan) {
         section = section.child(
             div()
@@ -3816,7 +3844,7 @@ fn review_footer(app: &Disktree, theme: &Theme, cx: &App) -> Div {
                     "{} available",
                     app.space.map_or_else(
                         || "?".into(),
-                        |space| human_bytes(space.available)
+                        |space| human_bytes(space.headline().0)
                     )
                 )),
         )
@@ -3946,16 +3974,6 @@ fn running(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
 fn done(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
     let theme = cx.omarchy().clone();
     let summary = app.run_summary.clone();
-    let measured = match (app.space_baseline, app.space) {
-        (Some(before), Some(after)) => Some(
-            after
-                .available
-                .cast_signed()
-                .saturating_sub(before.available.cast_signed()),
-        ),
-        _ => None,
-    };
-
     let mut failures = div().flex().flex_col().gap(space::XXS);
     for (path, outcome) in app
         .run_log
@@ -4009,14 +4027,13 @@ fn done(app: &Disktree, cx: &gpui_kit::Context<'_, Disktree>) -> Div {
                     },
                     cx,
                 ))
-                .children(measured.map(|delta| {
+                .children(app.measured_change.map(|delta| {
+                    let sign = if delta >= 0 { "+" } else { "-" };
+                    let bytes = u64::try_from(delta.unsigned_abs())
+                        .expect("difference of two u64 readings");
                     widgets::stat_colored(
                         "volume freed",
-                        if delta >= 0 {
-                            format!("+{}", human_bytes(delta.unsigned_abs()))
-                        } else {
-                            format!("-{}", human_bytes(delta.unsigned_abs()))
-                        },
+                        format!("{sign}{}", human_bytes(bytes)),
                         if delta >= 0 { theme.success } else { theme.warning },
                         cx,
                     )

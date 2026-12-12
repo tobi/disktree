@@ -383,10 +383,25 @@ impl HostKey {
 pub struct SpaceInfo {
     pub total: u64,
     pub free: u64,
+    /// Raw blocks available to the caller, used for measured removal deltas.
     pub available: u64,
+    /// macOS important-usage capacity, including purgeable space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub important_available: Option<u64>,
 }
 
 impl SpaceInfo {
+    /// Portion of used space that macOS includes in available capacity.
+    pub fn purgeable(self) -> u64 {
+        self.headline().0.saturating_sub(self.available)
+    }
+
+    pub fn headline(self) -> (u64, &'static str) {
+        self.important_available
+            .filter(|&n| n >= self.available && n <= self.total)
+            .map_or((self.available, "free"), |n| (n, "available"))
+    }
+
     pub const fn used(&self) -> u64 {
         self.total.saturating_sub(self.free)
     }
@@ -407,6 +422,7 @@ impl SpaceInfo {
         let free = self.free.saturating_add(bytes).min(self.total);
         Self {
             total: self.total,
+            important_available: None,
             free,
             available,
         }

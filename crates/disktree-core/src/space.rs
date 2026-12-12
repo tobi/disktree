@@ -8,10 +8,46 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use disktree_scanner::SpaceInfo;
+pub use disktree_scanner::mounts::capacity_info;
+
+/// The two removal checkpoints must refer to the same volume and use only
+/// its raw, user-available block count.
+#[derive(Debug)]
+pub(crate) struct RemovalReading {
+    #[cfg(target_os = "macos")]
+    volume: (u64, Option<[u8; 16]>),
+    #[cfg(not(target_os = "macos"))]
+    volume: String,
+    available: u64,
+}
+
+impl RemovalReading {
+    #[cfg(target_os = "macos")]
+    pub fn at(path: &Path) -> Option<Self> {
+        let (space, fsid, uuid) =
+            disktree_scanner::mounts::raw_checkpoint(path)?;
+        Some(Self {
+            volume: (fsid, uuid),
+            available: space.available,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at(path: &Path) -> Option<Self> {
+        let volume = device_for(path)?;
+        let available = space_info(path).ok()?.available;
+        (device_for(path)? == volume).then_some(Self { volume, available })
+    }
+
+    pub fn change(&self, after: &Self) -> Option<i128> {
+        (self.volume == after.volume)
+            .then(|| i128::from(after.available) - i128::from(self.available))
+    }
+}
 
 /// Read the space on the volume containing `path`.
 pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
-    disktree_scanner::space_info(path)
+    disktree_scanner::mounts::raw_space_info(path)
 }
 
 /// The volume a path is on, as Windows names it: `C:\`, a share, or the
@@ -985,6 +1021,42 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         paths
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removal_delta_uses_raw_checkpoints_on_the_same_uuid() {
+        let raw = |disk, available| RemovalReading {
+            volume: (1, Some([disk; 16])),
+            available,
+        };
+        let before = raw(1, 30);
+        assert_eq!(before.change(&raw(1, 45)), Some(15));
+        assert_eq!(before.change(&raw(1, 20)), Some(-10));
+        assert_eq!(before.change(&raw(2, 45)), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn devfs_supports_raw_removal_checkpoints() {
+        // devfs has no persistent volume UUID on macOS. Reading checkpoints
+        // exercises its actual statvfs identity without modifying the mount.
+        let dev = Path::new("/dev");
+        let before = RemovalReading::at(dev).expect("raw devfs checkpoint");
+        let after = RemovalReading::at(dev).expect("second devfs checkpoint");
+        assert!(before.change(&after).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uuid_less_removal_requires_matching_filesystem_ids() {
+        let reading = |id, available| RemovalReading {
+            volume: (id, None),
+            available,
+        };
+        let before = reading(7, 20);
+        assert_eq!(before.change(&reading(7, 25)), Some(5));
+        assert_eq!(before.change(&reading(8, 25)), None);
+    }
+
     #[test]
     fn subvolumes_are_not_repeats_but_a_second_mount_of_a_disk_is() {
         assert_eq!(repeated(MOUNTINFO, "/"), [PathBuf::from("/mnt/data")]);
@@ -1098,6 +1170,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             point: PathBuf::from(name),
             device: None,
             space: available.map(|available| SpaceInfo {
+                important_available: None,
                 total: 100,
                 free: available,
                 available,
@@ -1527,6 +1600,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
     #[test]
     fn projecting_removal_cannot_exceed_the_volume() {
         let space = SpaceInfo {
+            important_available: None,
             total: 1000,
             free: 100,
             available: 100,

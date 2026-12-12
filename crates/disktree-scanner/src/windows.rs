@@ -505,6 +505,7 @@ pub fn space_info(path: &Path) -> io::Result<SpaceInfo> {
         return Err(io::Error::last_os_error());
     }
     Ok(SpaceInfo {
+        important_available: None,
         total,
         free,
         available,

@@ -718,6 +718,31 @@ fn keys_walk_the_tree_and_mark_what_is_selected(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn disk_section_distinguishes_purgeable_capacity_from_free_blocks(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    for estimate in [Some(90), None] {
+        update(&view, cx, |app, cx| {
+            app.space = Some(SpaceInfo {
+                total: 1000,
+                free: 18,
+                available: 18,
+                important_available: estimate,
+            });
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("disk-purgeable").is_some(),
+            estimate.is_some()
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
     cx: &mut TestAppContext,
 ) {
@@ -755,6 +780,17 @@ fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
         "nothing has happened yet"
     );
 
+    // A displayed estimate may be stale when the user confirms. Neither
+    // side of the removal measurement should depend on this reading.
+    update(&view, cx, |app, _| {
+        app.space = Some(SpaceInfo {
+            total: u64::MAX,
+            available: u64::MAX - 1,
+            free: u64::MAX - 1,
+            important_available: Some(u64::MAX),
+        });
+    });
+
     // Enter in the dialog is its confirm action.
     press(cx, "enter");
     assert!(!read(&view, cx, |app| app.confirm_open));
@@ -776,6 +812,12 @@ fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
     }
     assert!(finished, "the removal finished");
     draw(cx);
+
+    let actual = disktree_core::space::space_info(temp.path()).unwrap();
+    let delta = read(&view, cx, |app| app.measured_change);
+    assert!(
+        delta.is_some_and(|n| n.unsigned_abs() <= u128::from(actual.total))
+    );
 
     let summary = read(&view, cx, |app| app.run_summary.clone());
     assert_eq!(summary.removed, 1, "{summary:?}");
@@ -1155,6 +1197,7 @@ fn the_volume_picker_is_centred_and_still_dismisses_from_outside(
                 point: PathBuf::from("/one"),
                 device: Some("/dev/one".into()),
                 space: Some(SpaceInfo {
+                    important_available: None,
                     total: 1_000,
                     free: 500,
                     available: 400,

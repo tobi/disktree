@@ -70,6 +70,12 @@ first build even if `rustup default` points at something older.
 
 ### macOS
 
+On APFS, the disk meter shows available capacity including space macOS
+can purge. The breakdown shows how many bytes are free now. Cache storage
+uses the same estimate when raw free space falls below its headroom
+threshold. The removal summary measures the change in raw free blocks on
+the scanned volume.
+
 Download `disktree-*-aarch64-macos.zip` (`x86_64-macos` for an Intel Mac)
 from the [latest release](https://github.com/tobi/disktree/releases/latest),
 unzip it, and drag `disktree.app` into Applications. macOS 11 or newer.
