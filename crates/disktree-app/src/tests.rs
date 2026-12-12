@@ -2891,3 +2891,147 @@ fn cancel_scan_clears_pending_arena_and_flush_flag(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn the_volume_picker_lists_volumes_by_name(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let volume = |point: &str| Volume {
+        point: PathBuf::from(point),
+        device: None,
+        space: None,
+    };
+    update(&view, cx, |app, cx| {
+        app.volumes_open = true;
+        app.finish_volume_listing(
+            Ok((
+                vec![volume("E:\\"), volume("c:\\"), volume("D:\\")],
+                Some(PathBuf::from("Z:\\home")),
+            )),
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    // The home directory stays on top; the drives follow by letter.
+    assert_eq!(order, ["Z:\\home", "c:\\", "D:\\", "E:\\"]);
+}
+
+#[gpui_kit::test]
+fn the_crumb_of_a_whole_volume_offers_the_other_volumes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    // A directory with a disk above it is not one: its crumb goes to the
+    // top of the scan, as it always did.
+    assert!(!read(&view, cx, Disktree::root_is_a_volume));
+    let crumb = cx.debug_bounds("root-crumb").expect("the root's crumb");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    update(&view, cx, |app, cx| {
+        app.disk_root = Some(app.root_path.clone());
+        cx.notify();
+    });
+    assert!(read(&view, cx, Disktree::root_is_a_volume));
+    draw(cx);
+    let crumb = cx.debug_bounds("root-crumb").expect("the root's crumb");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // The disk's label in the panel is the same way on.
+    let label = cx.debug_bounds("disk-label").expect("the disk label");
+    cx.simulate_click(label.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.volumes_open));
+}
+
+#[gpui_kit::test]
+fn worth_a_look_lists_more_when_asked(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+    update(&view, cx, Disktree::toggle_insights);
+    draw(cx);
+    assert!(read(&view, cx, |app| app.insights_all));
+    assert!(cx.debug_bounds("disktree-root").is_some());
+    // The way back is under the lists, not at the foot of them: it is
+    // there to press however far the long list runs.
+    let lists = cx.debug_bounds("panel-lists").expect("the lists");
+    let toggle = cx.debug_bounds("insights-more").expect("Show fewer");
+    assert!(
+        toggle.origin.y >= lists.origin.y + lists.size.height,
+        "the button is outside what scrolls"
+    );
+    cx.simulate_click(
+        toggle.origin + gpui_kit::point(gpui_kit::px(12.), gpui_kit::px(8.)),
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_key_hint_does_what_the_key_does(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let click = |cx: &mut Window, selector: &'static str| {
+        let hint = cx.debug_bounds(selector).expect("the hint is drawn");
+        cx.simulate_click(hint.center(), gpui_kit::Modifiers::none());
+        draw(cx);
+    };
+
+    // `]` draws one level more; past the deepest the hint starts over.
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 3);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 4);
+    update(&view, cx, |app, cx| app.adjust_depth(2, cx));
+    draw(cx);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 1);
+
+    // `?` opens the key list, and the keyboard still closes it: the click
+    // must not have left the keys with the hint.
+    click(cx, "key-all keys");
+    assert!(read(&view, cx, |app| app.show_help));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.show_help));
+
+    // `v` opens the picker, which takes the keyboard for itself.
+    click(cx, "key-volumes");
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // Moving is four keys and no one click, so that hint stays a label.
+    assert!(cx.debug_bounds("key-move").is_none());
+
+    // `space` marks the selection, as the key does.
+    assert!(read(&view, cx, |app| app.marks.is_empty()));
+    click(cx, "key-mark");
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+
+    // And on the review screen the footer's hints are buttons too.
+    click(cx, "key-review");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    click(cx, "key-back");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
+}

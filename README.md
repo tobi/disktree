@@ -411,6 +411,9 @@ the same work with ctrl, with F5 to rescan too.
 
 The key list closes with `esc`, its Close button, or a click outside it.
 
+Every hint in the bar along the bottom is also a button for its key, on the
+review screen as well; `hjkl` is four keys and stays a label.
+
 On the review screen: `m` trash, `p` permanent, `!` unmark all, `enter`
 commits, `esc` goes back. Or hand the list on instead of acting on it: `s`
 saves it as a text file, one path per line, and `a` copies a prompt for a
@@ -454,8 +457,10 @@ directory path and choose **Scan directory**. Enter acts on the focused
 host/path field or the highlighted mount. Escape cancels discovery and
 returns to the current scan, or the idle welcome screen at startup.
 
-During exploration, press `v`, click **Source…** beside the disk name,
-or click the disktree logo to reopen the same chooser. The source being
+During exploration, press `v`, click the disk's name or **Source…**
+beside it, or click the disktree logo to reopen the same chooser. When
+the scan is of a whole volume, its crumb in the trail (`C:\` or `/`)
+opens it too. The source being
 browsed is shown explicitly, and connecting never retargets an existing
 scan. Changing machines on acceptance clears the old machine's marks,
 identity and navigation history; an absolute path is not an identity

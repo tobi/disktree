@@ -36,8 +36,8 @@ use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    NavigationDirection, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    Size, Window, px, size,
+    NavigationDirection, Pixels, Point, Render, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, Size, Window, px, size,
 };
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -108,8 +108,10 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
     width.clamp(PANEL_MIN_REMS, max)
 }
 
-/// How many "worth a look" findings the panel lists.
-const INSIGHT_LIMIT: usize = 6;
+/// How many "worth a look" findings the panel lists, and how many once
+/// "Show more" is asked for: the rest of what the scan found plausible.
+pub const INSIGHT_LIMIT: usize = 6;
+const INSIGHT_MORE: usize = 30;
 
 /// Duration of the tile freshness colour fade when a square becomes fresh.
 const FRESHNESS_FADE_MS: f32 = 200.0;
@@ -522,6 +524,10 @@ pub struct History {
 /// How many directories back is remembered. Far more than anyone clicks
 /// through, and small enough that pruning after a scan costs nothing.
 const HISTORY_DEPTH: usize = 100;
+
+/// The most levels drawn at once. The depth hint's click wraps here, so
+/// it has to be the same number the keys stop at.
+const DEPTH_LIMIT: u32 = 6;
 
 /// Result of the removal run, summarised for the final screen.
 #[derive(Clone, Debug, Default)]
@@ -1241,6 +1247,10 @@ pub struct Disktree {
     pub color_mode: ColorMode,
     /// The largest things worth clearing, recomputed when a scan lands.
     pub insights: Vec<Candidate>,
+    /// "Worth a look" lists [`INSIGHT_MORE`] findings instead of the few.
+    pub insights_all: bool,
+    /// Where the side panel's lists are scrolled to, for their scrollbar.
+    pub panel_scroll: ScrollHandle,
     /// What git knows about each checkout that has been selected; `None`
     /// once asked and found not to be one.
     pub git: FxHashMap<PathBuf, Option<GitState>>,
@@ -1408,7 +1418,7 @@ impl Disktree {
             tile_rects: FxHashMap::default(),
             last_treemap_size: Size::default(),
             layout_options: LayoutOptions {
-                max_depth: depth.clamp(1, 6),
+                max_depth: depth.clamp(1, DEPTH_LIMIT),
                 ..LayoutOptions::default()
             },
             cache: None,
@@ -1447,6 +1457,8 @@ impl Disktree {
             path_open: false,
             color_mode: ColorMode::Kind,
             insights: Vec::new(),
+            insights_all: false,
+            panel_scroll: ScrollHandle::new(),
             git: FxHashMap::default(),
             git_pending: FxHashSet::default(),
             device: None,
@@ -1821,6 +1833,7 @@ impl Disktree {
         }
         let outcome = match result {
             Ok((mut volumes, home)) => {
+                by_name(&mut volumes);
                 if let Some(home) = home
                     && !volumes.iter().any(|volume| volume.point == home)
                 {
@@ -2155,12 +2168,31 @@ impl Disktree {
         }
     }
 
+    /// Whether the scanned root is itself a volume: there is nothing above
+    /// it to widen to, so the only way on from its crumb is another volume.
+    pub fn root_is_a_volume(&self) -> bool {
+        self.root_path.parent().is_none()
+            || self.disk_root.as_deref() == Some(self.root_path.as_path())
+    }
+
     /// Recompute "worth a look" from the tree on screen.
     fn refresh_insights(&mut self) {
         self.scanned_at = now_seconds();
         self.insights = self.tree.as_ref().map_or_else(Vec::new, |tree| {
-            worth_a_look(tree.root(), self.scanned_at, INSIGHT_LIMIT)
+            let limit = if self.insights_all {
+                INSIGHT_MORE
+            } else {
+                INSIGHT_LIMIT
+            };
+            worth_a_look(tree.root(), self.scanned_at, limit)
         });
+    }
+
+    /// "Show more" under Worth a look, and "Show fewer" to put it back.
+    pub fn toggle_insights(&mut self, cx: &mut Context<'_, Self>) {
+        self.insights_all = !self.insights_all;
+        self.refresh_insights();
+        cx.notify();
     }
 
     /// Ask git about `path` once, off the UI thread, if it is a checkout.
@@ -4507,7 +4539,7 @@ impl Disktree {
     /// a treemap: seeing further in without changing what is on screen.
     pub fn adjust_depth(&mut self, step: i32, cx: &mut Context<'_, Self>) {
         let depth = (self.layout_options.max_depth.cast_signed() + step)
-            .clamp(1, 6) as u32;
+            .clamp(1, DEPTH_LIMIT.cast_signed()) as u32;
         self.layout_options.max_depth = depth;
         self.cache = None;
         cx.notify();
@@ -5401,6 +5433,37 @@ impl Disktree {
         }
     }
 
+    /// A click on a key hint does what the key would.
+    pub fn press(&mut self, key: &str, cx: &mut Context<'_, Self>) {
+        // What owns the keyboard owns it against a click behind it, too.
+        if self.confirm_open || self.volumes_open || self.path_open {
+            return;
+        }
+        if key == "?" {
+            self.show_help = !self.show_help;
+            cx.notify();
+            return;
+        }
+        if self.show_help {
+            return;
+        }
+        match self.screen {
+            // The hint names both keys and a click can only be one: it
+            // draws one level more, and past the deepest starts over.
+            Screen::Explore if key == "[ ]" => {
+                let step = if self.layout_options.max_depth >= DEPTH_LIMIT {
+                    1 - DEPTH_LIMIT.cast_signed()
+                } else {
+                    1
+                };
+                self.adjust_depth(step, cx);
+            }
+            Screen::Explore => self.on_explore_key(key, false, false, cx),
+            Screen::Review => self.on_review_key(key, cx),
+            Screen::Running | Screen::Done => {}
+        }
+    }
+
     fn on_explore_key(
         &mut self,
         key: &str,
@@ -6051,6 +6114,16 @@ pub fn now_seconds() -> i64 {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+/// Order the picker's volumes by name, as a file manager lists drives: a
+/// volume is found where its letter or name says, not in whatever order the
+/// system enumerates them. Without regard to case, so `/Volumes/archive` is
+/// not sent below every capital.
+fn by_name(volumes: &mut [disktree_core::space::Volume]) {
+    volumes.sort_by_cached_key(|volume| {
+        volume.point.to_string_lossy().to_lowercase()
+    });
 }
 
 /// Expand a leading `~` or `~/` against the local home directory.
