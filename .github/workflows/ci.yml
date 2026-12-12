@@ -177,3 +177,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           packaging/windows/check-setup.ps1 `
             -Setup target/bundle/disktree-0.0.0-aarch64-windows-setup.exe
+
+  memory-budget:
+    name: Memory budget (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, slug: linux, runner: ubuntu-24.04 }
+          - { name: macOS, slug: macos, runner: macos-15 }
+          - { name: Windows, slug: windows, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run memory budget checks
+        run: >-
+          cargo run --release --locked --package xtask -- memory-budget
+          --no-build
+          --json-out target/memory-budget/report.json
+          --md-out target/memory-budget/report.md
+
+      - name: Upload memory budget report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-budget-report-${{ matrix.slug }}
+          path: target/memory-budget/
+          if-no-files-found: ignore
