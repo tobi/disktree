@@ -100,6 +100,17 @@ impl Metric {
     }
 }
 
+/// Whether projecting or reprojecting `arena` will execute parallelizable work
+/// (an aggregation pass or a deep copy-on-write clone of a shared arena).
+///
+/// Pure sequential re-sorts of a uniquely owned arena must skip worker-pool
+/// creation.
+fn needs_worker_pool(arena: &Arc<TreeArena>, needs_aggregate: bool) -> bool {
+    let will_clone = Arc::strong_count(arena) > 1;
+    (needs_aggregate || will_clone)
+        && arena.dir_count() >= disktree_scanner::tree::PARALLEL_MIN_DIRS
+}
+
 /// Pack `(Category, Option<Reclaim>)` into a single byte per directory.
 #[inline]
 pub(crate) const fn pack_class(
@@ -184,8 +195,7 @@ impl Tree {
             needs_aggregate || arena.sorted_metric() != Some(want_metric);
 
         let arena = if needs_aggregate || needs_sort {
-            let should_pool =
-                arena.dir_count() >= disktree_scanner::tree::PARALLEL_MIN_DIRS;
+            let should_pool = needs_worker_pool(&arena, needs_aggregate);
             let work = || {
                 let mut owned = match Arc::try_unwrap(arena) {
                     Ok(inner) => inner,
@@ -261,8 +271,7 @@ impl Tree {
             needs_sort || self.include_hidden != include_hidden;
 
         if needs_aggregate || needs_sort {
-            let should_pool = self.arena.dir_count()
-                >= disktree_scanner::tree::PARALLEL_MIN_DIRS;
+            let should_pool = needs_worker_pool(&self.arena, needs_aggregate);
             let mut work = || {
                 let owned = Arc::make_mut(&mut self.arena);
                 if needs_aggregate {
@@ -1185,5 +1194,35 @@ mod tests {
         let tree = Tree::from_draft(&root, Metric::Bytes);
         assert_eq!(tree.root().depth(), 2);
         assert_eq!(tree.root().resolve(&[0, 0]).expect("deep").depth(), 0);
+    }
+
+    #[test]
+    fn needs_worker_pool_skips_unique_pure_resorts() {
+        let mut small = TreeArena::new(PathBuf::from("/small"), "small");
+        small.finish_building();
+        let small = Arc::new(small);
+        assert!(!needs_worker_pool(&small, false));
+        assert!(!needs_worker_pool(&small, true));
+        let _small_shared = Arc::clone(&small);
+        assert!(!needs_worker_pool(&small, false));
+
+        let mut large = TreeArena::new(PathBuf::from("/large"), "large");
+        let root = large.root();
+        let dir_flags = NodeFlags::new(ScannerKind::Directory);
+        for i in 0..disktree_scanner::tree::PARALLEL_MIN_DIRS {
+            large.add_dir(root, &format!("d{i}"), 0, dir_flags, 0);
+        }
+        large.finish_building();
+        let large = Arc::new(large);
+        assert!(large.dir_count() >= disktree_scanner::tree::PARALLEL_MIN_DIRS);
+
+        // Unique owner with only a sequential re-sort pending: no pool needed.
+        assert!(!needs_worker_pool(&large, false));
+        // Unique owner needing aggregation: pool is used.
+        assert!(needs_worker_pool(&large, true));
+        // Shared owner needing copy-on-write clone (even for pure re-sort):
+        // pool is used to parallelize the clone.
+        let _large_shared = Arc::clone(&large);
+        assert!(needs_worker_pool(&large, false));
     }
 }
