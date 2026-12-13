@@ -184,23 +184,33 @@ impl Marks {
                 continue;
             }
             let mut remaining = wanted.len();
-            for (index, child) in parent.child_entries().enumerate() {
+            // Lossy names can collide. Take the first match in the
+            // consumer's order: display order for crumbs, directories
+            // first for refresh, just like a single child_named lookup.
+            let mut record = |index, name: &str, node: Node<'a>| {
                 #[cfg(test)]
                 WORK.set(WORK.get() + 1);
-                let Some(group) = wanted.get_mut(child.name()) else {
-                    continue;
-                };
-                // Lossy names may collide. Explore takes the first visible
-                // entry, while child_named searches directories first.
-                if group.found.is_none()
-                    || (matches!(lookup, Lookup::Refresh)
-                        && child.is_dir()
-                        && group.found.is_some_and(|(_, n)| !n.is_dir()))
+                if let Some(group) = wanted.get_mut(name)
+                    && group.found.is_none()
                 {
-                    group.found = Some((index, child.node()));
-                    if matches!(lookup, Lookup::Crumbs) {
-                        remaining -= 1;
-                        if remaining == 0 {
+                    group.found = Some((index, node));
+                    remaining -= 1;
+                }
+                remaining == 0
+            };
+            match lookup {
+                Lookup::Crumbs => {
+                    for (index, child) in parent.child_entries().enumerate() {
+                        if record(index, child.name(), child.node()) {
+                            break;
+                        }
+                    }
+                }
+                Lookup::Refresh => {
+                    for (index, (name, node)) in
+                        parent.children_for_lookup().enumerate()
+                    {
+                        if record(index, name, node) {
                             break;
                         }
                     }
@@ -380,6 +390,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refreshing_directory_marks_skips_larger_sibling_files() {
+        let mut visits = Vec::new();
+        for width in [64, 128, 256] {
+            let mut draft = Draft::directory("srv");
+            for (name, bytes) in [("a", 1), ("b", 2)] {
+                let mut dir = Draft::directory(name);
+                dir.children.push(file("data", bytes));
+                draft.children.push(dir);
+            }
+            // Size order puts every file before either marked directory.
+            for i in 0..width {
+                draft.children.push(file(&format!("large-{i}"), 100));
+            }
+            let tree = Tree::from_draft(&draft, Metric::Bytes);
+            let mut marks = Marks::default();
+            marks.toggle(target("/srv/a", 0));
+            marks.toggle(target("/srv/b", 0));
+            WORK.set(0);
+            marks.refresh(
+                Path::new("/srv"),
+                tree.root(),
+                Metric::Bytes,
+                PathStyle::Posix,
+            );
+            visits.push(WORK.get());
+            assert!(marks.items().iter().all(|item| item.is_dir));
+            assert!(marks.items().iter().map(|item| item.bytes).eq([1, 2]));
+        }
+        assert_eq!(visits, [2, 2, 2]);
     }
 
     #[test]
