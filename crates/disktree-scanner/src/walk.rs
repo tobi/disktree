@@ -323,22 +323,148 @@ pub struct WalkOutcome {
     pub cancelled: bool,
 }
 
-/// Choose a balanced worker count from the host's logical CPU count when the
-/// caller does not pass an explicit `--scan-threads` override.
+/// Default worker cap on macOS.
 ///
-/// Stays quiet on laptops (4–8 workers on 4–16 logical CPUs) while letting
-/// multi-socket / many-core servers scale up to 32 workers.
+/// APFS catalog and object-map lookups contend on container `IORWLock`s past
+/// ~6 concurrent walkers on Apple Silicon: 6 workers match or beat higher
+/// counts in wall time while cutting total scan CPU roughly in half.
+pub const MACOS_DEFAULT_WORKER_CAP: usize = 6;
+
+/// Default worker cap on non-macOS hosts (multi-socket / many-core servers).
+const NON_MACOS_DEFAULT_WORKER_CAP: usize = 32;
+
+/// Pure default worker heuristic parameterized by platform ceiling
+/// `max_workers`.
 #[must_use]
-pub const fn default_worker_threads(cpus: usize) -> usize {
-    if cpus <= 1 {
+pub(crate) const fn default_worker_threads_with_cap(
+    cpus: usize,
+    max_workers: usize,
+) -> usize {
+    let cap = if max_workers == 0 { 1 } else { max_workers };
+    let chosen = if cpus <= 1 {
         1
     } else if cpus <= 4 {
         cpus
     } else if cpus <= 8 {
         4
     } else {
-        let half = cpus / 2;
-        if half > 32 { 32 } else { half }
+        cpus / 2
+    };
+    if chosen > cap { cap } else { chosen }
+}
+
+/// Choose a balanced worker count from the host's logical CPU count when the
+/// caller does not pass an explicit `--scan-threads` override or
+/// `RAYON_NUM_THREADS`.
+///
+/// Stays quiet on laptops (4–6 workers on macOS APFS, 4–8 on 4–16 logical CPUs
+/// elsewhere) while letting non-macOS multi-socket / many-core servers scale up
+/// to 32 workers.
+#[must_use]
+pub const fn default_worker_threads(cpus: usize) -> usize {
+    let cap = if cfg!(target_os = "macos") {
+        MACOS_DEFAULT_WORKER_CAP
+    } else {
+        NON_MACOS_DEFAULT_WORKER_CAP
+    };
+    default_worker_threads_with_cap(cpus, cap)
+}
+
+/// Parse a `RAYON_NUM_THREADS`-style environment value.
+///
+/// Matches Rayon's own convention: positive integers apply, while `0`, empty
+/// strings, and unparseable values are ignored so callers fall back to
+/// [`default_worker_threads`].
+#[must_use]
+pub(crate) fn parse_env_threads(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Resolve the effective worker count for a scan or post-walk pass.
+///
+/// Precedence:
+/// 1. Explicit `ScanOptions::threads` (`--scan-threads N`), clamped to `1..=cpus`.
+/// 2. `RAYON_NUM_THREADS` when set to a positive integer, clamped to `1..=cpus`.
+/// 3. [`default_worker_threads(cpus)`].
+#[must_use]
+pub const fn resolve_worker_threads(
+    explicit: Option<usize>,
+    env_threads: Option<usize>,
+    cpus: usize,
+) -> usize {
+    let cpus = if cpus == 0 { 1 } else { cpus };
+    let requested = match explicit {
+        Some(n) => Some(n),
+        None => match env_threads {
+            Some(n) if n > 0 => Some(n),
+            _ => None,
+        },
+    };
+    match requested {
+        Some(n) => {
+            if n <= 1 {
+                1
+            } else if n > cpus {
+                cpus
+            } else {
+                n
+            }
+        }
+        None => default_worker_threads(cpus),
+    }
+}
+
+/// Effective worker count for the current host, applying explicit
+/// `ScanOptions::threads`, `RAYON_NUM_THREADS`, or [`default_worker_threads`].
+#[must_use]
+pub fn effective_worker_threads(explicit: Option<usize>) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_raw = std::env::var("RAYON_NUM_THREADS").ok();
+    let env_threads = parse_env_threads(env_raw.as_deref());
+    resolve_worker_threads(explicit, env_threads, cpus)
+}
+
+/// True only when running inside an active Rayon worker pool with more than
+/// one thread.
+///
+/// Checks `rayon::current_thread_index()` first so calling this from a plain
+/// thread never initializes Rayon's unbounded global thread pool.
+#[inline]
+pub(crate) fn in_parallel_pool() -> bool {
+    rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
+}
+
+fn build_worker_pool(threads: usize) -> io::Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(|index| format!("disktree-walk-{index}"))
+        .build()
+        .map_err(io::Error::other)
+}
+
+/// Execute `f` inside a bounded Rayon pool sized by
+/// [`effective_worker_threads`].
+///
+/// Runs `f` directly on the current thread when the resolved budget is `1` or
+/// when already inside a bounded Rayon pool with at most `budget` workers.
+/// Never initializes Rayon's global thread pool, and falls back to the current
+/// thread if the OS refuses to spawn a temporary worker pool.
+pub fn with_worker_pool<R: Send>(
+    threads: Option<usize>,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    let budget = effective_worker_threads(threads);
+    if rayon::current_thread_index().is_some() {
+        if rayon::current_num_threads() <= budget {
+            return f();
+        }
+    } else if budget <= 1 {
+        return f();
+    }
+    match build_worker_pool(budget) {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
     }
 }
 
@@ -511,15 +637,8 @@ pub fn walk_parallel(
         Ok(())
     };
 
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = config
-        .options
-        .threads
-        .map_or_else(|| default_worker_threads(cpus), |n| n.clamp(1, cpus));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(io::Error::other)?;
+    let threads = effective_worker_threads(config.options.threads);
+    let pool = build_worker_pool(threads)?;
     pool.install(run_walk)?;
 
     let scanned_at = unix_now();
@@ -549,19 +668,23 @@ pub fn walk_parallel(
         });
     }
 
-    // Free worker threads, visited-dir sets, and pending frontier before
-    // finalization/aggregation so build-time structures never overlap with
-    // post-walk passes in peak RSS/footprint.
+    // Free visited-dir sets and pending frontier before finalization and
+    // aggregation so build-time structures never overlap with post-walk passes
+    // in peak RSS/footprint, while keeping `pool` alive so `arena.aggregate`
+    // obeys the same worker budget instead of falling back to Rayon's global
+    // pool.
     drop(root_pending);
     drop(ctx);
-    drop(pool);
     crate::tree::release_allocator_cache();
 
     arena.finish_building();
-    arena.aggregate(
-        config.options.dedup_hardlinks,
-        config.options.include_hidden,
-    );
+    pool.install(|| {
+        arena.aggregate(
+            config.options.dedup_hardlinks,
+            config.options.include_hidden,
+        );
+    });
+    drop(pool);
     arena.sort_children(config.options.byte_metric());
     crate::tree::release_allocator_cache();
 
@@ -2242,14 +2365,97 @@ mod tests {
 
     #[test]
     fn default_worker_heuristic_scales_and_caps_quietly() {
-        assert_eq!(default_worker_threads(0), 1);
-        assert_eq!(default_worker_threads(1), 1);
-        assert_eq!(default_worker_threads(4), 4);
-        assert_eq!(default_worker_threads(8), 4);
-        assert_eq!(default_worker_threads(12), 6);
-        assert_eq!(default_worker_threads(18), 9);
-        assert_eq!(default_worker_threads(64), 32);
-        assert_eq!(default_worker_threads(128), 32);
+        // Non-macOS server ceiling (32):
+        assert_eq!(default_worker_threads_with_cap(0, 32), 1);
+        assert_eq!(default_worker_threads_with_cap(1, 32), 1);
+        assert_eq!(default_worker_threads_with_cap(4, 32), 4);
+        assert_eq!(default_worker_threads_with_cap(8, 32), 4);
+        assert_eq!(default_worker_threads_with_cap(12, 32), 6);
+        assert_eq!(default_worker_threads_with_cap(18, 32), 9);
+        assert_eq!(default_worker_threads_with_cap(64, 32), 32);
+        assert_eq!(default_worker_threads_with_cap(128, 32), 32);
+
+        // macOS APFS IORWLock ceiling (6):
+        assert_eq!(
+            default_worker_threads_with_cap(0, MACOS_DEFAULT_WORKER_CAP),
+            1
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(1, MACOS_DEFAULT_WORKER_CAP),
+            1
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(4, MACOS_DEFAULT_WORKER_CAP),
+            4
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(8, MACOS_DEFAULT_WORKER_CAP),
+            4
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(10, MACOS_DEFAULT_WORKER_CAP),
+            5
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(12, MACOS_DEFAULT_WORKER_CAP),
+            6
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(18, MACOS_DEFAULT_WORKER_CAP),
+            6
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(64, MACOS_DEFAULT_WORKER_CAP),
+            6
+        );
+        assert_eq!(
+            default_worker_threads_with_cap(128, MACOS_DEFAULT_WORKER_CAP),
+            6
+        );
+
+        // Platform default matches the active target ceiling.
+        let expected_18 = if cfg!(target_os = "macos") { 6 } else { 9 };
+        let expected_64 = if cfg!(target_os = "macos") { 6 } else { 32 };
+        assert_eq!(default_worker_threads(18), expected_18);
+        assert_eq!(default_worker_threads(64), expected_64);
+    }
+
+    #[test]
+    fn resolve_worker_threads_respects_precedence_and_clamps() {
+        assert_eq!(parse_env_threads(None), None);
+        assert_eq!(parse_env_threads(Some("")), None);
+        assert_eq!(parse_env_threads(Some("0")), None);
+        assert_eq!(parse_env_threads(Some("-2")), None);
+        assert_eq!(parse_env_threads(Some("abc")), None);
+        assert_eq!(parse_env_threads(Some(" 4 ")), Some(4));
+
+        // Exhaustive model check across explicit overrides, env overrides, and
+        // CPU counts.
+        let opts =
+            [None, Some(0), Some(1), Some(2), Some(6), Some(18), Some(99)];
+        for cpus in [0usize, 1, 2, 4, 8, 12, 18, 64] {
+            let max_cpus = cpus.max(1);
+            for explicit in opts {
+                for env in opts {
+                    let got = resolve_worker_threads(explicit, env, cpus);
+                    assert!(
+                        (1..=max_cpus).contains(&got),
+                        "out of bounds for explicit={explicit:?} env={env:?} cpus={cpus}: {got}"
+                    );
+                    let expected = if let Some(n) = explicit {
+                        n.clamp(1, max_cpus)
+                    } else if let Some(n) = env.filter(|&n| n > 0) {
+                        n.clamp(1, max_cpus)
+                    } else {
+                        default_worker_threads(max_cpus)
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "mismatch for explicit={explicit:?} env={env:?} cpus={cpus}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

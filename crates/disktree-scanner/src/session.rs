@@ -799,8 +799,19 @@ impl Scanner {
         if mask != options.cache_topology_mask() {
             return None;
         }
-        let mut cloned = (*arena).clone();
-        cloned.aggregate(options.dedup_hardlinks, options.include_hidden);
+        let mut cloned = if arena.dir_count() >= crate::tree::PARALLEL_MIN_DIRS
+        {
+            crate::walk::with_worker_pool(options.threads, || {
+                let mut cloned = (*arena).clone();
+                cloned
+                    .aggregate(options.dedup_hardlinks, options.include_hidden);
+                cloned
+            })
+        } else {
+            let mut cloned = (*arena).clone();
+            cloned.aggregate(options.dedup_hardlinks, options.include_hidden);
+            cloned
+        };
         cloned.sort_children(options.byte_metric());
         let ttl_secs = policy.ttl.as_secs();
         cloned.refresh_statuses(now, ttl_secs);
@@ -1220,7 +1231,10 @@ fn run_priority_loop(
                                 .unwrap_or_else(
                                     std::sync::PoisonError::into_inner,
                                 )
-                                .insert(target.clone(), (*arena).clone());
+                                .insert(
+                                    target.clone(),
+                                    arena.clone_with_threads(options.threads),
+                                );
 
                             let _ =
                                 event_tx.send(ScanEvent::SubtreeRefreshed {

@@ -41,7 +41,8 @@ pub struct ScanOptions {
     pub dedup_hardlinks: bool,
     /// Whether children are ranked by bytes or by file count.
     pub metric: Metric,
-    /// Optional fixed worker count; `None` uses available parallelism.
+    /// Optional fixed worker count; `None` honors `RAYON_NUM_THREADS` or the
+    /// automatic worker heuristic.
     #[serde(default)]
     pub threads: Option<usize>,
 }
@@ -420,12 +421,13 @@ impl ScanHandle {
                         if matches!(snap.freshness, Freshness::Partial { .. }) {
                             continue;
                         }
-                        let tree = Tree::from_arena(
+                        let tree = Tree::from_arena_with_threads(
                             snap.arena,
                             self.options.apparent_size,
                             self.options.include_hidden,
                             self.options.dedup_hardlinks,
                             self.options.metric,
+                            self.options.threads,
                         );
                         if matches!(snap.freshness, Freshness::Live { .. }) {
                             self.progress.finish();
@@ -468,12 +470,13 @@ impl ScanHandle {
             },
             ScanBackend::OneShot(receiver) => match receiver.try_recv() {
                 Ok(Ok(arena)) => {
-                    let tree = Tree::from_arena(
+                    let tree = Tree::from_arena_with_threads(
                         Arc::new(arena),
                         self.options.apparent_size,
                         self.options.include_hidden,
                         self.options.dedup_hardlinks,
                         self.options.metric,
+                        self.options.threads,
                     );
                     self.progress.finish();
                     Some(ScanUpdate::Live { tree })
@@ -516,7 +519,17 @@ impl ScanHandle {
 /// persistence (used when saving completed remote SSH scans to the local cache).
 #[must_use]
 pub fn stamp_arena_at(arena: &TreeArena, scanned_at: u64) -> TreeArena {
-    let mut cloned = arena.clone();
+    stamp_arena_at_with_threads(arena, scanned_at, None)
+}
+
+/// Like [`stamp_arena_at`], scoping any parallel clone to `threads`.
+#[must_use]
+pub fn stamp_arena_at_with_threads(
+    arena: &TreeArena,
+    scanned_at: u64,
+    threads: Option<usize>,
+) -> TreeArena {
+    let mut cloned = arena.clone_with_threads(threads);
     if scanned_at > 0 {
         cloned.stamp_all_fresh(scanned_at);
     }
@@ -544,12 +557,13 @@ pub fn scan(root: &Path, options: ScanOptions) -> io::Result<Tree> {
             on_dir_complete: None,
         },
     )?;
-    Ok(Tree::from_arena(
+    Ok(Tree::from_arena_with_threads(
         Arc::new(outcome.arena),
         options.apparent_size,
         options.include_hidden,
         options.dedup_hardlinks,
         options.metric,
+        options.threads,
     ))
 }
 

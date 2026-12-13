@@ -601,8 +601,11 @@ impl CacheDb {
                     &mut tracker,
                 )?;
                 arena.finish_building();
-                arena
-                    .aggregate(options.dedup_hardlinks, options.include_hidden);
+                arena.aggregate_with_threads(
+                    options.dedup_hardlinks,
+                    options.include_hidden,
+                    options.threads,
+                );
                 arena.sort_children(options.byte_metric());
                 arena.refresh_statuses(now, ttl_secs);
                 crate::tree::release_allocator_cache();
@@ -644,9 +647,10 @@ impl CacheDb {
                 )?;
                 if grafted > 0 {
                     partial.finish_building();
-                    partial.aggregate(
+                    partial.aggregate_with_threads(
                         options.dedup_hardlinks,
                         options.include_hidden,
+                        options.threads,
                     );
                     partial.sort_children(options.byte_metric());
                     partial.refresh_statuses(now, ttl_secs);
@@ -703,9 +707,10 @@ impl CacheDb {
                     drop(anc_arena);
                     sub.root_path = root_path.to_path_buf();
                     sub.finish_building();
-                    sub.aggregate(
+                    sub.aggregate_with_threads(
                         options.dedup_hardlinks,
                         options.include_hidden,
+                        options.threads,
                     );
                     sub.sort_children(options.byte_metric());
                     sub.refresh_statuses(now, ttl_secs);
