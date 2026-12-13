@@ -3528,15 +3528,76 @@ fn marks_ancestor(
     path: Option<&std::path::Path>,
 ) -> Option<String> {
     let path = path?;
-    app.marks
-        .items()
-        .iter()
-        .filter(|item| app.path_style().is_below(path, &item.path))
-        .map(|item| short_name(&item.path, app.path_style()))
-        .next()
+    app.marked_ancestor(path)
+        .map(|ancestor| short_name(&ancestor, app.path_style()))
 }
 
 // ── review ──────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+thread_local! {
+    static STATUS_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn review_status(
+    plan: &Plan,
+) -> impl Fn(&std::path::Path) -> (bool, Option<String>) + '_ {
+    let mut covered = rustc_hash::FxHashSet::default();
+    for item in &plan.covered {
+        #[cfg(test)]
+        STATUS_WORK.set(STATUS_WORK.get() + 1);
+        covered.insert(item.path.as_path());
+    }
+    let mut blocked = rustc_hash::FxHashMap::default();
+    for item in &plan.blocked {
+        #[cfg(test)]
+        STATUS_WORK.set(STATUS_WORK.get() + 1);
+        // Preserve the first reason shown for a repeated path.
+        blocked.entry(item.path.as_path()).or_insert(&item.reason);
+    }
+    move |path| {
+        #[cfg(test)]
+        STATUS_WORK.set(STATUS_WORK.get() + 2);
+        (covered.contains(path), blocked.get(path).copied().cloned())
+    }
+}
+
+#[test]
+fn review_status_keeps_first_reason_with_linear_work() {
+    use disktree_core::removal::Blocked;
+    for count in [64, 128, 256] {
+        let mut plan = Plan::default();
+        for i in 0..count {
+            let path = std::path::PathBuf::from(format!("item-{i}"));
+            if i % 3 == 0 {
+                plan.covered.push(Target {
+                    path,
+                    bytes: 1,
+                    is_dir: false,
+                    hidden: false,
+                });
+            } else if i % 3 == 1 {
+                for reason in ["first", "second"] {
+                    plan.blocked.push(Blocked {
+                        path: path.clone(),
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
+        STATUS_WORK.set(0);
+        let status = review_status(&plan);
+        for i in 0..count {
+            let (covered, reason) =
+                status(std::path::Path::new(&format!("item-{i}")));
+            assert_eq!(covered, i % 3 == 0);
+            assert_eq!(reason.as_deref(), (i % 3 == 1).then_some("first"));
+        }
+        let work = STATUS_WORK.get();
+        eprintln!("rows={count} work={work}");
+        assert_eq!(work, plan.covered.len() + plan.blocked.len() + 2 * count);
+    }
+}
 
 fn review(
     app: &Disktree,
@@ -3545,9 +3606,8 @@ fn review(
 ) -> Div {
     let theme = cx.omarchy().clone();
     let plan = app.plan();
-    let items: Vec<Target> = app.marks.items().to_vec();
-    let covered: Vec<Target> = plan.covered.clone();
-    let blocked = plan.blocked.clone();
+    let items = app.marks.items();
+    let status = review_status(&plan);
 
     let mut list = div()
         .id("marked-list")
@@ -3570,12 +3630,7 @@ fn review(
     }
 
     for (index, item) in items.iter().take(LIST_LIMIT).enumerate() {
-        let is_covered =
-            covered.iter().any(|covered| covered.path == item.path);
-        let blocked_reason = blocked
-            .iter()
-            .find(|blocked| blocked.path == item.path)
-            .map(|blocked| blocked.reason.clone());
+        let (is_covered, blocked_reason) = status(&item.path);
         list = list.child(mark_row(
             index,
             item,
