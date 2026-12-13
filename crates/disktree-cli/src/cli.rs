@@ -87,8 +87,8 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = MetricArg::Bytes)]
     pub metric: MetricArg,
 
-    /// Fixed worker threads for scanning (defaults to CPU count).
-    #[arg(long)]
+    /// Fixed worker threads for scanning (default: automatic heuristic).
+    #[arg(long, value_parser = parse_positive_usize)]
     pub scan_threads: Option<usize>,
 
     /// Directory enumeration / metadata strategy (auto, statx, uring, portable).
@@ -226,6 +226,17 @@ impl Cli {
     }
 }
 
+fn parse_positive_usize(input: &str) -> Result<usize, String> {
+    let value: usize = input
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid positive integer '{input}'"))?;
+    if value == 0 {
+        return Err("must be at least 1".to_owned());
+    }
+    Ok(value)
+}
+
 /// Parse a compact human duration such as `0`, `45s`, `15m`, `1h`, `1h30m`,
 /// or `2d`.
 pub fn parse_duration(input: &str) -> Result<Duration, String> {
@@ -295,5 +306,20 @@ mod tests {
         assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
         assert_eq!(parse_duration("2d").unwrap(), Duration::from_hours(48));
         assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn scan_threads_rejects_zero_and_accepts_positive() {
+        let parsed =
+            Cli::try_parse_from(["disktree-cli", "--scan-threads", "3"])
+                .expect("positive --scan-threads");
+        assert_eq!(parsed.scan_threads, Some(3));
+        assert_eq!(parsed.scan_options().threads, Some(3));
+
+        assert!(
+            Cli::try_parse_from(["disktree-cli", "--scan-threads", "0"])
+                .is_err(),
+            "--scan-threads 0 must be rejected"
+        );
     }
 }

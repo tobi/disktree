@@ -153,7 +153,8 @@ impl App {
                 self.updating_paths.remove(&path);
                 if let Some(main_arena) = &mut self.arena {
                     if path == main_arena.root_path() {
-                        *main_arena = (*sub).clone();
+                        *main_arena =
+                            sub.clone_with_threads(self.options.threads);
                         self.freshness = Some(Freshness::Live { scanned_at });
                     } else if let Ok(rel) =
                         path.strip_prefix(main_arena.root_path())
@@ -168,9 +169,10 @@ impl App {
                             .find_relative(parts.iter().map(String::as_str))
                         {
                             main_arena.replace_node_contents(target_id, &sub);
-                            main_arena.aggregate(
+                            main_arena.aggregate_with_threads(
                                 self.options.dedup_hardlinks,
                                 self.options.include_hidden,
+                                self.options.threads,
                             );
                             main_arena
                                 .sort_children(self.options.byte_metric());
@@ -178,7 +180,8 @@ impl App {
                     }
                     self.clamp_selection();
                 } else {
-                    self.arena = Some((*sub).clone());
+                    self.arena =
+                        Some(sub.clone_with_threads(self.options.threads));
                 }
                 self.status_message =
                     Some(format!("Refreshed {}", path.display()));
@@ -203,11 +206,28 @@ impl App {
     }
 
     fn apply_snapshot(&mut self, snap: ScanSnapshot) {
-        let mut arena = (*snap.arena).clone();
-        arena.aggregate(
-            self.options.dedup_hardlinks,
-            self.options.include_hidden,
-        );
+        let mut arena = if snap.arena.dir_count()
+            >= disktree_scanner::tree::PARALLEL_MIN_DIRS
+        {
+            disktree_scanner::walk::with_worker_pool(
+                self.options.threads,
+                || {
+                    let mut arena = (*snap.arena).clone();
+                    arena.aggregate(
+                        self.options.dedup_hardlinks,
+                        self.options.include_hidden,
+                    );
+                    arena
+                },
+            )
+        } else {
+            let mut arena = (*snap.arena).clone();
+            arena.aggregate(
+                self.options.dedup_hardlinks,
+                self.options.include_hidden,
+            );
+            arena
+        };
         arena.sort_children(self.options.byte_metric());
         self.revalidating = !matches!(
             snap.freshness,
@@ -427,9 +447,10 @@ impl App {
             KeyCode::Char('H') => {
                 self.options.include_hidden = !self.options.include_hidden;
                 if let Some(arena) = &mut self.arena {
-                    arena.aggregate(
+                    arena.aggregate_with_threads(
                         self.options.dedup_hardlinks,
                         self.options.include_hidden,
+                        self.options.threads,
                     );
                     arena.sort_children(self.options.byte_metric());
                 }

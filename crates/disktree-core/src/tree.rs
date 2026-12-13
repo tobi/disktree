@@ -155,6 +155,28 @@ impl Tree {
         dedup_hardlinks: bool,
         metric: Metric,
     ) -> Self {
+        Self::from_arena_with_threads(
+            arena,
+            apparent_size,
+            include_hidden,
+            dedup_hardlinks,
+            metric,
+            None,
+        )
+    }
+
+    /// Like [`Self::from_arena`], scoping any required clone or aggregation to
+    /// `threads` (`ScanOptions::threads`, `RAYON_NUM_THREADS`, or the default
+    /// worker heuristic).
+    #[must_use]
+    pub fn from_arena_with_threads(
+        arena: Arc<TreeArena>,
+        apparent_size: bool,
+        include_hidden: bool,
+        dedup_hardlinks: bool,
+        metric: Metric,
+        threads: Option<usize>,
+    ) -> Self {
         let want_metric = metric.to_scanner(apparent_size);
         let needs_aggregate =
             arena.aggregated_state() != Some((dedup_hardlinks, include_hidden));
@@ -162,13 +184,23 @@ impl Tree {
             needs_aggregate || arena.sorted_metric() != Some(want_metric);
 
         let arena = if needs_aggregate || needs_sort {
-            let mut owned = match Arc::try_unwrap(arena) {
-                Ok(inner) => inner,
-                Err(shared) => (*shared).clone(),
+            let should_pool =
+                arena.dir_count() >= disktree_scanner::tree::PARALLEL_MIN_DIRS;
+            let work = || {
+                let mut owned = match Arc::try_unwrap(arena) {
+                    Ok(inner) => inner,
+                    Err(shared) => (*shared).clone(),
+                };
+                if needs_aggregate {
+                    owned.aggregate(dedup_hardlinks, include_hidden);
+                }
+                owned
             };
-            if needs_aggregate {
-                owned.aggregate(dedup_hardlinks, include_hidden);
-            }
+            let mut owned = if should_pool {
+                disktree_scanner::walk::with_worker_pool(threads, work)
+            } else {
+                work()
+            };
             if needs_sort {
                 owned.sort_children(want_metric);
             }
@@ -201,6 +233,25 @@ impl Tree {
         dedup_hardlinks: bool,
         metric: Metric,
     ) {
+        self.reproject_with_threads(
+            apparent_size,
+            include_hidden,
+            dedup_hardlinks,
+            metric,
+            None,
+        );
+    }
+
+    /// Like [`Self::reproject`], scoping any required copy-on-write clone or
+    /// aggregation to `threads`.
+    pub fn reproject_with_threads(
+        &mut self,
+        apparent_size: bool,
+        include_hidden: bool,
+        dedup_hardlinks: bool,
+        metric: Metric,
+        threads: Option<usize>,
+    ) {
         let want_metric = metric.to_scanner(apparent_size);
         let needs_aggregate = self.arena.aggregated_state()
             != Some((dedup_hardlinks, include_hidden));
@@ -210,12 +261,21 @@ impl Tree {
             needs_sort || self.include_hidden != include_hidden;
 
         if needs_aggregate || needs_sort {
-            let owned = Arc::make_mut(&mut self.arena);
-            if needs_aggregate {
-                owned.aggregate(dedup_hardlinks, include_hidden);
+            let should_pool = self.arena.dir_count()
+                >= disktree_scanner::tree::PARALLEL_MIN_DIRS;
+            let mut work = || {
+                let owned = Arc::make_mut(&mut self.arena);
+                if needs_aggregate {
+                    owned.aggregate(dedup_hardlinks, include_hidden);
+                }
+            };
+            if should_pool {
+                disktree_scanner::walk::with_worker_pool(threads, work);
+            } else {
+                work();
             }
             if needs_sort {
-                owned.sort_children(want_metric);
+                Arc::make_mut(&mut self.arena).sort_children(want_metric);
             }
         }
         self.apparent_size = apparent_size;
@@ -234,11 +294,22 @@ impl Tree {
 
     /// Re-rank children for `metric` in place.
     pub fn re_rank(&mut self, metric: Metric) {
-        self.reproject(
+        self.re_rank_with_threads(metric, None);
+    }
+
+    /// Like [`Self::re_rank`], scoping any required copy-on-write clone or
+    /// aggregation to `threads`.
+    pub fn re_rank_with_threads(
+        &mut self,
+        metric: Metric,
+        threads: Option<usize>,
+    ) {
+        self.reproject_with_threads(
             self.apparent_size,
             self.include_hidden,
             self.dedup_hardlinks,
             metric,
+            threads,
         );
     }
 

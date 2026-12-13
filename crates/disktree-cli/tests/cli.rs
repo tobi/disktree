@@ -144,3 +144,64 @@ fn streaming_mode_emits_valid_ndjson_records() {
     );
     assert!(lines.iter().any(|v| v["event"] == "leave_dir"));
 }
+
+#[test]
+fn scan_threads_flag_and_rayon_env_are_validated_and_accepted() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("item.bin"), vec![1u8; 1024]).expect("write");
+
+    let rejected = cli_bin()
+        .args([
+            "--scan-threads",
+            "0",
+            "--json",
+            temp.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --scan-threads 0");
+    assert!(
+        !rejected.status.success(),
+        "--scan-threads 0 should fail; stdout={}",
+        String::from_utf8_lossy(&rejected.stdout)
+    );
+
+    let explicit = cli_bin()
+        .args([
+            "--mode",
+            "memory",
+            "--scan-threads",
+            "1",
+            "--json",
+            "-a",
+            temp.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --scan-threads 1");
+    assert!(
+        explicit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&explicit.stdout).expect("json");
+    assert_eq!(doc["tree"]["apparent_bytes"], 1024);
+
+    let env_limited = cli_bin()
+        .env("RAYON_NUM_THREADS", "1")
+        .args([
+            "--mode",
+            "memory",
+            "--json",
+            "-a",
+            temp.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run with RAYON_NUM_THREADS=1");
+    assert!(
+        env_limited.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_limited.stderr)
+    );
+    let env_doc: Value =
+        serde_json::from_slice(&env_limited.stdout).expect("env json");
+    assert_eq!(env_doc["tree"]["apparent_bytes"], 1024);
+}

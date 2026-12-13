@@ -19,7 +19,8 @@ use disktree_core::removal::{
     detect_trash_backend, plan,
 };
 use disktree_core::scan::{
-    Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate, stamp_arena_at,
+    Known, ScanHandle, ScanOptions, ScanSnapshot, ScanUpdate,
+    stamp_arena_at_with_threads,
 };
 use disktree_core::space::{
     SpaceInfo, capacity_info, device_for, volume_root_for,
@@ -2438,12 +2439,13 @@ impl Disktree {
                 && !matches!(freshness, Freshness::Partial { .. })
             {
                 let is_fresh = matches!(freshness, Freshness::Fresh { .. });
-                let tree = Tree::from_arena(
+                let tree = Tree::from_arena_with_threads(
                     arena,
                     self.options.apparent_size,
                     self.options.include_hidden,
                     self.options.dedup_hardlinks,
                     self.options.metric,
+                    self.options.threads,
                 );
                 self.freshness = Some(freshness);
                 self.device = Some(format!("{host} · read-only · cached"));
@@ -2598,14 +2600,18 @@ impl Disktree {
                     self.device = self.remote.as_ref().map(|host| {
                         format!("{host}{ver} · read-only · live updating")
                     });
-                    let stamped_stale =
-                        Arc::new(stamp_arena_at(stale.tree.arena(), 1));
-                    let stale_tree = Tree::from_arena(
+                    let stamped_stale = Arc::new(stamp_arena_at_with_threads(
+                        stale.tree.arena(),
+                        1,
+                        self.options.threads,
+                    ));
+                    let stale_tree = Tree::from_arena_with_threads(
                         stamped_stale,
                         false,
                         true,
                         true,
                         self.options.metric,
+                        self.options.threads,
                     );
                     self.freshness = Some(Freshness::Stale {
                         oldest_at: 1,
@@ -2671,10 +2677,12 @@ impl Disktree {
                         let scanned_at = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
-                        let stamped_arena = Arc::new(stamp_arena_at(
-                            snapshot.tree.arena(),
-                            scanned_at,
-                        ));
+                        let stamped_arena =
+                            Arc::new(stamp_arena_at_with_threads(
+                                snapshot.tree.arena(),
+                                scanned_at,
+                                self.options.threads,
+                            ));
                         if let Some(host) = self.remote.clone() {
                             self.record_saved_ssh_host(&host);
                             if let Some(scanner) = &self.scanner {
@@ -2686,12 +2694,13 @@ impl Disktree {
                                 );
                             }
                         }
-                        let tree = Tree::from_arena(
+                        let tree = Tree::from_arena_with_threads(
                             stamped_arena,
                             false,
                             true,
                             true,
                             self.options.metric,
+                            self.options.threads,
                         );
                         self.clear_pending_arena();
                         self.freshness = Some(Freshness::Live { scanned_at });
@@ -2870,11 +2879,12 @@ impl Disktree {
                     && let Some(current_arena) = self.arena().cloned()
                 {
                     let root = current_arena.root_path().to_path_buf();
-                    let mut next = (*current_arena).clone();
+                    let mut next =
+                        current_arena.clone_with_threads(self.options.threads);
                     let mut changed = false;
                     for (path, sub) in spliced_arenas {
                         if path == root {
-                            next = (*sub).clone();
+                            next = sub.clone_with_threads(self.options.threads);
                             changed = true;
                         } else if let Ok(rel) = path.strip_prefix(&root) {
                             let parts: Vec<String> = rel
@@ -2893,9 +2903,10 @@ impl Disktree {
                         }
                     }
                     if changed {
-                        next.aggregate(
+                        next.aggregate_with_threads(
                             self.options.dedup_hardlinks,
                             self.options.include_hidden,
+                            self.options.threads,
                         );
                         self.pending_arena = Some(Arc::new(next));
                         self.pending_arena_flush = true;
@@ -2997,11 +3008,12 @@ impl Disktree {
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
         let style = self.path_style();
         if let Some(tree) = &mut self.tree {
-            Arc::make_mut(tree).reproject(
+            Arc::make_mut(tree).reproject_with_threads(
                 self.options.apparent_size,
                 self.options.include_hidden,
                 self.options.dedup_hardlinks,
                 self.options.metric,
+                self.options.threads,
             );
         }
         if let Some(tree) = &self.tree {
@@ -3038,12 +3050,13 @@ impl Disktree {
     ) {
         let directory = self.current_path();
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
-        let tree = Tree::from_arena(
+        let tree = Tree::from_arena_with_threads(
             arena,
             self.options.apparent_size,
             self.options.include_hidden,
             self.options.dedup_hardlinks,
             self.options.metric,
+            self.options.threads,
         );
         self.install_refresh(
             tree,
@@ -3066,7 +3079,10 @@ impl Disktree {
         cx: &mut Context<'_, Self>,
     ) {
         if scanned_metric != self.options.metric {
-            tree.re_rank(self.options.metric);
+            tree.re_rank_with_threads(
+                self.options.metric,
+                self.options.threads,
+            );
         }
         self.marks.refresh(
             &self.root_path,
@@ -3605,7 +3621,8 @@ impl Disktree {
         let Some(root_tree) = self.tree.as_ref() else {
             return true;
         };
-        let mut next = (**root_tree.arena()).clone();
+        let mut next =
+            root_tree.arena().clone_with_threads(self.options.threads);
         let mut applied = false;
         for patch in patches {
             if let Ok(rel) = patch.path.strip_prefix(&self.root_path) {
@@ -3614,7 +3631,10 @@ impl Disktree {
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
                 if parts.is_empty() {
-                    next = (**patch.tree.arena()).clone();
+                    next = patch
+                        .tree
+                        .arena()
+                        .clone_with_threads(self.options.threads);
                     applied = true;
                 } else if let Some(target_id) =
                     next.find_relative(parts.iter().map(String::as_str))
@@ -3626,12 +3646,13 @@ impl Disktree {
             }
         }
         if applied {
-            let updated = Tree::from_arena(
+            let updated = Tree::from_arena_with_threads(
                 Arc::new(next),
                 false,
                 true,
                 true,
                 self.options.metric,
+                self.options.threads,
             );
             let directory = self.current_path();
             let selected =
@@ -4557,7 +4578,10 @@ impl Disktree {
             // seconds and held two trees at once. Only a search or a
             // widening scan still reading the tree makes this a copy, and
             // then whichever of them finishes last frees the old one.
-            Arc::make_mut(tree).re_rank(self.options.metric);
+            Arc::make_mut(tree).re_rank_with_threads(
+                self.options.metric,
+                self.options.threads,
+            );
         }
         if let Some(tree) = &self.tree {
             self.marks.refresh(

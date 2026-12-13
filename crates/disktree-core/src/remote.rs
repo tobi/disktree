@@ -1106,7 +1106,12 @@ impl PostorderBuilder {
         Ok(())
     }
 
-    fn finish(mut self, metric: Metric, err_msg: &str) -> io::Result<Tree> {
+    fn finish(
+        mut self,
+        metric: Metric,
+        threads: Option<usize>,
+        err_msg: &str,
+    ) -> io::Result<Tree> {
         if self.stack.len() != 1 {
             return Err(io::Error::other(err_msg));
         }
@@ -1120,23 +1125,25 @@ impl PostorderBuilder {
         drop(self.dir_leaf_indices);
         drop(self.scratch);
         self.arena.finish_building_from(root_id);
-        Ok(Tree::from_arena(
+        Ok(Tree::from_arena_with_threads(
             Arc::new(self.arena),
             false,
             true,
             true,
             metric,
+            threads,
         ))
     }
 }
 
 pub fn read_snapshot(input: &mut impl BufRead) -> io::Result<Snapshot> {
-    read_snapshot_with_progress(input, &Shared::default())
+    read_snapshot_with_progress(input, &Shared::default(), None)
 }
 
 fn read_snapshot_with_progress(
     input: &mut impl BufRead,
     shared: &Shared,
+    threads: Option<usize>,
 ) -> io::Result<Snapshot> {
     let header: Header = receive(input)?;
     check_platform(&header.platform)?;
@@ -1245,8 +1252,11 @@ fn read_snapshot_with_progress(
                     &mut builder,
                     PostorderBuilder::new(header.root.clone()),
                 );
-                let stale_tree = stale_builder
-                    .finish(Metric::Bytes, "incomplete remote stale tree")?;
+                let stale_tree = stale_builder.finish(
+                    Metric::Bytes,
+                    threads,
+                    "incomplete remote stale tree",
+                )?;
                 progress.stale_snapshot = Some(Arc::new(Snapshot {
                     header: header.clone(),
                     tree: stale_tree,
@@ -1332,7 +1342,8 @@ fn read_snapshot_with_progress(
     progress.stage = Stage::Finalizing;
     progress.updated = Some(Instant::now());
     *shared.lock().expect("remote progress lock") = progress;
-    let tree = builder.finish(Metric::Bytes, "incomplete remote tree")?;
+    let tree =
+        builder.finish(Metric::Bytes, threads, "incomplete remote tree")?;
     Ok(Snapshot { header, tree })
 }
 
@@ -1342,6 +1353,14 @@ fn read_snapshot_with_progress(
 pub fn read_subtree_patch(
     input: &mut impl BufRead,
     metric: Metric,
+) -> io::Result<Option<SubtreePatch>> {
+    read_subtree_patch_with_threads(input, metric, None)
+}
+
+fn read_subtree_patch_with_threads(
+    input: &mut impl BufRead,
+    metric: Metric,
+    threads: Option<usize>,
 ) -> io::Result<Option<SubtreePatch>> {
     let mut line = String::new();
     let target_path = loop {
@@ -1411,7 +1430,8 @@ pub fn read_subtree_patch(
             &name, kind, bytes, files, modified, read_error, count,
         )?;
     }
-    let tree = builder.finish(metric, "incomplete remote subtree patch")?;
+    let tree =
+        builder.finish(metric, threads, "incomplete remote subtree patch")?;
     Ok(Some(SubtreePatch {
         path: target_path,
         tree,
@@ -1626,6 +1646,7 @@ impl RemoteScan {
         force_refresh: bool,
     ) -> io::Result<Self> {
         let metric = request.options.metric;
+        let threads = request.options.threads;
         Self::start(
             command,
             host,
@@ -1633,12 +1654,12 @@ impl RemoteScan {
             archive,
             force_refresh,
             true,
-            Some(metric),
+            Some((metric, threads)),
             move |input, progress| {
                 let mut snapshot =
-                    read_snapshot_with_progress(input, progress)?;
+                    read_snapshot_with_progress(input, progress, threads)?;
                 if metric != Metric::Bytes {
-                    snapshot.tree.re_rank(metric);
+                    snapshot.tree.re_rank_with_threads(metric, threads);
                 }
                 Ok(snapshot)
             },
@@ -1676,7 +1697,7 @@ impl<T: Send + 'static> RemoteJob<T> {
         archive: Option<crate::payload::Archive>,
         force_refresh: bool,
         full_duplex: bool,
-        patch_metric: Option<crate::tree::Metric>,
+        patch_config: Option<(crate::tree::Metric, Option<usize>)>,
         decode: impl FnOnce(
             &mut BufReader<std::process::ChildStdout>,
             &Shared,
@@ -1741,14 +1762,14 @@ impl<T: Send + 'static> RemoteJob<T> {
                 decode(&mut input, &live)
             })();
             if let Ok(value) = response {
-                if full_duplex && let Some(metric) = patch_metric {
+                if full_duplex && let Some((metric, threads)) = patch_config {
                     // Deliver the completed depth-4 snapshot immediately, then
                     // keep reading proactive depth-5 / on-demand `Focus`
                     // subtree patches until the client closes stdin.
                     let _ = tx.send(Ok(value));
-                    while let Ok(Some(patch)) =
-                        read_subtree_patch(&mut input, metric)
-                    {
+                    while let Ok(Some(patch)) = read_subtree_patch_with_threads(
+                        &mut input, metric, threads,
+                    ) {
                         if patch_tx.send(patch).is_err() {
                             break;
                         }
@@ -2420,7 +2441,7 @@ mod tests {
         let shared = Shared::default();
         let live = shared.clone();
         let worker = std::thread::spawn(move || {
-            read_snapshot_with_progress(&mut BufReader::new(input), &live)
+            read_snapshot_with_progress(&mut BufReader::new(input), &live, None)
         });
         output.write_all(header).unwrap();
         send(&mut output, &serde_json::json!({"enter": ""})).unwrap();
@@ -2485,9 +2506,12 @@ mod tests {
             let mut data = Vec::new();
             serve_session(session, &mut data).unwrap();
             let shared = Shared::default();
-            let snapshot =
-                read_snapshot_with_progress(&mut data.as_slice(), &shared)
-                    .unwrap();
+            let snapshot = read_snapshot_with_progress(
+                &mut data.as_slice(),
+                &shared,
+                None,
+            )
+            .unwrap();
             assert_eq!(
                 snapshot.tree.root().bytes(),
                 if dedup { 10 } else { 15 }

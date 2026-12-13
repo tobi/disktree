@@ -25,6 +25,10 @@ use crate::leaves::{
 use crate::names::{DirNameRef, LeafName, NameDict, hash_name};
 use crate::types::{Metric, NodeKind, SubtreeStatus};
 
+/// Minimum directory count before parallelizing `TreeArena` aggregation or
+/// deep clones across a bounded worker pool.
+pub const PARALLEL_MIN_DIRS: usize = 2048;
+
 #[cfg(test)]
 thread_local! {
     static REPLACE_HARDLINK_VISITS: std::cell::Cell<usize> =
@@ -486,10 +490,16 @@ pub struct TreeArena {
 
 impl Clone for TreeArena {
     fn clone(&self) -> Self {
-        let (dirs, (leaves, names)) = rayon::join(
-            || self.dirs.clone(),
-            || rayon::join(|| self.leaves.clone(), || self.names.clone()),
-        );
+        let (dirs, (leaves, names)) = if crate::walk::in_parallel_pool()
+            && self.dirs.len() >= PARALLEL_MIN_DIRS
+        {
+            rayon::join(
+                || self.dirs.clone(),
+                || rayon::join(|| self.leaves.clone(), || self.names.clone()),
+            )
+        } else {
+            (self.dirs.clone(), (self.leaves.clone(), self.names.clone()))
+        };
         Self {
             root_path: self.root_path.clone(),
             dirs,
@@ -2555,6 +2565,39 @@ impl TreeArena {
         Some(current)
     }
 
+    /// Clone this arena using a bounded worker pool sized by `threads`.
+    ///
+    /// Parallelizes only when the arena has at least [`PARALLEL_MIN_DIRS`]
+    /// directories and the effective budget exceeds `1`.
+    #[must_use]
+    pub fn clone_with_threads(&self, threads: Option<usize>) -> Self {
+        if self.dirs.len() >= PARALLEL_MIN_DIRS {
+            crate::walk::with_worker_pool(threads, || self.clone())
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Like [`Self::aggregate`], running any parallel leaf pass in a bounded
+    /// worker pool sized by `threads`.
+    ///
+    /// Parallelizes only when the arena has at least [`PARALLEL_MIN_DIRS`]
+    /// directories and the effective budget exceeds `1`.
+    pub fn aggregate_with_threads(
+        &mut self,
+        dedup_hardlinks: bool,
+        include_hidden: bool,
+        threads: Option<usize>,
+    ) {
+        if self.dirs.len() >= PARALLEL_MIN_DIRS {
+            crate::walk::with_worker_pool(threads, || {
+                self.aggregate(dedup_hardlinks, include_hidden);
+            });
+        } else {
+            self.aggregate(dedup_hardlinks, include_hidden);
+        }
+    }
+
     /// Derive every directory's `allocated_bytes`, `apparent_bytes`, `files`,
     /// `dirs`, and `modified` bottom-up from leaf entries, deduplicating
     /// hardlinks if requested, and optionally filtering hidden entries from
@@ -2687,7 +2730,9 @@ impl TreeArena {
                     };
 
                 chunk_leaves.clear();
-                if chunk_len >= 2048 {
+                if chunk_len >= PARALLEL_MIN_DIRS
+                    && crate::walk::in_parallel_pool()
+                {
                     (chunk_start..chunk_end)
                         .into_par_iter()
                         .map(compute_dir_leaves)
