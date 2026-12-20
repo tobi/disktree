@@ -144,3 +144,65 @@ fn streaming_mode_emits_valid_ndjson_records() {
     );
     assert!(lines.iter().any(|v| v["event"] == "leave_dir"));
 }
+
+#[test]
+fn metric_files_ranks_children_by_file_count() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = temp.path().join("cache");
+    let tree_dir = temp.path().join("tree");
+    // `big` wins on bytes, `many` on files.
+    fs::create_dir_all(tree_dir.join("big")).expect("mkdir big");
+    fs::create_dir_all(tree_dir.join("many")).expect("mkdir many");
+    fs::write(tree_dir.join("big/blob.bin"), vec![1u8; 1 << 20])
+        .expect("write blob");
+    for index in 0..8 {
+        fs::write(tree_dir.join(format!("many/{index}.txt")), b"x")
+            .expect("write small");
+    }
+
+    let top_child = |metric: &str| {
+        let out = cli_bin()
+            .args([
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--json",
+                "--metric",
+                metric,
+                "--depth",
+                "1",
+                "--top",
+                "1",
+                tree_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(doc["metric"], metric);
+        doc["tree"]["children"][0]["name"].clone()
+    };
+
+    assert_eq!(top_child("bytes"), "big");
+    assert_eq!(top_child("files"), "many");
+
+    let plain = cli_bin()
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--metric",
+            "files",
+            "--top",
+            "1",
+            tree_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("plain");
+    assert!(plain.status.success());
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("many/"), "{text}");
+    assert!(!text.contains("big/"), "{text}");
+}

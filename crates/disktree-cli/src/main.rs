@@ -19,7 +19,9 @@ use serde::Serialize;
 
 use crate::cli::{CacheAction, Cli, Command};
 use crate::format::{human_age, human_bytes};
-use crate::json_out::{build_document, write_ndjson_line, write_pretty};
+use crate::json_out::{
+    build_document, ranked_children, write_ndjson_line, write_pretty,
+};
 
 fn main() -> Result<()> {
     // Fast-path SSH remote protocol mode: skips clap/TUI startup and installs
@@ -145,6 +147,7 @@ fn main() -> Result<()> {
         )?;
         print_plain_summary(
             &snapshot,
+            metric,
             options.apparent_size,
             options.include_hidden,
             args.top.unwrap_or(20),
@@ -253,6 +256,7 @@ fn run_subcommand(
 
 fn print_plain_summary(
     snapshot: &disktree_scanner::ScanSnapshot,
+    metric: disktree_scanner::Metric,
     apparent: bool,
     include_hidden: bool,
     top_n: usize,
@@ -286,9 +290,8 @@ fn print_plain_summary(
         snapshot.stats.duration_ms,
     )?;
 
-    for id in arena
-        .children(arena.root())
-        .filter(|&kid| include_hidden || !arena.node(kid).hidden())
+    for id in ranked_children(arena, arena.root(), metric, include_hidden)
+        .into_iter()
         .take(top_n)
     {
         let node = arena.node(id);

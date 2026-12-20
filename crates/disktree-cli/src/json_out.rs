@@ -1,6 +1,7 @@
 //! Versioned JSON (`--json`) and newline-delimited JSON (`--ndjson` /
 //! `--stream`) output formatters.
 
+use std::cmp::Reverse;
 use std::io::{self, Write};
 
 use disktree_scanner::{
@@ -109,6 +110,7 @@ pub fn build_document(
     let tree = build_node(
         &snapshot.arena,
         snapshot.arena.root(),
+        metric,
         0,
         max_depth,
         top_n,
@@ -133,9 +135,30 @@ pub fn build_document(
     }
 }
 
+/// Direct children of `id` in `metric` order, hidden ones dropped unless
+/// asked for. The arena keeps children sorted by the scan's byte metric, so
+/// `--metric files` re-ranks them here; the stable sort keeps the byte order
+/// between directories holding the same number of files.
+pub fn ranked_children(
+    arena: &TreeArena,
+    id: NodeId,
+    metric: Metric,
+    include_hidden: bool,
+) -> Vec<NodeId> {
+    let mut kids: Vec<NodeId> = arena
+        .children(id)
+        .filter(|&kid| include_hidden || !arena.node(kid).hidden())
+        .collect();
+    if arena.sorted_metric() != Some(metric) {
+        kids.sort_by_key(|&kid| Reverse(arena.node(kid).value(metric)));
+    }
+    kids
+}
+
 fn build_node(
     arena: &TreeArena,
     id: NodeId,
+    metric: Metric,
     depth: usize,
     max_depth: Option<usize>,
     top_n: Option<usize>,
@@ -144,18 +167,16 @@ fn build_node(
     let node = arena.node(id);
     let mut children = Vec::new();
     if node.is_dir() && max_depth.is_none_or(|limit| depth < limit) {
-        let iter = arena
-            .children(id)
-            .filter(|&kid| include_hidden || !arena.node(kid).hidden());
-        let limited: Vec<NodeId> = match top_n {
-            Some(n) => iter.take(n).collect(),
-            None => iter.collect(),
-        };
-        children.reserve(limited.len());
-        for kid in limited {
+        let mut kids = ranked_children(arena, id, metric, include_hidden);
+        if let Some(n) = top_n {
+            kids.truncate(n);
+        }
+        children.reserve(kids.len());
+        for kid in kids {
             children.push(build_node(
                 arena,
                 kid,
+                metric,
                 depth + 1,
                 max_depth,
                 top_n,
