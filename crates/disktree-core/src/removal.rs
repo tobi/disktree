@@ -30,10 +30,21 @@ use crate::space::RemovalReading;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,
-    /// Bytes measured when the path was marked; used for the projection.
+    /// Bytes measured when the path was marked. The projection uses
+    /// [`Self::frees`].
     pub bytes: u64,
+    /// The part of `bytes` that stays on disk when every mark is removed: a
+    /// hardlinked file keeps its blocks while an unmarked name holds them.
+    pub held: u64,
     pub is_dir: bool,
     pub hidden: bool,
+}
+
+impl Target {
+    /// Bytes that come back when this target goes with the other marks.
+    pub const fn frees(&self) -> u64 {
+        self.bytes.saturating_sub(self.held)
+    }
 }
 
 /// How a removal should be carried out.
@@ -91,6 +102,18 @@ impl Plan {
         self.targets.iter().map(|target| target.bytes).sum()
     }
 
+    /// Bytes the targets free, on whichever volume: [`Self::bytes`] without
+    /// what an unmarked hardlink keeps on disk.
+    pub fn frees(&self) -> u64 {
+        self.targets.iter().map(Target::frees).sum()
+    }
+
+    /// Marked bytes that stay on disk because an unmarked hardlink holds
+    /// them.
+    pub fn held(&self) -> u64 {
+        self.bytes().saturating_sub(self.frees())
+    }
+
     /// Bytes the targets free on the volume `root` is on: the only ones the
     /// free space meter may add to that volume's projection.
     ///
@@ -111,7 +134,7 @@ impl Plan {
     /// either, since a projection the meter cannot stand behind is worse
     /// than a smaller one.
     pub fn unattributed(&self) -> u64 {
-        self.bytes().saturating_sub(self.reclaim + self.foreign)
+        self.frees().saturating_sub(self.reclaim + self.foreign)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -186,7 +209,7 @@ fn plan_against(targets: &[Target], root: &Path, mounts: &MountTable) -> Plan {
     // Which volume each target's bytes come back to. Only what comes back to
     // the scanned volume may be shown against its free space.
     for target in &plan.targets {
-        let bytes = target.bytes;
+        let bytes = target.frees();
         match crate::space::attribution(
             mounts.mounts.as_deref(),
             &plan.root,
@@ -1146,13 +1169,13 @@ fn run(
         };
         if outcome.is_ok() {
             removed += 1;
-            bytes = bytes.saturating_add(target.bytes);
+            bytes = bytes.saturating_add(target.frees());
         } else {
             failed += 1;
         }
         let _ = sender.send(RemovalEvent::Item {
             path: target.path.clone(),
-            bytes: target.bytes,
+            bytes: target.frees(),
             outcome: outcome.map_err(|error| error.to_string()),
         });
     }
@@ -1649,6 +1672,7 @@ mod tests {
         Target {
             path: path.to_path_buf(),
             bytes,
+            held: 0,
             is_dir: path.is_dir(),
             hidden: false,
         }
@@ -1850,6 +1874,18 @@ mod tests {
         assert_eq!(plan.bytes(), 700);
         assert_eq!(plan.reclaim(), 100, "the Btrfs subvolume is this disk");
         assert_eq!(plan.foreign(), 600, "another disk, and a snapshot");
+        assert_eq!(plan.unattributed(), 0);
+
+        // What an unmarked hardlink holds comes back nowhere: it is in the
+        // size of the marks and in no projection.
+        let linked = marked.map(|target| Target {
+            held: target.bytes / 4,
+            ..target
+        });
+        let plan = plan_against(&linked, Path::new("/"), &mounts);
+        assert_eq!(plan.bytes(), 700);
+        assert_eq!((plan.frees(), plan.held()), (525, 175));
+        assert_eq!((plan.reclaim(), plan.foreign()), (75, 450));
         assert_eq!(plan.unattributed(), 0);
 
         // A mark inside another is removed with it, so its bytes are counted
@@ -2654,7 +2690,10 @@ mod tests {
         let plan = plan(
             &[
                 target(&root.join("a/b"), 0),
-                target(&root.join("a/c.bin"), 20),
+                Target {
+                    held: 5,
+                    ..target(&root.join("a/c.bin"), 20)
+                },
                 target(&root.join("absent"), 0),
             ],
             root,
@@ -2674,11 +2713,15 @@ mod tests {
         }
 
         assert!(matches!(events[0], RemovalEvent::Start { total: 3 }));
-        let items = events
+        let mut items: Vec<u64> = events
             .iter()
-            .filter(|event| matches!(event, RemovalEvent::Item { .. }))
-            .count();
-        assert_eq!(items, 3);
+            .filter_map(|event| match event {
+                RemovalEvent::Item { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .collect();
+        items.sort_unstable();
+        assert_eq!(items, [0, 0, 15], "without what a link holds");
         match events.last() {
             Some(RemovalEvent::Done {
                 removed,
@@ -2688,7 +2731,7 @@ mod tests {
             }) => {
                 assert_eq!(*removed, 2);
                 assert_eq!(*failed, 1);
-                assert_eq!(*bytes, 20);
+                assert_eq!(*bytes, 15);
             }
             other => panic!("expected Done, got {other:?}"),
         }

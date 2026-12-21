@@ -325,6 +325,16 @@ impl Tree {
         self.classes = classes;
     }
 
+    /// For each of `picked`, the bytes charged inside it that stay on disk
+    /// when all of `picked` are removed; see
+    /// [`TreeArena::bytes_held_by_links`].
+    pub fn bytes_held_by_links(&self, picked: &[NodeId]) -> Vec<u64> {
+        self.arena.bytes_held_by_links(
+            picked,
+            Metric::Bytes.to_scanner(self.apparent_size),
+        )
+    }
+
     /// Convenience forwarding to [`Node::resolve`].
     #[inline]
     pub fn resolve(&self, crumbs: &[usize]) -> Option<Node<'_>> {

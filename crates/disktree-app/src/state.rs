@@ -1524,13 +1524,8 @@ impl Disktree {
             handle.cancel();
         }
         app.scan_epoch += 1;
-        app.marks.refresh(
-            &app.root_path,
-            tree.root(),
-            app.options.metric,
-            app.path_style(),
-        );
         app.tree = Some(Arc::new(tree));
+        app.refresh_marks();
         app.pending_arena = None;
         app.cache = None;
         app.refresh_insights();
@@ -2702,13 +2697,8 @@ impl Disktree {
                                 tree, metric, &directory, selected, cx,
                             );
                         } else {
-                            self.marks.refresh(
-                                &self.root_path,
-                                tree.root(),
-                                self.options.metric,
-                                self.path_style(),
-                            );
                             discard(self.tree.replace(Arc::new(tree)));
+                            self.refresh_marks();
                             self.refresh_insights();
                             self.select_largest(cx);
                         }
@@ -2945,14 +2935,8 @@ impl Disktree {
             self.device = device_for(&self.root_path);
             self.file_table = file_table_readable(&self.root_path);
         }
-        let metric = self.options.metric;
-        self.marks.refresh(
-            &self.root_path,
-            tree.root(),
-            metric,
-            self.path_style(),
-        );
         discard(self.tree.replace(Arc::new(tree)));
+        self.refresh_marks();
         self.cache = None;
         self.refresh_insights();
         self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
@@ -2995,7 +2979,6 @@ impl Disktree {
     fn reproject_in_place(&mut self, cx: &mut Context<'_, Self>) {
         let directory = self.current_path();
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
-        let style = self.path_style();
         if let Some(tree) = &mut self.tree {
             Arc::make_mut(tree).reproject(
                 self.options.apparent_size,
@@ -3004,14 +2987,7 @@ impl Disktree {
                 self.options.metric,
             );
         }
-        if let Some(tree) = &self.tree {
-            self.marks.refresh(
-                &self.root_path,
-                tree.root(),
-                self.options.metric,
-                style,
-            );
-        }
+        self.refresh_marks();
         self.clear_filter();
         self.crumb_menu = None;
         self.cache = None;
@@ -3068,13 +3044,8 @@ impl Disktree {
         if scanned_metric != self.options.metric {
             tree.re_rank(self.options.metric);
         }
-        self.marks.refresh(
-            &self.root_path,
-            tree.root(),
-            self.options.metric,
-            self.path_style(),
-        );
         discard(self.tree.replace(Arc::new(tree)));
+        self.refresh_marks();
         self.clear_filter();
         self.crumb_menu = None;
         self.cache = None;
@@ -3979,7 +3950,36 @@ impl Disktree {
                 ));
             }
         }
+        self.settle_marked_links();
         cx.notify();
+    }
+
+    /// Read the marks again from the tree that is now on screen.
+    fn refresh_marks(&mut self) {
+        let style = self.path_style();
+        if let Some(tree) = &self.tree {
+            self.marks.refresh(
+                &self.root_path,
+                tree.root(),
+                self.options.metric,
+                style,
+            );
+        }
+        self.settle_marked_links();
+    }
+
+    /// One mark more or less can leave a hardlinked file its last name, or
+    /// take that name away, so what the others give back changes with it.
+    fn settle_marked_links(&mut self) {
+        // A followed link has the identity of the file it leads to and holds
+        // none of its blocks: the tree does not tell it from another name.
+        if self.options.follow_links {
+            return;
+        }
+        let style = self.path_style();
+        if let Some(tree) = &self.tree {
+            self.marks.settle_links(&self.root_path, tree, style);
+        }
     }
 
     /// The marked directory `path` is inside, if any; never `path` itself.
@@ -3999,12 +3999,14 @@ impl Disktree {
             hidden: is_hidden(&path, self.path_style()),
             path,
             bytes: node.bytes(),
+            held: 0,
             is_dir: node.is_dir(),
         })
     }
 
     pub fn unmark(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
         self.marks.remove(path);
+        self.settle_marked_links();
         cx.notify();
     }
 
@@ -4551,7 +4553,6 @@ impl Disktree {
         let directory = self.current_path();
         let selected = self.selected.as_deref().and_then(|c| self.path_at(c));
         self.options.metric = self.options.metric.toggled();
-        let style = self.path_style();
         if let Some(tree) = &mut self.tree {
             // Re-ranked in place: copying a disk's millions of nodes took
             // seconds and held two trees at once. Only a search or a
@@ -4559,14 +4560,7 @@ impl Disktree {
             // then whichever of them finishes last frees the old one.
             Arc::make_mut(tree).re_rank(self.options.metric);
         }
-        if let Some(tree) = &self.tree {
-            self.marks.refresh(
-                &self.root_path,
-                tree.root(),
-                self.options.metric,
-                style,
-            );
-        }
+        self.refresh_marks();
         self.crumbs = self.crumbs_for_path(&directory).unwrap_or_default();
         self.selected = selected.and_then(|path| self.crumbs_for_path(&path));
         self.forget_hover();
