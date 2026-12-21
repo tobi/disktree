@@ -751,6 +751,129 @@ fn keys_walk_the_tree_and_mark_what_is_selected(cx: &mut TestAppContext) {
     assert_eq!(marks[0].bytes, 300_000);
 }
 
+/// Package stores and backups hold one file under many names. Removing one
+/// name gives nothing back, so nothing may be promised for it until every
+/// name the scan saw is marked.
+#[gpui_kit::test]
+fn a_file_with_another_name_left_behind_is_not_projected(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init_theme);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let root = temp.path();
+    for directory in ["store", "project/deps"] {
+        std::fs::create_dir_all(root.join(directory)).expect("mkdir");
+    }
+    let shared = root.join("store/shared.bin");
+    std::fs::write(&shared, vec![b'x'; 300_000]).expect("write");
+    std::fs::hard_link(&shared, root.join("project/deps/shared.bin"))
+        .expect("hard link");
+    std::fs::write(root.join("store/own.bin"), vec![b'x'; 1_000])
+        .expect("write");
+    std::fs::write(root.join("project/own.bin"), vec![b'x'; 1_000])
+        .expect("write");
+    let (view, cx) = view_over(root, cx);
+    draw(cx);
+
+    // Which name is charged depends on the listing order; the promise must
+    // not. Marks go on in both orders, and one comes off again: from the
+    // tile, and from the list.
+    let crumbs = |app: &Disktree, name: &str| {
+        app.crumbs_for_path(&app.root_path.join(name))
+            .expect("the directory")
+    };
+    for (first, second, tile) in [
+        ("store", "project", true),
+        ("project", "store", true),
+        ("store", "project", false),
+        ("project", "store", false),
+    ] {
+        update(&view, cx, |app, cx| {
+            for (name, promised) in [(first, 1_000), (second, 302_000)] {
+                app.toggle_mark(&crumbs(app, name), cx);
+                assert_eq!(app.plan().reclaim(), promised, "marked {name}");
+            }
+            assert_eq!(app.plan().bytes(), 302_000);
+            assert_eq!(crate::views::not_counted(&app.plan()), None);
+            if tile {
+                app.toggle_mark(&crumbs(app, first), cx);
+            } else {
+                app.unmark(&app.root_path.join(first), cx);
+            }
+            assert_eq!(app.plan().reclaim(), 1_000, "kept {first}");
+            app.clear_marks(cx);
+        });
+    }
+
+    // The one that is charged says what it leaves, and still does when the
+    // marks are read again from a tree in another order.
+    update(&view, cx, |app, cx| {
+        let charged = ["store", "project"]
+            .into_iter()
+            .find(|name| {
+                app.node_at(&crumbs(app, name))
+                    .is_some_and(|node| node.bytes() == 301_000)
+            })
+            .expect("one of them is charged");
+        app.toggle_mark(&crumbs(app, charged), cx);
+        for _ in 0..2 {
+            let plan = app.plan();
+            assert_eq!((plan.bytes(), plan.reclaim()), (301_000, 1_000));
+            assert_eq!(
+                crate::views::not_counted(&plan),
+                Some("293 KiB hardlinked elsewhere".to_owned())
+            );
+            let warning = crate::views::delete_warning(&plan);
+            assert!(warning.starts_with("This frees 1000 B."), "{warning}");
+            app.toggle_metric(cx);
+        }
+        app.clear_marks(cx);
+        app.toggle_mark(&crumbs(app, "store"), cx);
+    });
+
+    // The other name goes away under a mark: a new scan finds the last one.
+    std::fs::remove_file(root.join("project/deps/shared.bin")).expect("rm");
+    update(&view, cx, Disktree::refresh_scan);
+    finish_scan(&view, cx);
+    assert_eq!(read(&view, cx, |app| app.plan().reclaim()), 301_000);
+}
+
+/// With links followed, a symbolic link is listed as the file it leads to. It
+/// is not a name that keeps the file, so nothing may be held back for it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_followed_link_does_not_hold_the_file_it_leads_to(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let root = temp.path().to_path_buf();
+    for directory in ["real", "latest"] {
+        std::fs::create_dir(root.join(directory)).expect("mkdir");
+    }
+    let file = root.join("real/one.bin");
+    std::fs::write(&file, vec![b'x'; 300_000]).expect("write");
+    // A second name, so that a Linux listing records which file it is.
+    std::fs::hard_link(&file, root.join("real/two.bin")).expect("hard link");
+    std::os::unix::fs::symlink(&file, root.join("latest/one.bin"))
+        .expect("symlink");
+    let options = ScanOptions {
+        follow_links: true,
+        ..options()
+    };
+    let tree = scan(&root, options).expect("scan");
+    let (view, cx) = cx.add_window_view(move |_, cx| {
+        Disktree::with_tree(root.clone(), tree, options, 3, cx)
+    });
+    update(&view, cx, |app, cx| {
+        for name in ["real", "latest"] {
+            let path = app.root_path.join(name);
+            let crumbs = app.crumbs_for_path(&path).expect("the directory");
+            app.toggle_mark(&crumbs, cx);
+            assert_eq!(app.plan().held(), 0, "marked {name}");
+            app.clear_marks(cx);
+        }
+    });
+}
+
 #[gpui_kit::test]
 fn disk_section_distinguishes_purgeable_capacity_from_free_blocks(
     cx: &mut TestAppContext,
@@ -1526,6 +1649,7 @@ fn the_review_screen_switches_removal_mode(cx: &mut TestAppContext) {
         app.marks.toggle(disktree_core::removal::Target {
             path: temp.path().join("junk"),
             bytes: 300_000,
+            held: 0,
             is_dir: true,
             hidden: false,
         });
@@ -1559,6 +1683,7 @@ fn the_review_screen_copies_the_list_as_an_agent_prompt(
         app.marks.toggle(disktree_core::removal::Target {
             path: junk.clone(),
             bytes: 300_000,
+            held: 0,
             is_dir: true,
             hidden: false,
         });
@@ -1602,6 +1727,7 @@ fn remote_review_copies_host_guarded_script_and_prompt(
         app.marks.toggle(disktree_core::removal::Target {
             path: junk.clone(),
             bytes: 300_000,
+            held: 0,
             is_dir: true,
             hidden: false,
         });
@@ -1704,6 +1830,7 @@ fn escape_in_the_delete_dialog_cancels(cx: &mut TestAppContext) {
         app.marks.toggle(disktree_core::removal::Target {
             path: temp.path().join("junk"),
             bytes: 300_000,
+            held: 0,
             is_dir: true,
             hidden: false,
         });
