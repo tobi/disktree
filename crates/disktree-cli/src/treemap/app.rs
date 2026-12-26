@@ -182,7 +182,6 @@ pub struct App {
     pub run_summary: RunSummary,
     pub run_log: Vec<(PathBuf, Result<(), String>)>,
     pub measured_gain: Option<i128>,
-    pub baseline_space: Option<SpaceInfo>,
     pub notice: Option<String>,
     pub search_open: bool,
     pub search: String,
@@ -247,7 +246,6 @@ impl App {
             run_summary: RunSummary::default(),
             run_log: Vec::new(),
             measured_gain: None,
-            baseline_space: None,
             notice: None,
             search_open: false,
             search: String::new(),
@@ -383,10 +381,12 @@ impl App {
                         self.run_log.push((path, outcome));
                     }
                     RemovalEvent::Done {
+                        measured_change,
                         removed,
                         bytes,
                         failed,
                     } => {
+                        self.measured_gain = measured_change;
                         self.run_summary.removed = removed;
                         self.run_summary.bytes = bytes;
                         self.run_summary.failed = failed;
@@ -402,12 +402,6 @@ impl App {
                     })
                 });
                 let _ = self.refresh_space();
-                self.measured_gain = self.baseline_space.zip(self.space).map(
-                    |(before, after)| {
-                        i128::from(after.available)
-                            - i128::from(before.available)
-                    },
-                );
                 self.screen = Screen::Done;
                 self.start_scan();
             }
@@ -1398,7 +1392,7 @@ impl App {
             self.screen = Screen::Review;
             return;
         }
-        self.baseline_space = self.space;
+        self.measured_gain = None;
         self.run_cancelled = false;
         self.run_summary = RunSummary {
             total: plan.targets.len(),

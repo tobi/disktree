@@ -2053,6 +2053,7 @@ mod tests {
             total: 100,
             free: 25,
             available: 25,
+            important_available: None,
         });
         app.marks.push(Target {
             path: root.join("cache"),
@@ -2260,6 +2261,7 @@ mod tests {
                 total: 100,
                 free: 25,
                 available: 25,
+                important_available: None,
             }),
         }];
         let mut terminal =
