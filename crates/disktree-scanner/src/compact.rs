@@ -285,10 +285,16 @@ impl fmt::Debug for ChunkedBytes {
 
 impl Clone for ChunkedBytes {
     fn clone(&self) -> Self {
-        let (chunks, overflow) = rayon::join(
-            || self.chunks.par_iter().cloned().collect(),
-            || self.overflow.par_iter().cloned().collect(),
-        );
+        let (chunks, overflow) = if crate::walk::in_parallel_pool()
+            && (self.chunks.len() > 1 || self.overflow.len() > 1)
+        {
+            rayon::join(
+                || self.chunks.par_iter().cloned().collect(),
+                || self.overflow.par_iter().cloned().collect(),
+            )
+        } else {
+            (self.chunks.clone(), self.overflow.clone())
+        };
         Self {
             chunks,
             overflow,
@@ -443,10 +449,16 @@ impl fmt::Debug for ChunkedStrings {
 
 impl Clone for ChunkedStrings {
     fn clone(&self) -> Self {
-        let (chunks, overflow) = rayon::join(
-            || self.chunks.par_iter().cloned().collect(),
-            || self.overflow.par_iter().cloned().collect(),
-        );
+        let (chunks, overflow) = if crate::walk::in_parallel_pool()
+            && (self.chunks.len() > 1 || self.overflow.len() > 1)
+        {
+            rayon::join(
+                || self.chunks.par_iter().cloned().collect(),
+                || self.overflow.par_iter().cloned().collect(),
+            )
+        } else {
+            (self.chunks.clone(), self.overflow.clone())
+        };
         Self { chunks, overflow }
     }
 }

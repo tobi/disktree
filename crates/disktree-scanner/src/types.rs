@@ -260,7 +260,8 @@ pub struct ScanOptions {
     pub max_depth: Option<usize>,
     /// Deduplicate hardlinked files (`nlink > 1`) so bytes are counted once.
     pub dedup_hardlinks: bool,
-    /// Optional explicit worker count; `None` uses available parallelism.
+    /// Optional explicit worker count; `None` honors `RAYON_NUM_THREADS` or
+    /// the automatic worker heuristic.
     pub threads: Option<usize>,
     /// Directory-enumeration / metadata strategy (`Auto` by default).
     #[serde(default)]

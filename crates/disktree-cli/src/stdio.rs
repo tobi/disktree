@@ -686,7 +686,11 @@ fn build_summary_root(
     for (name, sub) in summaries {
         combined.graft_subtree(combined.root(), sub, Some(name));
     }
-    combined.aggregate(options.dedup_hardlinks, options.include_hidden);
+    combined.aggregate_with_threads(
+        options.dedup_hardlinks,
+        options.include_hidden,
+        options.threads,
+    );
     combined
 }
 
@@ -842,7 +846,7 @@ fn prune_subtree_arena(
         }
     }
     out.finish_building();
-    out.aggregate(false, options.include_hidden);
+    out.aggregate_with_threads(false, options.include_hidden, options.threads);
     out
 }
 

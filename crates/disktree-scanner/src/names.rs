@@ -150,10 +150,19 @@ impl Default for NameDict {
 
 impl Clone for NameDict {
     fn clone(&self) -> Self {
-        let (strings, (ids, dir_inline)) = rayon::join(
-            || self.strings.clone(),
-            || rayon::join(|| self.ids.clone(), || self.dir_inline.clone()),
-        );
+        let (strings, (ids, dir_inline)) = if crate::walk::in_parallel_pool()
+            && self.ids.len() >= crate::tree::PARALLEL_MIN_DIRS
+        {
+            rayon::join(
+                || self.strings.clone(),
+                || rayon::join(|| self.ids.clone(), || self.dir_inline.clone()),
+            )
+        } else {
+            (
+                self.strings.clone(),
+                (self.ids.clone(), self.dir_inline.clone()),
+            )
+        };
         Self {
             strings,
             ids,
