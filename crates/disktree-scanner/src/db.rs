@@ -272,21 +272,20 @@ impl CacheDb {
         options: &ScanOptions,
         scanned_at: u64,
     ) -> Result<(), FallbackReason> {
-        if arenas.is_empty() {
-            return Ok(());
-        }
-        check_cache_headroom(&self.path, self.min_free_headroom)?;
-
         let host_key = host.as_db_key();
         let planned: Vec<(String, Vec<NodeId>, &TreeArena)> = arenas
             .iter()
-            .map(|&arena| {
-                let canonical_root = normalize_path(arena.root_path());
+            .filter_map(|&arena| {
+                let canonical_root = cache_key(arena.root_path())?;
                 let counts = arena.dir_subtree_counts();
                 let shard_nodes = choose_shard_roots(arena, &counts);
-                (canonical_root, shard_nodes, arena)
+                Some((canonical_root, shard_nodes, arena))
             })
             .collect();
+        if planned.is_empty() {
+            return Ok(());
+        }
+        check_cache_headroom(&self.path, self.min_free_headroom)?;
 
         let txn = self
             .db
@@ -553,7 +552,9 @@ impl CacheDb {
         policy: &CachePolicy,
     ) -> Result<Option<CachedSubtree>, FallbackReason> {
         let host_key = host.as_db_key();
-        let normalized = normalize_path(root_path);
+        let Some(normalized) = cache_key(root_path) else {
+            return Ok(None);
+        };
         let ttl_secs = policy.ttl.as_secs();
         let max_stale_secs = policy.max_stale.map(|d| d.as_secs());
 
@@ -698,6 +699,9 @@ impl CacheDb {
                 rel_parts.reverse();
                 if let Some(target_node) = anc_arena
                     .find_relative(rel_parts.iter().map(String::as_str))
+                    // Found by the name it is displayed as, which may stand
+                    // for another one.
+                    && !has_lossy_name(&anc_arena, target_node)
                 {
                     let mut sub = anc_arena.extract_subtree(target_node);
                     drop(anc_arena);
@@ -1180,7 +1184,9 @@ fn choose_shard_roots(arena: &TreeArena, counts: &[u32]) -> Vec<NodeId> {
 
     while let Some((node_id, depth)) = stack.pop() {
         let node = arena.node(node_id);
-        if !node.is_dir() {
+        // A shard is found by its path, and no path at or beneath a lossy
+        // name is a key (see `cache_key`): it stays in the shard above.
+        if !node.is_dir() || node.lossy_name() {
             continue;
         }
         let count = counts[node_id.dir_index() as usize];
@@ -1198,6 +1204,14 @@ fn choose_shard_roots(arena: &TreeArena, counts: &[u32]) -> Vec<NodeId> {
     }
 
     shards
+}
+
+/// Whether `node`, or a directory above it, is displayed with U+FFFD in place
+/// of bytes that are not UTF-8.
+#[cfg(feature = "cache-db")]
+fn has_lossy_name(arena: &TreeArena, node: NodeId) -> bool {
+    std::iter::successors(Some(node), |id| arena.node(*id).parent)
+        .any(|id| arena.node(id).lossy_name())
 }
 
 #[cfg(feature = "cache-db")]
@@ -1809,6 +1823,16 @@ fn make_host_record(
 pub fn normalize_path(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     normalize_path_lexical(&resolved)
+}
+
+/// The key `path` is cached under, or `None` when it is not UTF-8. Keys are
+/// strings: two names that differ only in the bytes U+FFFD replaces would
+/// share one, and each directory would be shown with the other's contents.
+#[cfg(feature = "cache-db")]
+fn cache_key(path: &Path) -> Option<String> {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolved.to_str()?;
+    Some(normalize_path_lexical(&resolved))
 }
 
 /// Normalize a path that may already have been deleted by canonicalizing its

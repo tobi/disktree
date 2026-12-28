@@ -410,3 +410,75 @@ fn pause_gate_blocks_background_until_immediate_resumes() {
     handle.join().expect("join");
     assert_eq!(passed.load(Ordering::SeqCst), 1, "worker must resume");
 }
+
+// Not on macOS: APFS and HFS+ refuse a name that is not valid UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn directories_that_differ_only_in_lossy_bytes_keep_their_own_sizes() {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("tree");
+    // Latin-1 `caf\xe9` and `caf\xe8`, and the name both are displayed as;
+    // with enough entries to be stored on their own, and with too few.
+    let mut dirs = Vec::new();
+    for (parent, count) in [("many", 100), ("few", 3)] {
+        for (name, size) in [
+            (b"caf\xe9".to_vec(), 12_000),
+            (b"caf\xe8".to_vec(), 8_000),
+            ("caf\u{fffd}".into(), 4_000),
+        ] {
+            let dir = root
+                .join(parent)
+                .join(std::ffi::OsString::from_vec(name))
+                .join("sub");
+            fs::create_dir_all(&dir).expect("mkdir");
+            for i in 0..count {
+                fs::write(dir.join(i.to_string()), vec![0u8; size])
+                    .expect("write");
+            }
+            dirs.push((dir, count * size as u64));
+        }
+    }
+    let total = 103 * 24_000;
+
+    let scanner = Scanner::new(
+        StorageMode::Persistent {
+            path: temp.path().join("lossy.redb"),
+            strict: true,
+        },
+        zero_headroom_policy(),
+    )
+    .expect("scanner");
+    let scan_with = |path: &std::path::Path, force_refresh| {
+        let policy = CachePolicy {
+            force_refresh,
+            ..zero_headroom_policy()
+        };
+        scanner
+            .scan_blocking(path, ScanOptions::default(), policy, false)
+            .expect("scan")
+    };
+    let scan = |path: &std::path::Path| scan_with(path, false);
+
+    assert_eq!(scan(&root).stats.apparent_bytes, total);
+    // Twice: once over what the scan of `root` stored, once over what the
+    // scans of the others did.
+    for _ in 0..2 {
+        for (sub, bytes) in &dirs {
+            for path in [sub.parent().expect("parent"), sub] {
+                let got = scan(path).stats.apparent_bytes;
+                assert_eq!(got, *bytes, "{}", path.display());
+            }
+        }
+    }
+    assert_eq!(scan(&root).stats.apparent_bytes, total);
+    // Nor does reading one of them again change what the root's shard holds.
+    for (sub, _) in &dirs {
+        scan_with(sub.parent().expect("parent"), true);
+        assert_eq!(scan(&root).stats.apparent_bytes, total);
+    }
+    // A valid name that happens to hold U+FFFD is a key like any other.
+    let cached = scan(&dirs[2].0);
+    assert!(matches!(cached.freshness, Freshness::Fresh { .. }));
+}
