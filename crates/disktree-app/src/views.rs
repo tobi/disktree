@@ -4,7 +4,7 @@
 //! always exactly what the state says — there is no second copy of anything to
 //! keep in sync.
 
-use disktree_core::classify::Category;
+use disktree_core::classify::{Category, dev_cache_info};
 use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{Plan, RemovalMode, Target};
@@ -2273,11 +2273,22 @@ fn selection_section(
         let kind = node.reclaim().map_or_else(
             || node.category().label().to_string(),
             |reason| {
-                format!(
-                    "{} \u{00b7} {}",
-                    node.category().label(),
-                    reason.label()
-                )
+                let tool = app.tree().and_then(|tree| {
+                    let chain = tree.resolve_chain(&target);
+                    let len = chain.len();
+                    let parent = len
+                        .checked_sub(2)
+                        .and_then(|i| chain.get(i))
+                        .map(|n| n.name());
+                    let grandparent = len
+                        .checked_sub(3)
+                        .and_then(|i| chain.get(i))
+                        .map(|n| n.name());
+                    dev_cache_info(node.name(), parent, grandparent, reason)
+                        .map(|info| info.label)
+                });
+                let head = tool.unwrap_or_else(|| node.category().label());
+                format!("{head} \u{00b7} {}", reason.label())
             },
         );
         widgets::figure("Kind", kind, theme.bright, cx)
@@ -2371,6 +2382,11 @@ fn worth_section(
         };
         let (title, detail) = insight_text(app, candidate);
         let accent = palette::category_accent(theme, node.category());
+        let detail_color = if candidate.finding.is_bloated() {
+            theme.warning
+        } else {
+            theme.secondary.opacity(0.8)
+        };
         let active = selected.as_deref() == Some(candidate.crumbs.as_slice());
         let crumbs = candidate.crumbs.clone();
         section = section.child(
@@ -2407,7 +2423,7 @@ fn worth_section(
                         .child(
                             div()
                                 .text_size(text::CAPTION)
-                                .text_color(theme.secondary.opacity(0.8))
+                                .text_color(detail_color)
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -2503,7 +2519,26 @@ fn insight_text(app: &Disktree, candidate: &Candidate) -> (String, String) {
         chain.iter().skip(1).map(|node| node.name()).collect();
     let tail = names[names.len().saturating_sub(2)..].join("/");
     match &candidate.finding {
-        Finding::Reclaimable(reason) => (tail, reason.label().to_string()),
+        Finding::Reclaimable {
+            reason,
+            tool,
+            bloated,
+            stale_days,
+        } => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(label) = tool {
+                parts.push((*label).to_owned());
+            }
+            if *bloated {
+                parts.push("bloated".to_owned());
+            }
+            if let Some(days) = stale_days {
+                parts.push(format!("{days} d old"));
+            } else {
+                parts.push(reason.label().to_owned());
+            }
+            (tail, parts.join(" \u{00b7} "))
+        }
         Finding::Worktrees { count, oldest_days } => (
             tail,
             format!(
