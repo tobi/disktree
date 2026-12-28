@@ -25,6 +25,8 @@ mod views;
 mod widgets;
 
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::{cell::Cell, rc::Rc};
 #[cfg(target_os = "macos")]
 use std::{
     io::IsTerminal as _,
@@ -162,6 +164,11 @@ fn run() -> Result<()> {
     let title_style =
         disktree_core::path_style::PathStyle::of(args.remote.is_some());
 
+    #[cfg(target_os = "linux")]
+    let startup_error = Rc::new(Cell::new(None));
+    #[cfg(target_os = "linux")]
+    let launch_error = Rc::clone(&startup_error);
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -234,7 +241,23 @@ fn run() -> Result<()> {
                         })
                     },
                 )
-                .expect("open the disktree window");
+                .context("open the disktree window");
+
+            #[cfg(target_os = "linux")]
+            let window = match window {
+                Ok(window) => window,
+                Err(error) => {
+                    launch_error.set(Some(error.context(
+                        "If a compatible GPU is unavailable, try a software \
+                         Vulkan driver such as Mesa Lavapipe",
+                    )));
+                    // Wait until the event loop starts before stopping it.
+                    cx.spawn(async |cx| cx.update(|app| app.quit())).detach();
+                    return;
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let window = window.expect("window startup failed");
 
             // The treemap owns the keyboard from the first frame; there is no
             // text field to focus first.
@@ -244,6 +267,10 @@ fn run() -> Result<()> {
             });
             cx.activate(true);
         });
+    #[cfg(target_os = "linux")]
+    if let Some(error) = startup_error.take() {
+        return Err(error);
+    }
     Ok(())
 }
 
