@@ -2539,7 +2539,14 @@ impl Disktree {
     ) {
         // A stable SSH alias can be repointed to a different machine.
         // Old marks must not acquire that machine's freshly captured guard.
-        if self.remote_identity != identity && !self.marks.is_empty() {
+        // An IP-only change (DHCP, VPN, or an older cache without `ip`) does
+        // not mean a different machine when hostname and machine-id match.
+        let changed = match (&self.remote_identity, &identity) {
+            (Some(old), Some(new)) => !old.same_machine(new),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed && !self.marks.is_empty() {
             self.marks.clear();
             self.notice = Some((
                 "Remote identity changed; previous marks were cleared.".into(),
@@ -5219,23 +5226,14 @@ impl Disktree {
             cx.notify();
             return;
         }
-        let mut prompt = if let Some(host) = &self.remote {
-            let fallback_identity;
-            let identity = if let Some(id) = self.remote_identity.as_ref() {
-                Some(id)
-            } else {
-                fallback_identity = disktree_core::identity::HostIdentity {
-                    hostname: host.clone(),
-                    machine_id: None,
-                };
-                Some(&fallback_identity)
-            };
+        let prompt = if let Some(host) = &self.remote {
             disktree_core::export::agent_prompt_for(
                 &plan.targets,
                 &self.root_path,
                 self.space,
                 &self.remote_platform,
-                identity,
+                self.remote_identity.as_ref(),
+                Some(host.as_str()),
             )
         } else {
             disktree_core::export::agent_prompt(
@@ -5244,15 +5242,6 @@ impl Disktree {
                 self.space,
             )
         };
-        if let Some(host) = &self.remote {
-            prompt = format!(
-                "The scan is from remote SSH host {host} ({}), NOT this \
-                 computer. All paths below belong to that server. Connect \
-                 via SSH; verify the host and paths before acting. \
-                 Free space is a snapshot, not live.\n\n{prompt}",
-                self.remote_platform
-            );
-        }
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(prompt));
         let count = plan.targets.len();
         self.notice = Some((

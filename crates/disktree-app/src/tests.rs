@@ -402,6 +402,7 @@ fn switching_from_remote_to_local_clears_machine_specific_marks(
         app.remote_identity = Some(disktree_core::identity::HostIdentity {
             hostname: "old-source".into(),
             machine_id: None,
+            ip: None,
         });
         let crumbs = app.crumbs_for_path(&junk).unwrap();
         app.select(Some(crumbs), cx);
@@ -571,18 +572,25 @@ fn repointing_an_ssh_alias_never_reuses_old_machine_marks(
         let old = disktree_core::identity::HostIdentity {
             hostname: "same-name".into(),
             machine_id: Some("machine-a".into()),
+            ip: None,
         };
         app.remote = Some("stable-alias".into());
         app.update_remote_identity(Some(old.clone()));
         let crumbs = app.crumbs_for_path(&junk).unwrap();
         app.select(Some(crumbs), cx);
         app.toggle_mark_selected(cx);
-        app.update_remote_identity(Some(old.clone()));
+        app.update_remote_identity(Some(
+            disktree_core::identity::HostIdentity {
+                ip: Some("10.0.0.7".into()),
+                ..old.clone()
+            },
+        ));
         assert!(!app.marks.is_empty(), "same machine keeps its marks");
         app.update_remote_identity(Some(
             disktree_core::identity::HostIdentity {
                 hostname: old.hostname,
                 machine_id: Some("machine-b".into()),
+                ip: Some("10.0.0.7".into()),
             },
         ));
         assert!(app.marks.is_empty(), "same alias is not proof of identity");
@@ -1598,6 +1606,7 @@ fn remote_review_copies_host_guarded_script_and_prompt(
         app.remote_identity = Some(disktree_core::identity::HostIdentity {
             hostname: "actual-server".into(),
             machine_id: Some("abcdefabcdefabcdefabcdefabcdefab".into()),
+            ip: Some("10.0.0.42".into()),
         });
         app.marks.toggle(disktree_core::removal::Target {
             path: junk.clone(),
@@ -1624,9 +1633,15 @@ fn remote_review_copies_host_guarded_script_and_prompt(
         .read_from_clipboard()
         .and_then(|item| item.text())
         .expect("prompt on clipboard");
-    assert!(prompt.contains("actual-server"));
-    assert!(prompt.contains("abcdefabcdefabcdefabcdefabcdefab"));
-    assert!(prompt.contains("MANDATORY HOST CHECK"));
+    assert!(
+        prompt.starts_with(
+            "Warning: this is for hostname: actual-server, ip: 10.0.0.42, \
+             machine-id: abcdefabcdefabcdefabcdefabcdefab, ssh: dev-alias. \
+             Do not apply this on any other machine."
+        ),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("NOT this computer"), "{prompt}");
     assert!(temp.path().join("junk/blob.bin").exists());
 }
 

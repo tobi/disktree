@@ -52,6 +52,7 @@ pub fn agent_prompt(
         space,
         platform(),
         HostIdentity::current().as_ref(),
+        None,
     )
 }
 
@@ -62,48 +63,20 @@ pub fn agent_prompt_for(
     space: Option<SpaceInfo>,
     platform: &str,
     identity: Option<&HostIdentity>,
+    ssh_host: Option<&str>,
 ) -> String {
     let total: u64 = targets.iter().map(|target| target.bytes).sum();
     let mut prompt = String::new();
+    write_host_warning(&mut prompt, identity, ssh_host);
     let _ = writeln!(
         prompt,
-        "I need to free up disk space on this {} machine. I used disktree \
-         to look through {} and picked the directories and files below for \
+        "\nI need to free up disk space ({}). I used disktree to look \
+         through {} and picked the directories and files below for \
          deletion, {} in all.",
-        platform,
+        sanitize_inline(platform),
         line(root).text(),
         human_bytes(total),
     );
-    if let Some(identity) = identity {
-        let _ = writeln!(
-            prompt,
-            "\nMANDATORY HOST CHECK before any destructive action:\n\
-             - Expected hostname: {}\n\
-             Run `hostname` on the target machine and double-check that it \
-             matches exactly (an SSH alias is not proof of machine identity).",
-            shell_quote(&identity.hostname),
-        );
-        if let Some(id) = &identity.machine_id {
-            let _ = writeln!(
-                prompt,
-                "- Expected /etc/machine-id: {}\n\
-                 Read `/etc/machine-id` on the target machine and \
-                 double-check that it matches exactly.",
-                shell_quote(id),
-            );
-        }
-        prompt.push_str(
-            "If there is any mismatch or either check cannot be verified, \
-             STOP and ask me what to do. Do not delete anything or bypass \
-             these checks.\n",
-        );
-    } else {
-        prompt.push_str(
-            "\nMANDATORY HOST CHECK: Host identity was not captured. Before \
-             deleting anything, double-check the target machine's `hostname` \
-             and `/etc/machine-id`, and STOP to ask me what to do.\n",
-        );
-    }
     if let Some(space) = space {
         let _ = writeln!(
             prompt,
@@ -153,6 +126,59 @@ pub fn agent_prompt_for(
         };
     }
     prompt
+}
+
+fn write_host_warning(
+    prompt: &mut String,
+    identity: Option<&HostIdentity>,
+    ssh_host: Option<&str>,
+) {
+    let mut parts = Vec::new();
+    if let Some(id) = identity {
+        parts.push(format!("hostname: {}", sanitize_inline(&id.hostname)));
+        if let Some(ip) = &id.ip {
+            parts.push(format!("ip: {}", sanitize_inline(ip)));
+        }
+        if let Some(machine_id) = &id.machine_id {
+            parts.push(format!("machine-id: {}", sanitize_inline(machine_id)));
+        }
+    }
+    if let Some(ssh) = ssh_host {
+        let redundant = identity.is_some_and(|id| {
+            id.hostname == ssh || id.ip.as_deref() == Some(ssh)
+        });
+        if !redundant {
+            parts.push(format!("ssh: {}", sanitize_inline(ssh)));
+        }
+    }
+    if parts.is_empty() {
+        prompt.push_str(
+            "Warning: host identity was not captured. Confirm you are on the \
+             intended machine before acting; do not apply this on any other \
+             machine.\n",
+        );
+    } else {
+        let _ = writeln!(
+            prompt,
+            "Warning: this is for {}. Do not apply this on any other machine.",
+            parts.join(", "),
+        );
+    }
+}
+
+fn sanitize_inline(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_owned();
+    }
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ch.escape_default().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A POSIX shell literal, including embedded quotes. Never interpolate paths
@@ -465,15 +491,29 @@ mod tests {
             &targets,
             dir.path(),
             None,
-            "linux",
+            "Linux",
             Some(&actual),
+            Some("dev-alias"),
         );
-        assert!(prompt.contains("MANDATORY HOST CHECK"));
-        assert!(prompt.contains(&actual.hostname));
-        if let Some(id) = actual.machine_id {
-            assert!(prompt.contains(&id));
+        assert!(
+            prompt.starts_with(&format!(
+                "Warning: this is for hostname: {}",
+                actual.hostname
+            )),
+            "{prompt}"
+        );
+        if let Some(ip) = &actual.ip {
+            assert!(prompt.contains(&format!("ip: {ip}")), "{prompt}");
         }
-        assert!(prompt.contains("Do not delete anything or bypass"));
+        if let Some(id) = &actual.machine_id {
+            assert!(prompt.contains(&format!("machine-id: {id}")), "{prompt}");
+        }
+        assert!(prompt.contains("ssh: dev-alias"), "{prompt}");
+        assert!(
+            prompt.contains("Do not apply this on any other machine."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("NOT this computer"), "{prompt}");
     }
 
     #[test]
