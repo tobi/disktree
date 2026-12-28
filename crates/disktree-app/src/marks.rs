@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use disktree_core::path_style::PathStyle;
-use disktree_core::removal::Target;
-use disktree_core::tree::{Metric, Node};
+use disktree_core::removal::{Target, plan};
+use disktree_core::tree::{Metric, Node, Tree};
 use rustc_hash::FxHashSet;
 
 /// Marked paths, in the order they were marked.
@@ -93,18 +93,64 @@ impl Marks {
             match find(root_path, root, &item.path, style) {
                 Some(node) => resolved.push(Target {
                     bytes: node.bytes(),
+                    held: 0,
                     is_dir: node.is_dir(),
                     hidden: is_hidden(&item.path, style),
                     path: item.path.clone(),
                 }),
                 None => resolved.push(Target {
                     bytes: 0,
+                    held: 0,
                     ..item.clone()
                 }),
             }
         }
         self.items = resolved;
         self.generation += 1;
+    }
+
+    /// Work out what each mark leaves on disk through a hardlink that stays.
+    /// That depends on the marks together, so it is asked again whenever one
+    /// comes or goes.
+    pub fn settle_links(
+        &mut self,
+        root_path: &Path,
+        tree: &Tree,
+        style: PathStyle,
+    ) {
+        let arena = tree.arena();
+        // Also every tree of another machine, whose links are not kept: its
+        // paths are not for this machine's guards to judge.
+        if arena.hardlinks().is_empty() {
+            return;
+        }
+        self.generation += 1;
+        // A mark the plan refuses stays, and holds what it shares.
+        let blocked = plan(&self.items, root_path).blocked;
+        let (found, picked): (Vec<usize>, Vec<_>) = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                blocked.iter().all(|refused| refused.path != item.path)
+            })
+            .filter_map(|(index, item)| {
+                // Not `find`: a marked entry that is hidden from view goes
+                // with the rest.
+                let names = style.relative(root_path, &item.path)?;
+                let id =
+                    arena.find_relative(names.iter().map(AsRef::as_ref))?;
+                Some((index, id))
+            })
+            .unzip();
+        for item in &mut self.items {
+            item.held = 0;
+        }
+        for (index, held) in
+            found.into_iter().zip(tree.bytes_held_by_links(&picked))
+        {
+            self.items[index].held = held;
+        }
     }
 }
 
@@ -155,8 +201,10 @@ pub fn display_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use disktree_core::tree::{Draft, NodeKind, Tree};
+    use disktree_core::tree::{Draft, NodeKind};
+    use std::num::NonZeroU64;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     const NATIVE: PathStyle = PathStyle::Native;
 
@@ -177,6 +225,7 @@ mod tests {
         Target {
             path: PathBuf::from(path),
             bytes,
+            held: 0,
             is_dir: false,
             hidden: false,
         }
@@ -214,6 +263,72 @@ mod tests {
         assert!(marks.items()[0].is_dir);
         assert!(marks.items()[0].hidden, "the .cache mark is hidden");
         assert_eq!(marks.items()[1].bytes, 0, "a path that no longer exists");
+    }
+
+    /// Two directories with one file between them, charged to the first, and
+    /// a byte each of their own. They are on disk too, where the plan looks
+    /// before it lets a mark go.
+    fn linked(first: &str, second: &str) -> (tempfile::TempDir, Tree) {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut root = Draft::directory("root");
+        for name in [first, second] {
+            std::fs::create_dir(temp.path().join(name)).expect("mkdir");
+            let mut directory = Draft::directory(name);
+            directory.children.push(Draft {
+                inode: NonZeroU64::new(7).map(|number| (1, number)),
+                ..file("shared.bin", 300)
+            });
+            directory.children.push(file("own.bin", 1));
+            root.children.push(directory);
+        }
+        (temp, Tree::from_draft_deduped(&root, Metric::Bytes))
+    }
+
+    /// What each of `names` gives back when they are marked together.
+    fn frees(root_path: &Path, tree: &Tree, names: &[&str]) -> Vec<u64> {
+        let mut marks = Marks::default();
+        for name in names {
+            marks.toggle(Target {
+                path: root_path.join(name),
+                ..target("", 0)
+            });
+        }
+        marks.refresh(root_path, tree.root(), Metric::Bytes, NATIVE);
+        marks.settle_links(root_path, tree, NATIVE);
+        marks.items().iter().map(Target::frees).collect()
+    }
+
+    #[test]
+    fn a_shared_file_comes_back_with_the_last_of_its_marks() {
+        let (temp, tree) = linked("store", "project");
+        assert_eq!(frees(temp.path(), &tree, &["store"]), [1]);
+        assert_eq!(frees(temp.path(), &tree, &["project"]), [1]);
+        assert_eq!(frees(temp.path(), &tree, &["project", "store"]), [1, 301]);
+    }
+
+    #[test]
+    fn a_mark_the_plan_refuses_holds_what_it_shares() {
+        // A name with U+FFFD may stand for another one, so it is not removed.
+        let refused = "project\u{fffd}";
+        let (temp, tree) = linked("store", refused);
+        assert_eq!(frees(temp.path(), &tree, &["store", refused]), [1, 1]);
+    }
+
+    #[test]
+    fn a_mark_hidden_from_view_still_goes() {
+        let (temp, tree) = linked("store", ".project");
+        let shown = Tree::from_arena(
+            Arc::clone(tree.arena()),
+            false,
+            false,
+            true,
+            Metric::Bytes,
+        );
+        assert_eq!(
+            frees(temp.path(), &shown, &["store", ".project"]),
+            [301, 0]
+        );
+        assert_eq!(frees(temp.path(), &shown, &["store"]), [1]);
     }
 
     #[test]

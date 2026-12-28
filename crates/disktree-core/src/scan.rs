@@ -742,6 +742,28 @@ mod tests {
         assert_eq!(followed.root().bytes(), 10_000);
     }
 
+    #[test]
+    fn held_bytes_are_in_the_size_the_tree_shows() {
+        let temp = TempDir::new().expect("tempdir");
+        let first = temp.path().join("first.bin");
+        // Sparse, so that the two sizes differ wherever holes are kept.
+        fs::File::create(&first)
+            .and_then(|file| file.set_len(1 << 20))
+            .expect("write");
+        fs::hard_link(&first, temp.path().join("second.bin"))
+            .expect("hard link");
+        for options in [apparent(), ScanOptions::default()] {
+            let tree = scan_dir(temp.path(), &options);
+            let total = tree.root().bytes();
+            let held: u64 = ["first.bin", "second.bin"]
+                .into_iter()
+                .filter_map(|name| tree.root().child_named(name))
+                .map(|node| tree.bytes_held_by_links(&[node.id()])[0])
+                .sum();
+            assert_eq!(held, total, "one of the two is charged, and held");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn followed_symlink_loops_do_not_hang_the_scan() {

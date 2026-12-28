@@ -2764,6 +2764,83 @@ impl TreeArena {
         self.sorted_metric = None;
     }
 
+    /// For each of `picked`, the bytes charged inside it that stay on disk
+    /// when all of `picked` are removed, because the file has another name
+    /// elsewhere in this tree.
+    ///
+    /// Only names this scan saw can be known: a link outside the scanned
+    /// root is not, and a Windows listing does not say how many there are.
+    pub fn bytes_held_by_links(
+        &self,
+        picked: &[NodeId],
+        metric: Metric,
+    ) -> Vec<u64> {
+        const NONE: u32 = u32::MAX;
+        let mut held = vec![0; picked.len()];
+        if picked.is_empty() || self.hardlinks.is_empty() {
+            return held;
+        }
+
+        let mut picked_dirs = vec![NONE; self.dirs.len()];
+        let mut picked_leaves = FxHashMap::default();
+        for (pick, id) in (0_u32..).zip(picked) {
+            if id.is_dir() {
+                picked_dirs[id.dir_index() as usize] = pick;
+            } else {
+                picked_leaves.insert(*id, pick);
+            }
+        }
+        // A parent comes before its children (see `aggregate`), so one pass
+        // hands every directory the outermost pick it goes with.
+        for i in 1..self.dirs.len() {
+            let outer = picked_dirs[self.dirs[i].parent as usize];
+            if outer != NONE {
+                picked_dirs[i] = outer;
+            }
+        }
+        let pick_of = |id: NodeId| match picked_dirs[id.dir_index() as usize] {
+            NONE => picked_leaves.get(&id).copied(),
+            pick => Some(pick),
+        };
+
+        // The picked side first: a Windows scan records an identity for every
+        // file, and what is marked is the smaller part to remember.
+        let inside: FxHashSet<(u64, u64)> = self
+            .hardlinks
+            .iter()
+            .filter(|link| pick_of(link.node).is_some())
+            .map(|link| (link.dev, link.ino))
+            .collect();
+        let left_behind: FxHashSet<(u64, u64)> = self
+            .hardlinks
+            .iter()
+            .map(|link| (link.node, (link.dev, link.ino)))
+            .filter(|(node, id)| {
+                inside.contains(id) && pick_of(*node).is_none()
+            })
+            .map(|(_, id)| id)
+            .collect();
+        for link in &self.hardlinks {
+            if left_behind.contains(&(link.dev, link.ino))
+                && let Some(pick) = pick_of(link.node)
+                && self.is_counted(link.node)
+            {
+                let bytes = self.node(link.node).value(metric);
+                let held = &mut held[pick as usize];
+                *held = held.saturating_add(bytes);
+            }
+        }
+        held
+    }
+
+    /// Whether the last [`Self::aggregate`] added this leaf to the totals
+    /// above it, which it does not for a hidden one when those are left out.
+    fn is_counted(&self, leaf: NodeId) -> bool {
+        !matches!(self.last_aggregate, Some((_, false)))
+            || std::iter::successors(Some(leaf), |id| self.node(*id).parent)
+                .all(|id| id == self.root() || !self.node(id).hidden())
+    }
+
     /// Sort every directory's subdirectories and direct leaves descending by
     /// `metric` (tie-break by name ascending for deterministic output).
     pub fn sort_children(&mut self, metric: Metric) {
@@ -3618,6 +3695,140 @@ mod tests {
         assert_eq!(root.node(root.root()).apparent_bytes, 100);
         assert_eq!(root.node(root.root()).files, 2);
         assert_eq!(root.node(root.root()).dirs, 2);
+    }
+
+    /// Three files with a name under each of `project` and `store`: `a`, `b`
+    /// (in a hidden directory of `project`) and `z` (hidden there itself).
+    /// `c` and `d` are both names of a file of `project`; `own` has one name,
+    /// and so has `other`, on another device under the inode number of `a`.
+    /// The name recorded first is the one charged: `project`'s.
+    fn linked_tree() -> TreeArena {
+        let mut arena = TreeArena::new(PathBuf::from("/r"), "r");
+        let mut dir = |parent: Option<NodeId>, name: &str| {
+            let mut flags = NodeFlags::new(NodeKind::Directory);
+            flags.set(NodeFlags::HIDDEN, name.starts_with('.'));
+            let parent = parent.unwrap_or_else(|| arena.root());
+            arena.add_child(parent, name, NodeKind::Directory, 0, 0, 0, flags)
+        };
+        let project = dir(None, "project");
+        let store = dir(None, "store");
+        let hidden = dir(Some(project), ".hidden");
+        let inner = dir(Some(hidden), "inner");
+        let deep = dir(Some(store), "deep");
+        for (parent, name, bytes, identity) in [
+            (project, "a", 100, Some((1, 1))),
+            (project, "c", 4000, Some((1, 3))),
+            (project, "d", 4000, Some((1, 3))),
+            (project, ".z", 600, Some((1, 4))),
+            (inner, "b", 20, Some((1, 2))),
+            (store, "a", 100, Some((1, 1))),
+            (store, "z", 600, Some((1, 4))),
+            (store, "own", 3, None),
+            (store, "other", 8, Some((2, 1))),
+            (deep, "b", 20, Some((1, 2))),
+        ] {
+            let mut flags = NodeFlags::new(NodeKind::File);
+            flags.set(NodeFlags::HIDDEN, name.starts_with('.'));
+            let leaf = arena.add_child(
+                parent,
+                name,
+                NodeKind::File,
+                bytes,
+                bytes / 2,
+                0,
+                flags,
+            );
+            if let Some((dev, ino)) = identity {
+                arena.record_hardlink(leaf, dev, ino);
+            }
+        }
+        arena
+    }
+
+    fn at(arena: &TreeArena, path: &[&str]) -> NodeId {
+        path.iter().fold(arena.root(), |node, name| {
+            arena
+                .children(node)
+                .find(|child| arena.name(*child) == *name)
+                .expect("a child of that name")
+        })
+    }
+
+    #[test]
+    fn links_hold_bytes_until_every_name_is_picked() {
+        let mut arena = linked_tree();
+        arena.aggregate(true, true);
+        arena.sort_children(Metric::Bytes);
+        // What comes back when `picked` go: allocated, then apparent.
+        let frees = |picked: &[&[&str]]| {
+            let picked: Vec<_> =
+                picked.iter().map(|path| at(&arena, path)).collect();
+            [Metric::Bytes, Metric::ApparentBytes].map(|metric| {
+                let held = arena.bytes_held_by_links(&picked, metric);
+                assert_eq!(held.len(), picked.len());
+                let charged =
+                    picked.iter().map(|id| arena.node(*id).value(metric));
+                charged.sum::<u64>() - held.iter().sum::<u64>()
+            })
+        };
+
+        // Whichever name is charged, neither pays while the other stays.
+        assert_eq!(frees(&[&["store"]]), [11, 5]);
+        assert_eq!(frees(&[&["store", "a"]]), [0, 0]);
+        assert_eq!(frees(&[&["project", "a"]]), [0, 0]);
+        // Both names of `c` are inside `project`, so it pays there.
+        assert_eq!(frees(&[&["project"]]), [4000, 2000]);
+        assert_eq!(frees(&[&["project", "c"]]), [0, 0]);
+        // Every name of a file, wherever it is, pays once.
+        assert_eq!(frees(&[&["store", "a"], &["project", "a"]]), [100, 50]);
+        assert_eq!(
+            frees(&[&["project", "c"], &["project", "d"]]),
+            [4000, 2000]
+        );
+        assert_eq!(frees(&[&["store"], &["project"]]), [4731, 2365]);
+
+        // A pick inside another goes with it, in either order.
+        let outer = at(&arena, &["project"]);
+        for inner in [&["project", ".hidden"], &["project", "a"]] {
+            let inner = at(&arena, inner);
+            assert_eq!(
+                arena.bytes_held_by_links(&[outer, inner], Metric::Bytes),
+                [720, 0]
+            );
+            assert_eq!(
+                arena.bytes_held_by_links(&[inner, outer], Metric::Bytes),
+                [0, 720]
+            );
+        }
+        assert!(arena.bytes_held_by_links(&[], Metric::Bytes).is_empty());
+    }
+
+    #[test]
+    fn links_hold_only_bytes_the_totals_counted() {
+        let mut arena = linked_tree();
+        // Hidden entries left out: `project`'s `b` and `z` are in no total,
+        // so nothing may be taken off for them, but they still hold
+        // `store`'s.
+        arena.aggregate(true, false);
+        let project = at(&arena, &["project"]);
+        let store = at(&arena, &["store"]);
+        let both = arena.node(project).allocated_bytes
+            + arena.node(store).allocated_bytes;
+        assert_eq!(both, 4731);
+        let held = arena.bytes_held_by_links(&[project], Metric::Bytes)[0];
+        assert_eq!(arena.node(project).allocated_bytes - held, 4000);
+        let held = arena.bytes_held_by_links(&[store], Metric::Bytes)[0];
+        assert_eq!(arena.node(store).allocated_bytes - held, 11);
+
+        // Every name charged in full: each is held while the other stays.
+        arena.aggregate(false, true);
+        for name in ["store", "project"] {
+            let pick = at(&arena, &[name, "a"]);
+            assert_eq!(
+                arena.bytes_held_by_links(&[pick], Metric::Bytes),
+                [100]
+            );
+        }
     }
 
     #[test]

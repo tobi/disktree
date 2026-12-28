@@ -362,6 +362,7 @@ mod tests {
         Target {
             path: PathBuf::from(path),
             bytes,
+            held: 0,
             is_dir,
             hidden: false,
         }
@@ -559,6 +560,7 @@ mod tests {
         let targets = [Target {
             path: PathBuf::from("/tmp").join(name),
             bytes: 1,
+            held: 0,
             is_dir: false,
             hidden: false,
         }];

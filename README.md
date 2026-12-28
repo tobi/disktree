@@ -428,7 +428,11 @@ escaped in the prompt, so it cannot pass for another path.
   Apparent size (what `ls -l` shows) is one toggle away. On Btrfs, compression,
   reflinks and snapshots mean these totals and the removal projection can
   differ from actual physical usage and the space freed by a deletion.
-- **Hardlinks once.** Two names for one inode cost one file.
+- **Hardlinks once.** Two names for one inode cost one file. Removing one of
+  them gives nothing back, so a marked file that keeps an unmarked name in the
+  scanned tree is left out of the projection, and the review screen says how
+  much. A name outside the scanned root cannot be seen, and over SSH or with
+  `-l` the projection counts every marked byte.
 - **Hidden entries included**, because `~/.cache` is often the biggest thing in
   a home directory. Symlinks are not followed.
 - **The projection counts one volume.** The meter shows the scanned volume's
