@@ -2,18 +2,26 @@
 
 All notable changes to disktree are documented here.
 
-## [1.6.0] - 2026-12-05
+## [1.6.0] - 2026-12-28
 
 ### Highlights
 - **8–12× lower peak RAM, same cache format (#142, by huntharo):** the in-memory tree is now one compact arena that the app and CLI borrow directly. Directories sit in 36-byte slots; each directory's files are packed into delta-varint blocks with repeated names interned; and the duplicate owned tree the UI used to build is gone. Local walks, the Windows NTFS file-table reader and SSH snapshots stream straight into it. `scan-cache.redb` is unchanged, so a 1.5.0 cache loads in 1.6.0 and the other way round. No new flags and no new runtime dependencies.
 
+### Added
+- **Developer cache insights:** recognises tool-specific caches (Cargo, Bazel, uv, npm, pnpm, Gradle, Nix, Docker, Xcode, etc.), expands shared cache umbrellas (`~/.cache`, `~/Library/Caches`) in **Worth a look**, and flags unusually bloated or stale caches/build outputs.
+- **Editable path field, sibling crumb jumps & right-click open (#90, #86, #95, #96, #98, #93):** click the empty part of the breadcrumb bar to type or paste a path, jump sideways from any crumb or volume, right-click directories to open them, and expand **Worth a look** on demand.
+- **macOS APFS purgeable capacity (#141):** accounts for purgeable APFS capacity in the disk meter and cache headroom checks.
+
 ### Changed
+- **Concise agent prompt host warning:** **Copy as prompt** now opens with a single `Warning: this is for hostname: …, ip: …, machine-id: …, ssh: …. Do not apply this on any other machine.` line (capturing server IP from `SSH_CONNECTION` when over SSH) instead of a multi-paragraph preamble.
 - `redb`'s in-process page cache is capped at 32 MiB instead of its 1 GiB default; the OS page cache already holds the file.
 - With `--mode memory`, a hardlinked file's bytes are now attributed to the same name the cached modes pick. Totals are unchanged.
 - Listing every child of a very large directory (hundreds of thousands of files) decodes packed blocks and is slower than before; scanning is not.
 
 ### Fixed
 - **Windows: `disktree-cli invalidate` did nothing.** Cache keys are native paths, but a key's parent was found by splitting on `/`, which a Windows path does not contain, so no cached shard was ever found to dirty. Narrowing into a cached subtree and listing cached descendants failed the same way.
+- Eliminated quadratic hardlink, purge, and ancestor scaling in `redb` persistence (#139).
+- Decoded octal escapes on device and source fields in `/proc/self/mounts` (#73), and stopped waiting on failed scans (#99).
 - The treemap's merged **Others** tile counts its entries correctly, and a scan that exits early no longer leaves its pending arena behind.
 - CI is green on Linux, macOS and Windows again: tests that depended on the runner (non-UTF-8 names on APFS, free space of the host's `/home`, Linux mount tables on Windows, a scan finishing before the test looked) no longer do.
 
