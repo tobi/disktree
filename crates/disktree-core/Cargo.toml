@@ -42,3 +42,7 @@ trash = { version = "5.2.9", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+
+# The tests ask who runs them: root reads a directory that is not readable.
+[target.'cfg(not(windows))'.dev-dependencies]
+rustix = { version = "1.1", features = ["process"] }
