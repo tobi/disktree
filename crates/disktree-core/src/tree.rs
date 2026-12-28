@@ -556,36 +556,28 @@ impl<'a> Node<'a> {
         }
     }
 
+    /// Visible children in name lookup order. Search directories first so
+    /// directory-only requests never open a leaf block. Keep the decoded
+    /// leaf name alongside its node to avoid a second decode.
+    pub fn children_for_lookup(
+        self,
+    ) -> impl Iterator<Item = (&'a str, Self)> + 'a {
+        let tree = self.tree;
+        let dirs = self.child_dirs().map(|dir| (dir.name(), dir));
+        let leaves =
+            std::iter::once_with(move || tree.arena.direct_leaves(self.id))
+                .flatten()
+                .filter(move |(_, node, _)| {
+                    tree.include_hidden || !node.hidden()
+                })
+                .map(move |(id, _, name)| (name, Self { tree, id }));
+        dirs.chain(leaves)
+    }
+
     /// The visible child with this exact name, if there is one.
     pub fn child_named(self, name: &str) -> Option<Self> {
-        if !self.is_dir() {
-            return None;
-        }
-        for dir_id in self.tree.arena.child_dirs(self.id) {
-            if !self.tree.include_hidden
-                && self.tree.arena.node(dir_id).hidden()
-            {
-                continue;
-            }
-            if self.tree.arena.name(dir_id) == name {
-                return Some(Self {
-                    tree: self.tree,
-                    id: dir_id,
-                });
-            }
-        }
-        for (leaf_id, an, leaf_name) in self.tree.arena.direct_leaves(self.id) {
-            if !self.tree.include_hidden && an.hidden() {
-                continue;
-            }
-            if leaf_name == name {
-                return Some(Self {
-                    tree: self.tree,
-                    id: leaf_id,
-                });
-            }
-        }
-        None
+        self.children_for_lookup()
+            .find_map(|(candidate, node)| (candidate == name).then_some(node))
     }
 
     /// Follow `crumbs` from this node.
