@@ -108,9 +108,8 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
     width.clamp(PANEL_MIN_REMS, max)
 }
 
-/// How many "worth a look" findings the panel lists, and how many once
-/// "Show more" is asked for: the rest of what the scan found plausible.
-pub const INSIGHT_LIMIT: usize = 6;
+pub use disktree_core::insights::INSIGHT_LIMIT;
+/// How many findings the panel lists once "Show more" is asked for.
 const INSIGHT_MORE: usize = 30;
 
 /// Duration of the tile freshness colour fade when a square becomes fresh.

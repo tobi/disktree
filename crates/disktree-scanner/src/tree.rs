@@ -2555,6 +2555,49 @@ impl TreeArena {
         Some(current)
     }
 
+    fn collect_duplicate_links(
+        &self,
+        include_hidden: bool,
+        duplicates: &mut Vec<NodeId>,
+    ) {
+        // Precompute per-dir hidden ancestry when `include_hidden == false`
+        // (strict BFS order guarantees parent < child).
+        let dir_under_hidden: Vec<bool> = if include_hidden {
+            Vec::new()
+        } else {
+            let dirs = self.dirs.as_slice();
+            let mut hidden = vec![false; dirs.len()];
+            for i in 1..dirs.len() {
+                let p = dirs[i].parent as usize;
+                hidden[i] = dirs[i].flags().has(NodeFlags::HIDDEN) || hidden[p];
+            }
+            hidden
+        };
+
+        // Mark duplicate hardlink leaves out-of-line in `deduped_links` so
+        // packed leaf blocks stay immutable.
+        let mut seen = FxHashSet::with_capacity_and_hasher(
+            self.hardlinks.len(),
+            rustc_hash::FxBuildHasher,
+        );
+        for link in &self.hardlinks {
+            if !include_hidden {
+                let dir_idx = link.node.dir_index() as usize;
+                if dir_under_hidden.get(dir_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !link.node.is_dir() && self.node(link.node).hidden() {
+                    continue;
+                }
+            }
+            if !seen.insert((link.dev, link.ino)) {
+                duplicates.push(link.node);
+            }
+        }
+        duplicates.sort_unstable();
+        duplicates.dedup();
+    }
+
     /// Derive every directory's `allocated_bytes`, `apparent_bytes`, `files`,
     /// `dirs`, and `modified` bottom-up from leaf entries, deduplicating
     /// hardlinks if requested, and optionally filtering hidden entries from
@@ -2566,48 +2609,12 @@ impl TreeArena {
             return;
         }
 
-        // Precompute per-dir hidden ancestry when `include_hidden == false`
-        // (strict BFS order guarantees parent < child).
-        let dir_under_hidden: Vec<bool> = if !include_hidden
-            && !self.hardlinks.is_empty()
-        {
-            let dirs = self.dirs.as_slice();
-            let mut hidden = vec![false; n];
-            for i in 1..n {
-                let p = dirs[i].parent as usize;
-                hidden[i] = dirs[i].flags().has(NodeFlags::HIDDEN) || hidden[p];
-            }
-            hidden
-        } else {
-            Vec::new()
-        };
-
-        // Mark duplicate hardlink leaves out-of-line in `deduped_links` so
-        // packed leaf blocks stay immutable.
-        self.deduped_links.clear();
+        let mut duplicates = std::mem::take(&mut self.deduped_links);
+        duplicates.clear();
         if dedup_hardlinks && !self.hardlinks.is_empty() {
-            let mut seen = FxHashSet::with_capacity_and_hasher(
-                self.hardlinks.len(),
-                rustc_hash::FxBuildHasher,
-            );
-            for link in &self.hardlinks {
-                if !include_hidden {
-                    let dir_idx = link.node.dir_index() as usize;
-                    if dir_under_hidden.get(dir_idx).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    if !link.node.is_dir() && self.node(link.node).hidden() {
-                        continue;
-                    }
-                }
-                if !seen.insert((link.dev, link.ino)) {
-                    self.deduped_links.push(link.node);
-                }
-            }
-            self.deduped_links.sort_unstable();
-            self.deduped_links.dedup();
+            self.collect_duplicate_links(include_hidden, &mut duplicates);
         }
-        drop(dir_under_hidden);
+        self.deduped_links = duplicates;
 
         // Roll up bottom-up in 64K-dir reverse BFS chunks so peak temporary RAM
         // stays bounded at ~2 MiB regardless of tree size (instead of ~68 B/dir
@@ -3101,6 +3108,45 @@ impl TreeArena {
             }
         }
         counts
+    }
+
+    /// Allocated bytes charged to a marked path, including hidden descendants
+    /// even when the current aggregate excludes them.
+    pub fn unfiltered_allocated_bytes(&self, id: NodeId) -> u64 {
+        let node = self.node(id);
+        let Some((dedup, false)) = self.aggregated_state() else {
+            return node.effective_allocated_bytes();
+        };
+        if !id.is_dir() && !node.flags.has(NodeFlags::HAS_HARDLINK) {
+            return node.allocated_bytes;
+        }
+        // Hiding an alias can change which link is charged. Use the full
+        // scan's ownership rule even for a mark wholly inside a visible dir.
+        let mut duplicates = Vec::new();
+        if dedup && !self.hardlinks.is_empty() {
+            self.collect_duplicate_links(true, &mut duplicates);
+        }
+        let bytes = |id, entry: ArenaNode| {
+            if entry.flags.has(NodeFlags::HAS_HARDLINK)
+                && duplicates.binary_search(&id).is_ok()
+            {
+                0
+            } else {
+                entry.allocated_bytes
+            }
+        };
+        if !id.is_dir() {
+            return bytes(id, node);
+        }
+        let mut total = 0u64;
+        let mut dirs = vec![id];
+        while let Some(dir) = dirs.pop() {
+            dirs.extend(self.child_dirs(dir));
+            for (leaf, entry, _) in self.direct_leaves(dir) {
+                total = total.saturating_add(bytes(leaf, entry));
+            }
+        }
+        total
     }
 
     /// Direct leaf bytes inside `id` (or this file's own bytes).
@@ -3618,6 +3664,42 @@ mod tests {
         assert_eq!(root.node(root.root()).apparent_bytes, 100);
         assert_eq!(root.node(root.root()).files, 2);
         assert_eq!(root.node(root.root()).dirs, 2);
+    }
+
+    #[test]
+    fn unfiltered_allocation_preserves_the_full_scans_hardlink_owner() {
+        let mut arena = TreeArena::new(PathBuf::from("/root"), "root");
+        let mut hidden = NodeFlags::new(NodeKind::Directory);
+        hidden.set(NodeFlags::HIDDEN, true);
+        let dir = arena.add_dir(arena.root(), "hidden", 0, hidden, 0);
+        let flags = NodeFlags::new(NodeKind::File);
+        let original =
+            arena.add_child(dir, "file", NodeKind::File, 4096, 80, 0, flags);
+        let alias = arena.add_child(
+            arena.root(),
+            "alias",
+            NodeKind::File,
+            4096,
+            80,
+            0,
+            flags,
+        );
+        arena.record_hardlink(original, 1, 2);
+        arena.record_hardlink(alias, 1, 2);
+        for dedup in [true, false] {
+            arena.aggregate(dedup, false);
+            arena.sort_children(Metric::Bytes);
+            let alias = arena.find_relative(["alias"]).expect("visible alias");
+            assert_eq!(arena.node(alias).effective_allocated_bytes(), 4096);
+            assert_eq!(
+                arena.unfiltered_allocated_bytes(alias),
+                if dedup { 0 } else { 4096 }
+            );
+            assert_eq!(
+                arena.unfiltered_allocated_bytes(arena.root()),
+                if dedup { 4096 } else { 8192 }
+            );
+        }
     }
 
     #[test]
