@@ -3824,18 +3824,17 @@ impl Disktree {
         let Some(tiles) = self.layout().map(<[Tile]>::to_vec) else {
             return;
         };
-        let Some(current) = self.selected.clone() else {
+        // Entering or leaving a directory selects the directory itself, which
+        // fills the view and has no tile: an arrow then starts at the first.
+        let drawn = self.selected.clone().and_then(|current| {
+            let tile = tiles.iter().find(|tile| tile.crumbs() == current)?;
+            Some((self.view.project(tile.rect), current))
+        });
+        let Some((from, current)) = drawn else {
             if let Some(first) = tiles.first() {
                 let crumbs = first.crumbs().to_vec();
                 self.select(Some(crumbs), cx);
             }
-            return;
-        };
-        let Some(from) = tiles
-            .iter()
-            .find(|tile| tile.crumbs() == current.as_slice())
-            .map(|tile| self.view.project(tile.rect))
-        else {
             return;
         };
 
@@ -3861,10 +3860,10 @@ impl Disktree {
 
         if let Some((_, crumbs)) = best {
             self.select(Some(crumbs), cx);
-        } else if direction.is_backwards()
-            && let Some(parent) = self.parent_crumbs()
-        {
-            self.select(Some(parent), cx);
+        } else if direction.is_backwards() && depth > self.crumbs.len() + 1 {
+            // The parent's own tile. Directly below the root there is none,
+            // and the selection stays where it can be seen.
+            self.select(Some(current[..depth - 1].to_vec()), cx);
         }
     }
 
