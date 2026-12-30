@@ -759,6 +759,47 @@ fn keys_walk_the_tree_and_mark_what_is_selected(cx: &mut TestAppContext) {
     assert_eq!(marks[0].bytes, 300_000);
 }
 
+/// The arrows always leave a drawn tile selected: after entering a directory,
+/// after coming back out, and at the edges of the map (#152).
+#[gpui_kit::test]
+fn arrows_never_lose_the_selection(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let selected_is_drawn = |cx: &mut VisualTestContext, when: &str| {
+        let (selected, drawn) = update(&view, cx, |app, _| {
+            let selected = app.selected.clone();
+            let drawn = app.layout().is_some_and(|tiles| {
+                tiles
+                    .iter()
+                    .any(|tile| selected.as_deref() == Some(tile.crumbs()))
+            });
+            (selected, drawn)
+        });
+        assert!(drawn, "{when}: {selected:?} has no tile");
+    };
+
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.select(Some(junk), cx);
+    });
+    press(cx, "enter");
+    assert!(!read(&view, cx, |app| app.crumbs.is_empty()));
+    for key in ["right", "left", "left", "left", "up", "up", "down"] {
+        press(cx, key);
+        selected_is_drawn(cx, &format!("{key} inside junk"));
+    }
+
+    press(cx, "backspace");
+    assert!(read(&view, cx, |app| app.crumbs.is_empty()));
+    for key in ["down", "left", "left", "left", "up", "up"] {
+        press(cx, key);
+        selected_is_drawn(cx, &format!("{key} back outside"));
+    }
+}
+
 #[gpui_kit::test]
 fn disk_section_distinguishes_purgeable_capacity_from_free_blocks(
     cx: &mut TestAppContext,
