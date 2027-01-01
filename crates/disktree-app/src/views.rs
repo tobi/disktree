@@ -4,6 +4,8 @@
 //! always exactly what the state says — there is no second copy of anything to
 //! keep in sync.
 
+use std::path::PathBuf;
+
 use disktree_core::classify::{Category, dev_cache_info};
 use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
 use disktree_core::path_style::PathStyle;
@@ -1990,6 +1992,34 @@ fn side_panel(
         .child(disk_section(app, theme, cx))
 }
 
+/// Copies the selection's path; a check stands in for the icon once it has.
+fn copy_path_button(
+    app: &Disktree,
+    path: PathBuf,
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> impl IntoElement + use<> {
+    let (glyph, color, label) = if app.just_copied(&path) {
+        (gpui_omarchy::IconName::Check, theme.success, "Copied")
+    } else {
+        (gpui_omarchy::IconName::Copy, theme.secondary, "Copy path")
+    };
+    with_tooltip(
+        button("copy-path", "", ButtonVariant::Secondary, cx)
+            .accessibility_label(label)
+            .debug_selector(|| "selection-copy-path".into())
+            .tab_stop(false)
+            .flex_shrink_0()
+            .p(space::XXS)
+            .child(gpui_omarchy::icon(glyph).size(icon::SM).text_color(color))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.copy_path(path.clone(), cx);
+                window.focus(&this.focus, cx);
+            })),
+        label,
+    )
+}
+
 /// What the keys act on: compact, static-height summary with Open, Mark and
 /// Refresh icon controls in the top right so the lists below never jump.
 fn selection_section(
@@ -2147,6 +2177,30 @@ fn selection_section(
     };
     let root_value = app.tree().map_or(0, Node::bytes);
 
+    let path_line =
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(space::XS)
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(path.as_deref().map_or_else(String::new, |path| {
+                        app.display_path(path)
+                    })),
+            )
+            .children(
+                path.clone()
+                    .map(|path| copy_path_button(app, path, theme, cx)),
+            );
+
     let identity =
         div()
             .flex()
@@ -2176,17 +2230,7 @@ fn selection_section(
                             .child(node.name().to_owned()),
                     ),
             )
-            .child(
-                div()
-                    .text_size(text::CAPTION)
-                    .text_color(theme.secondary)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(path.as_deref().map_or_else(String::new, |path| {
-                        app.display_path(path)
-                    })),
-            );
+            .child(path_line);
 
     let mut chips = Vec::new();
     match app.tile_freshness(&target) {

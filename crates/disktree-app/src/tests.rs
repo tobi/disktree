@@ -2781,6 +2781,42 @@ fn selection_section_keeps_static_height_across_hover_and_marks(
     );
 }
 
+/// The button beside the selection's path copies it in full, and says so for
+/// a moment without moving anything.
+#[gpui_kit::test]
+fn the_selection_path_button_copies_the_full_path(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    let junk = temp.path().join("junk");
+    update(&view, cx, |app, cx| {
+        // Under home the panel shows `~/junk`; the clipboard must not.
+        app.home = Some(temp.path().to_path_buf());
+        let crumbs = app.crumbs_for_path(&junk).unwrap();
+        app.select(Some(crumbs), cx);
+    });
+    draw(cx);
+
+    let button = cx.debug_bounds("selection-copy-path").expect("the button");
+    cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("a path on the clipboard");
+    assert_eq!(copied, junk.display().to_string());
+    assert!(read(&view, cx, |app| app.just_copied(&junk)));
+    assert_eq!(cx.debug_bounds("selection-copy-path"), Some(button));
+
+    // The check belongs to that path, and goes away by itself.
+    assert!(!read(&view, cx, |app| app.just_copied(temp.path())));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1600));
+    cx.run_until_parked();
+    assert!(!read(&view, cx, |app| app.just_copied(&junk)));
+}
+
 #[gpui_kit::test]
 fn tiles_distinguish_fresh_stale_scheduled_and_updating_states(
     cx: &mut TestAppContext,
