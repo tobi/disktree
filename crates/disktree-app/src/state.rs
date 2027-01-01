@@ -37,7 +37,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     NavigationDirection, Pixels, Point, Render, ScrollDelta, ScrollHandle,
-    ScrollWheelEvent, Size, Window, px, size,
+    ScrollWheelEvent, Size, Task, Window, px, size,
 };
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -112,6 +112,10 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
 /// "Show more" is asked for: the rest of what the scan found plausible.
 pub const INSIGHT_LIMIT: usize = 6;
 const INSIGHT_MORE: usize = 30;
+
+/// How long a copied path's button shows its check: long enough to notice,
+/// gone before it reads as a lasting state.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// Duration of the tile freshness colour fade when a square becomes fresh.
 const FRESHNESS_FADE_MS: f32 = 200.0;
@@ -1231,6 +1235,9 @@ pub struct Disktree {
     /// Raw free-space change measured by the worker for the completed run.
     pub measured_change: Option<i128>,
     pub notice: Option<(String, Status)>,
+    /// The path last copied from the selection, while its button still shows
+    /// a check. The task clears it; replacing it cancels the earlier one.
+    copied_path: Option<(PathBuf, Task<()>)>,
 
     pub find: find_machine::State,
     filter_epoch: u64,
@@ -1447,6 +1454,7 @@ impl Disktree {
             space,
             measured_change: None,
             notice: None,
+            copied_path: None,
             find: find_machine::State::default(),
             filter_epoch: 0,
             show_help: false,
@@ -5253,6 +5261,30 @@ impl Disktree {
             Status::Success,
         ));
         cx.notify();
+    }
+
+    /// Copy `path` in full: the panel shortens home to `~`, which a quoted
+    /// shell argument or another program's path field would not expand.
+    pub fn copy_path(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            path.display().to_string(),
+        ));
+        let clear = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_path = None;
+                cx.notify();
+            });
+        });
+        self.copied_path = Some((path, clear));
+        cx.notify();
+    }
+
+    /// Whether `path` was copied a moment ago.
+    pub fn just_copied(&self, path: &Path) -> bool {
+        self.copied_path
+            .as_ref()
+            .is_some_and(|(copied, _)| copied == path)
     }
 
     /// Show the tile a key acts on in Finder (or the file manager), selected.
